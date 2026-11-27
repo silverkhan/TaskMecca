@@ -57,7 +57,7 @@ test('round filtering changes current legend without changing raw payload, exact
  assert.match(a.activityMetricsBody(p,'A87-FIXTURE'),/data-workflow-interval=/);
  a.workflowZoomWindow(wf,pref,2,Date.parse(wf.axis.start)+1250,.25);assert.equal(pref.window.end-pref.window.start,2000);
  pref.round='1';assert.equal(legend(a.activityMetricsBody(p,'A87-FIXTURE')),'');
- pref.round='all';pref.expandedRows={[wf.rows[0].id]:true};assert.match(a.activityMetricsBody(p,'A87-FIXTURE'),/aria-expanded="true"/);
+ pref.round='all';assert.doesNotMatch(a.activityMetricsBody(p,'A87-FIXTURE'),/data-workflow-row-expand=/);
  assert.deepEqual(a.workflowActivityLayout(wf.rows[0],wf.axis.end).runs.map(r=>[String(r.fromNS),String(r.toNS),r.lane,r.entries.map(e=>e.interval.id)]),geometry);
  assert.equal(JSON.stringify(p),before);
 });

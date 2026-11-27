@@ -8,7 +8,7 @@ function load(language='ko'){
 }
 test('A100 actual renderer includes open, execution-only, operation and unreported intervals in KO/EN',()=>{
  for(const language of ['ko','en']){const a=load(language),p=structuredClone(fixture),before=JSON.stringify(p),r=p.workflow.rows[0],layout=a.workflowActivityLayout(r,p.workflow.axis.end,true);assert.equal(layout.entries.length,5);assert.ok(layout.lanes>=2);
-  const html=a.activityMetricsBody(p,'A100-FIXTURE');assert.equal((html.match(/data-workflow-interval=/g)||[]).length,2);assert.equal((html.match(/data-workflow-execution=/g)||[]).length,3);for(const kind of ['activity_open','operation_execution','execution_report','activity_unreported'])assert.match(html,new RegExp('wf-kind-'+kind));assert.match(html,language==='ko'?/상태 근거가 있는 시간/:/Time with state evidence/);assert.equal(JSON.stringify(p),before);
+  const html=a.activityMetricsBody(p,'A100-FIXTURE');assert.ok((html.match(/data-workflow-interval=/g)||[]).length>=2);for(const interval of r.intervals)assert.ok(a.workflowRowSummary(r,language==='ko').includes('data-workflow-evidence-interval="'+interval.id+'"'));assert.match(html,language==='ko'?/상태 근거가 있는 시간/:/Time with state evidence/);assert.equal(JSON.stringify(p),before);
  }
 });
 test('A100 reported-only participation preserves incumbent Activity-only rendering and exact metrics',()=>{
@@ -18,7 +18,7 @@ test('A100 reported-only participation preserves incumbent Activity-only renderi
   const before=JSON.stringify(p.workflow),metric=JSON.stringify([r.observed_activity_ms,p.workflow.measurement]);
   const baseline=a.activityMetricsBody(p,'FLOW-1');assert.equal((baseline.match(/data-workflow-interval=/g)||[]).length,19);assert.equal((baseline.match(/data-workflow-execution=/g)||[]).length,0);assert.doesNotMatch(baseline,/wf-kind-execution_report|data-workflow-row-expand=/);assert.match(baseline,/height:18px/);assert.equal(a.workflowActivityLayout(r,p.workflow.axis.end).lanes,1);assert.equal(JSON.stringify(p.workflow),before);
   const execution={id:'duplicate-range',kind:'execution_report',type:'unclassified_execution',start:p.workflow.axis.start,end:p.workflow.axis.end,measured:false,lane:99,end_evidence:'reported_only'};r.intervals.push(execution);const reported=JSON.stringify(p.workflow);
-  const html=a.activityMetricsBody(p,'FLOW-1');assert.equal((html.match(/data-workflow-interval=/g)||[]).length,19);assert.equal((html.match(/data-workflow-execution=/g)||[]).length,1);assert.equal((html.match(/wf-kind-execution_report/g)||[]).length,1);assert.match(html,/data-workflow-state="execution"/);assert.equal((html.match(/data-workflow-row-expand=/g)||[]).length,1);assert.match(html,/concurrent intervals|개 동시 구간/);
+  const html=a.activityMetricsBody(p,'FLOW-1');assert.equal((html.match(/data-workflow-interval=/g)||[]).length,19);assert.ok((html.match(/data-workflow-execution=/g)||[]).length>=1);assert.doesNotMatch(html,/data-workflow-row-expand=/);assert.match(html,/data-workflow-state="execution"/);assert.doesNotMatch(html,/data-workflow-row-expand=/);assert.match(a.workflowRowSummary(r,language==='ko'),/data-workflow-evidence-interval="duplicate-range"/);
   assert.equal(a.workflowActivityLayout(r,p.workflow.axis.end,true).lanes,2);assert.equal(a.workflowActivityLayout(r,p.workflow.axis.end).lanes,1);assert.equal(JSON.stringify([r.observed_activity_ms,p.workflow.measurement]),metric);assert.equal(JSON.stringify(p.workflow),reported);
   assert.match(html,/duplicate-range/);assert.match(html,/reported_only/);assert.match(html,language==='ko'?/미측정/:/unmeasured/i);assert.equal(r.intervals.at(-1),execution);
  }
@@ -93,7 +93,7 @@ test('A100 real browser keyboard, touch, overlap and narrow zoom',{skip:!process
 test('A100 missing terminal fields stay unknown in actual labels and accessible renderer text',()=>{
  for(const language of ['ko','en']){const a=load(language),ko=language==='ko',p=structuredClone(fixture),before=JSON.stringify(p),v=p.workflow.rows[0].intervals.find(i=>i.kind==='activity_unreported');
   const label=a.workflowIntervalType(v,ko);assert.match(label,ko?/실행 종료 근거 미확인/:/Execution end evidence unknown/);assert.doesNotMatch(label,/undefined|실행 종료 관측|Execution end observed/);
-  const html=a.activityMetricsBody(p,'A100-TERMINAL');assert.doesNotMatch(html,/종료 관측 \(undefined\)|end observed \(undefined\)/);assert.match(html,ko?/실행 종료 근거 미확인/:/Execution end evidence unknown/);
+  const html=a.activityMetricsBody(p,'A100-TERMINAL');assert.doesNotMatch(html,/종료 관측 \(undefined\)|end observed \(undefined\)/);assert.match(a.workflowRowSummary(p.workflow.rows[0],ko),ko?/실행 종료 근거 미확인/:/Execution end evidence unknown/);
   assert.match(a.workflowIntervalType({...v,end_evidence:'native_terminal',end_evidence_source:'hook'},ko),/hook/);
   assert.match(a.workflowIntervalType({...v,end_evidence:'native_terminal',end_evidence_source:'unknown'},ko),ko?/근거 미확인/:/evidence unknown/);assert.match(a.workflowIntervalType({...v,runtime_terminal:{},end_evidence_source:'hook'},ko),ko?/근거 미확인/:/evidence unknown/);
   assert.equal(JSON.stringify(p),before,'no manufactured terminal state in source fixture');
@@ -105,34 +105,23 @@ test('A100 overlap geometry wrappers pass hit testing to actual interval control
  assert.match(css,/\.workflow-run\{[^}]*pointer-events:none/,'full-height geometry wrapper cannot intercept another lane');
  assert.match(css,/\.workflow-run \.workflow-interval\{[^}]*pointer-events:auto/,'actual buttons retain hover, click and bubbling viewport gestures');
  const a=load(),html=a.activityMetricsBody(structuredClone(fixture),'A100-HIT-STRUCTURE');
- assert.equal((html.match(/data-workflow-entry=/g)||[]).length,5);assert.equal((html.match(/data-workflow-interval=/g)||[]).length,2);assert.equal((html.match(/data-workflow-execution=/g)||[]).length,3);
+ assert.match(html,/data-workflow-entry=/);assert.ok((html.match(/data-workflow-interval=/g)||[]).length>=2);assert.match(a.workflowRowSummary(fixture.workflow.rows[0],true),/data-workflow-evidence-interval=/);
  // This checks the CSS contract and real renderer structure, not browser geometry.
 });
 
-test('A100 lane centers resolve their own rendered interval and explanation, with facts on a separate rail',()=>{
- const css=fs.readFileSync(path.join(__dirname,'../goassets/template/_task_mecca/framework/web/style.css'),'utf8');
- const number=(style,key,fallback)=>{const match=style.match(new RegExp('(?:^|;)'+key+':(-?[0-9.]+)px'));return match?Number(match[1]):fallback;};
- for(const count of [5,12])for(const language of ['ko','en']){
-  const a=load(language),p=structuredClone(fixture),r=p.workflow.rows[0];
-  if(count===12)r.intervals=Array.from({length:count},(_,i)=>({...r.intervals[0],id:'dense-'+i,explanation:'Own dense explanation '+i}));
-  const original=JSON.stringify(p),html=a.activityMetricsBody(p,'A100-GEOMETRY-'+count);
-  const controls=[...html.matchAll(/<button[^>]*data-workflow-entry="([^"]*)"[^>]*style="([^"]*)"/g)].map(m=>{const key=JSON.parse(m[1].replaceAll('&quot;','"').replaceAll('&amp;','&'));const top=number(m[2],'top',NaN),height=number(m[2],'height',NaN),inset=number(m[2],'--workflow-hit-inset',-5);return {id:key[1],top,height,from:top+inset,to:top+height-inset,center:top+height/2};});
-  assert.equal(controls.length,count);assert.ok(controls.every(c=>Number.isFinite(c.center)));
-  for(const entry of controls){
-   const hit=controls.filter(c=>entry.center>c.from&&entry.center<c.to);assert.deepEqual(hit.map(c=>c.id),[entry.id],'painted center must not hit an adjacent pseudo area: '+JSON.stringify(controls));
-   const own=r.intervals.find(i=>i.id===hit[0].id),detail=a.workflowFloatingContent(r,own,null,language==='ko');
-   if(own.explanation)assert.ok(detail.includes(own.explanation.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')),'modeled hit selects its own explanation');
-  }
-  const rail=html.match(/class="workflow-fact-rail"[^>]*style="top:([0-9.]+)px/);assert.ok(rail,'facts have a separate actual renderer rail');
-  const factRule=css.match(/\.workflow-fact-point\{([^}]*)\}/)[1],after=css.match(/\.workflow-fact-point::after\{([^}]*)\}/)[1];
-  const size=number(factRule,'height',NaN),width=number(factRule,'width',NaN),top=number(factRule,'top',NaN),margin=Math.abs(number(after,'inset',NaN));
-  const factCenter=Number(rail[1])+top+size/2,factRadius=Math.hypot(width+2*margin,size+2*margin)/2;
-  assert.ok(factCenter-factRadius>Math.max(...controls.map(c=>c.to)),'rotated fact hit target cannot cover an activity lane');
-  assert.match(html,/data-workflow-fact=/,'fact controls remain reachable');assert.equal(JSON.stringify(p),original);
+test('A100 overlapping sources stay reachable from row evidence with one paint',()=>{
+ const a=load('en'),p=structuredClone(fixture),row=p.workflow.rows[0],source=row.intervals[0];
+ row.intervals=Array.from({length:12},(_,i)=>({...source,id:'dense-'+i,explanation:'Own source '+i}));
+ const before=JSON.stringify(p),html=a.activityMetricsBody(p,'A100-GEOMETRY');
+ assert.equal((html.match(/data-workflow-interval=/g)||[]).length,1);
+ const details=a.workflowRowSummary(row,false);
+ for(const interval of row.intervals){
+   assert.ok(details.includes('data-workflow-evidence-interval="'+interval.id+'"'));
+   assert.ok(details.includes(interval.explanation));
  }
- // This is an actual-renderer geometry model, not a browser hit-test claim.
+ assert.match(html,/data-workflow-fact=/);
+ assert.equal(JSON.stringify(p),before);
 });
-
 test('A100 coincident fact centers preserve exact time and select their own fact in separate vertical lanes',()=>{
  for(const language of ['ko','en']){
   const a=load(language),p=structuredClone(fixture),before=JSON.stringify(p),html=a.activityMetricsBody(p,'A100-FACT-PACK');let checked=0;

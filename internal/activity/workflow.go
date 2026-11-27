@@ -58,6 +58,7 @@ type Measurement struct {
 	CoveragePercent    *float64       `json:"coverage_percent,omitempty"`
 }
 type WorkflowCurrent struct {
+	ReportedWait       *WorkflowReportedWait `json:"reported_wait,omitempty"`
 	IndependentReviews []WorkflowReviewActor `json:"independent_reviews,omitempty"`
 	NextOwner          string                `json:"next_owner,omitempty"`
 	Phase              string                `json:"phase"`
@@ -116,6 +117,7 @@ type WorkflowRow struct {
 	Intervals              []WorkflowInterval         `json:"intervals"`
 }
 type WorkflowTerminalEvidence struct {
+	SourceAt   *time.Time                `json:"source_at,omitempty"`
 	ObservedAt time.Time                 `json:"observed_at"`
 	Source     runtimeobs.EvidenceSource `json:"source"`
 }
@@ -178,15 +180,19 @@ type ReportingFinding struct {
 	RequiredPhase string `json:"required_phase,omitempty"`
 }
 type WorkflowInput struct {
-	CollectionFailures    []WorkflowCollectionFailure
-	ExecutionObservations []runtimeobs.Attempt
-	TaskID                string
-	Events                []Event
-	Summary               Summary
-	Facts                 []LifecycleFact
-	Handoffs              map[string]handoffjournal.Handoff
-	Control               map[string]any
-	Now                   time.Time
+	CollectionFailures          []WorkflowCollectionFailure
+	ExecutionObservations       []runtimeobs.Attempt
+	TaskID                      string
+	Events                      []Event
+	Summary                     Summary
+	Facts                       []LifecycleFact
+	Handoffs                    map[string]handoffjournal.Handoff
+	HandoffRecords              []handoffjournal.Record // read-only journal snapshot; never dispatch/authorization input
+	OperationalControllerNative string                  // exact task policy owner; presentation proof only
+	SourceProject               string
+	NativeProjectReceipts       map[string]runtimeobs.T3Receipt // separate read-only host proof; never overwrites persisted receipts
+	Control                     map[string]any
+	Now                         time.Time
 }
 type reviewBoundary struct {
 	at                         time.Time
@@ -435,11 +441,8 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		}
 		add(string(s.Role), s.AgentID, n, v)
 	}
-	lookupTerminal := workflowTerminalLookup(in)
-	terminalFor := func(id, actor, native, assignment string, start time.Time) (time.Time, runtimeobs.EvidenceSource, bool) {
-		boundary, ok := lookupTerminal(id, actor, native, assignment, start)
-		return boundary.observedAt, boundary.source, ok
-	}
+	lookupTerminal := workflowTerminalBoundaryLookup(in)
+	terminalFor := workflowTerminalLookup(in)
 	addReportedPhase := func(start Event, terminal *Event) {
 		interval := WorkflowInterval{ID: start.EventID, Kind: "activity_open", Type: string(start.Type), Start: start.OccurredAt, AttemptID: start.RuntimeAttemptID, AssignmentID: start.AssignmentID, HandoffID: start.HandoffID, Evidence: start.Evidence, Explanation: start.Explanation, ExplanationLanguage: start.ExplanationLanguage}
 		interval.ExplanationOrigin = start.ExplanationOrigin
@@ -448,7 +451,7 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		interval.Provider = start.Provider
 		interval.SessionID = start.SessionID
 		boundary, verified := lookupTerminal(start.RuntimeAttemptID, "", start.AgentID, start.AssignmentID, start.OccurredAt)
-		end := boundary.observedAt
+		end := boundary.completedAt
 		if terminal != nil {
 			end = terminal.OccurredAt
 			interval.EndEventID = terminal.EventID
@@ -461,7 +464,7 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 			interval.Kind, interval.End, interval.EndEvidence = "activity_unreported", &end, "native_terminal"
 			if verified {
 				interval.EndEvidenceSource = boundary.source
-				interval.RuntimeTerminal = &WorkflowTerminalEvidence{ObservedAt: boundary.observedAt, Source: boundary.source}
+				interval.RuntimeTerminal = workflowTerminalProvenance(in, start.RuntimeAttemptID, end, boundary.source)
 			}
 		}
 		add(string(start.Role), start.AgentID, roundNumber(start.OccurredAt, boundaries, known), interval)
@@ -575,7 +578,7 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		var endSource runtimeobs.EvidenceSource
 		var terminal *WorkflowTerminalEvidence
 		if at, source, ok := terminalFor(f.AttemptID, f.Actor, "", f.AssignmentID, f.OccurredAt); ok {
-			terminal = &WorkflowTerminalEvidence{ObservedAt: at, Source: source}
+			terminal = workflowTerminalProvenance(in, f.AttemptID, at, source)
 			if end == nil || at.Before(*end) {
 				end, endEvidence, endSource = &at, "native_terminal", source
 			}

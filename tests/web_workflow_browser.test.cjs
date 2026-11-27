@@ -68,7 +68,10 @@ test('workflow real browser preserves full periods, grouped intervals, role mean
   const rowBadge=page.locator('[data-workflow-row-outcome="needs_changes"]');assert.equal(await rowBadge.isVisible(),true);
   assert.match(await page.locator('.workflow-measurements').textContent(),/Controller 검토10분/);
 
-  const overlapped=await page.locator('[data-workflow-row="worker|worker|1"] [data-workflow-interval]').evaluateAll(items=>items.map(el=>({left:el.getBoundingClientRect().left,right:el.getBoundingClientRect().right,top:el.style.top})));assert.ok(overlapped[1].left<overlapped[0].right);assert.notEqual(overlapped[0].top,overlapped[1].top);
+  const workerRow=page.locator('[data-workflow-row="worker|worker|1"]');
+  const workerBands=await workerRow.locator('.workflow-run').evaluateAll(items=>items.map(el=>[el.dataset.workflowFromNs,el.dataset.workflowToNs]));
+  assert.ok(workerBands.length>0&&workerBands.every(([start,end],i)=>BigInt(start)<BigInt(end)&&(!i||BigInt(workerBands[i-1][1])<=BigInt(start))));
+  assert.equal(await workerRow.locator('[data-workflow-row-expand]').count(),0);
   assert.equal(await page.locator('img[onerror]').count(),0);
   await show('unknown');assert.match(await page.locator('.workflow-view').textContent(),/회차 미분류/);
   await show('zero');assert.equal(await page.locator('.wf-kind-activity_open').count(),0);assert.match(await page.locator('.workflow-measurements').textContent(),/0초/);assert.match(await page.locator('.workflow-measurements').textContent(),/Controller 검토미측정/);

@@ -63,17 +63,24 @@ test('B-5 paints only participation gaps and preserves the same phase across clo
  assert.match(completed,/wf-kind-activity_unreported[^>]*data-workflow-state="unreported"/);
 });
 
-test('B-5 an overlapping reported wait has its own lane below tentative Activity',()=>{
- const a=load('en'),p=payload(),row=p.workflow.rows[0];
- const phase=row.intervals.find(interval=>interval.kind==='activity_open');
- phase.start='2026-11-05T00:16:00.000Z';
- const html=a.activityMetricsBody(p,'A89-FIXTURE');
- const wait=html.match(/<button[^>]*data-workflow-gap="confirmed_wait"[^>]*>/)?.[0];
- const run=html.match(/(<div class="workflow-run [^>]*>)<div class="workflow-run-surface is-open"/)?.[1];
- assert.ok(wait);
- assert.ok(run);
- const waitTop=Number(wait.match(/inset-block-start:([\d.]+)px/)?.[1]);
- const runTop=Number(run.match(/--workflow-run-top:([\d.]+)px/)?.[1]);
- const runHeight=Number(run.match(/--workflow-run-height:([\d.]+)px/)?.[1]);
- assert.ok(waitTop>=runTop+runHeight,'known wait is not painted behind tentative Activity');
+test('B-5 measured work, confirmed wait and tentative work share one paint lane',()=>{
+ const a=load('en'),p=payload(),wf=p.workflow,row=wf.rows[0],before=JSON.stringify(p);
+ const entries=[
+  {id:'execution',kind:'execution_report',start:'2026-11-05T00:10:00Z',end:'2026-11-05T00:55:00Z'},
+  {id:'handoff',kind:'handoff_review',start:'2026-11-05T00:18:00Z',end:'2026-11-05T00:42:00Z'},
+  {id:'open',kind:'activity_open',type:'implementation',start:'2026-11-05T00:15:00Z'},
+  {id:'measured',kind:'activity',type:'requirements',start:'2026-11-05T00:21:00Z',end:'2026-11-05T00:23:00Z',measured:true,duration_ms:120000}
+ ];
+ wf.rows=[row];row.intervals=entries;
+ row.gaps=[{status:'confirmed_wait',start:'2026-11-05T00:20:00Z',end:'2026-11-05T00:25:00Z'}];
+ const snapshot=JSON.stringify(p),html=a.activityMetricsBody(p,'A89-FIXTURE');
+ const paint=[...html.matchAll(/data-workflow-(?:from-ns|visual-start)="(\d+)" data-workflow-(?:to-ns|visual-end)="(\d+)"/g)].map(m=>[BigInt(m[1]),BigInt(m[2])]);
+ assert.equal(paint.length,6);
+ assert.ok(paint.every(([start,end],i)=>start<end&&(!i||paint[i-1][1]<=start)));
+ assert.equal((html.match(/class="workflow-gap-paint workflow-state-confirmed_wait"/g)||[]).length,2);
+ assert.doesNotMatch(html,/data-workflow-row-expand=/);
+ assert.match(html,/data-workflow-row-select="worker-1"/);
+ assert.match(html,/&quot;id&quot;: &quot;handoff&quot;/);
+ assert.equal(JSON.stringify(p),snapshot);
+ assert.notEqual(before,snapshot);
 });
