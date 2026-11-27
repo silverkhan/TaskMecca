@@ -39,55 +39,140 @@ test('A100 immutable B653 and A96 source renders without rewriting historical ev
  for(const sample of historical.samples){const before=JSON.stringify(sample),p={workflow:sample.workflow,events:sample.events,summary:sample.summary};assert.match(sample.sha256,/^[a-f0-9]{64}$/);assert.match(a.activityMetricsBody(p,sample.workflow.task_id),/workflow/);assert.equal(JSON.stringify(sample),before);}
 });
 
-// Optional real Chrome harness: CDP pipes + file URL, no listener or installation.
-test('A100 real browser keyboard, touch, overlap and narrow zoom',{skip:!process.env.A100_CHROME,timeout:90000},async()=>{
- const {spawn}=require('node:child_process');const out=path.resolve(process.env.A100_BROWSER_EVIDENCE);fs.mkdirSync(out,{recursive:true});
- const profile=path.join(out,'chrome-profile');const chrome=spawn(process.env.A100_CHROME,['--headless=new','--remote-debugging-pipe','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-component-update','--disable-sync','--disable-extensions','--disable-breakpad','--disable-crash-reporter','--metrics-recording-only','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe','pipe','pipe']});
- let stderr='';chrome.stderr.on('data',b=>stderr+=b);let id=0,buffer='',pending=new Map();let exited=false;chrome.stdio[3].on('error',()=>{});
- chrome.on('exit',(code,signal)=>{exited=true;fs.writeFileSync(path.join(out,'chrome.stderr'),stderr);for(const p of pending.values())p.reject(Error('Chrome exited '+code+' '+signal+': '+stderr.slice(-1500)));pending.clear();});
- chrome.stdio[4].on('data',b=>{buffer+=b;let at;while((at=buffer.indexOf('\0'))>=0){const raw=buffer.slice(0,at);buffer=buffer.slice(at+1);if(!raw)continue;const m=JSON.parse(raw),p=pending.get(m.id);if(p){pending.delete(m.id);m.error?p.reject(Error(JSON.stringify(m.error))):p.resolve(m.result)}}});
- const call=(method,params={},sessionId)=>new Promise((resolve,reject)=>{const n=++id;pending.set(n,{resolve,reject});chrome.stdio[3].write(JSON.stringify({id:n,method,params,...(sessionId?{sessionId}:{})})+'\0');});
- let timer;const timeout=new Promise((_,reject)=>timer=setTimeout(()=>reject(Error('Chrome pipe timed out: '+stderr.slice(-1500))),70000));
- try {await Promise.race([(async()=>{
-  const {targetId}=await call('Target.createTarget',{url:'about:blank'}),{sessionId}=await call('Target.attachToTarget',{targetId,flatten:true});const cmd=(method,params)=>call(method,params,sessionId);
-  await cmd('Page.enable');await cmd('Runtime.enable');await cmd('Network.enable');await cmd('Network.setBlockedURLs',{urls:['http://*','https://*','ws://*','wss://*']});
-  const html=path.join(out,'fixture.html'),css=fs.readFileSync(path.join(__dirname,'../goassets/template/_task_mecca/framework/web/style.css'),'utf8');
-  fs.writeFileSync(html,'<!doctype html><html lang="ko" data-theme="light"><meta charset="utf-8"><style>'+css+'</style><body><main id="fixture"></main><script>'+cut.replaceAll('</script','<\\/script')+'\nwindow.fixture='+JSON.stringify(fixture).replaceAll('<','\\u003c')+';window.ready=true;</script>');
-  await cmd('Page.navigate',{url:'file://'+html});
-  const evaluate=async(expression)=>{const r=await cmd('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result.value;};
-  // Page load completes before evaluation via the next protocol command in this local file.
-  let ready=false;for(let i=0;i<20&&!ready;i++){ready=await evaluate('window.ready===true');if(!ready)await new Promise(r=>setTimeout(r,30));}assert.ok(ready,'fixture load');
-  const setup=language=>evaluate(`(()=>{state.language=${JSON.stringify(language)};state.project='fixture';activityDetailCache.set(activityDetailKey('A100','fixture'),fixture);document.querySelector('#fixture').innerHTML=activityMetricsBody(fixture,'A100','fixture');bindWorkflowControls('A100','fixture',document.querySelector('#fixture'));return {activity:document.querySelectorAll('[data-workflow-interval]').length,execution:document.querySelectorAll('[data-workflow-execution]').length,entries:document.querySelectorAll('[data-workflow-entry]').length}})()`);
-  const report={transport:'CDP pipe + file URL; network blocked; no HTTP listener',checks:[]};
+const browserModule=process.env.WORKFLOW_PLAYWRIGHT_MODULE;
+test('A100 Chromium fragment interaction and occluded source details',{skip:!browserModule&&!process.env.A100_CHROME,timeout:90000},async()=>{
+ assert.ok(browserModule,'Set WORKFLOW_PLAYWRIGHT_MODULE to run the Chrome fixture');
+ const {chromium}=require(browserModule),helper=require('./helpers/workflow_fixture.cjs');
+ const server=await helper.start(path.resolve('goassets/template/_task_mecca/framework/web'));
+ let browser;
+ const proof=[];
+ try{
+  browser=await chromium.launch({headless:true,executablePath:process.env.A100_CHROME||process.env.CHROME_EXECUTABLE});
   for(const language of ['ko','en']){
-   await cmd('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true});assert.deepEqual(await setup(language),{activity:2,execution:3,entries:5});
-   const entryCenters=await evaluate(`([...document.querySelectorAll('[data-workflow-entry]')].map(b=>{const r=b.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;return {x,y,id:JSON.parse(b.dataset.workflowEntry)[1],own:document.elementFromPoint(x,y)?.closest('[data-workflow-entry]')===b}}))`);
-   assert.equal(entryCenters.length,5);assert.ok(entryCenters.every(c=>c.own),'actual browser centers must hit their own entry, not another pseudo/fact');
-   for(const entry of entryCenters){
-    await cmd('Input.dispatchMouseEvent',{type:'mouseMoved',x:entry.x,y:entry.y});
-    assert.equal(await evaluate(`(()=>{const b=[...document.querySelectorAll('[data-workflow-entry]')].find(b=>JSON.parse(b.dataset.workflowEntry)[1]===${JSON.stringify(entry.id)});return b.getAttribute('aria-describedby')==='workflowActivityFloating'&&!document.querySelector('.workflow-floating').hidden})()`),true,'actual hover binds the exact own entry');
-    const hoverExpected=fixture.workflow.rows[0].intervals.find(i=>i.id===entry.id).explanation;if(hoverExpected)assert.equal(await evaluate("document.querySelector('.workflow-floating .workflow-brief').textContent"),hoverExpected);
-
-    await cmd('Input.dispatchMouseEvent',{type:'mousePressed',x:entry.x,y:entry.y,button:'left',clickCount:1});await cmd('Input.dispatchMouseEvent',{type:'mouseReleased',x:entry.x,y:entry.y,button:'left',clickCount:1});
-    assert.equal(await evaluate("JSON.parse(document.querySelector('#workflowIntervalEvidence pre').textContent).interval.id"),entry.id,'actual pointer selects own exact source');
-    const expected=fixture.workflow.rows[0].intervals.find(i=>i.id===entry.id).explanation;if(expected)assert.equal(await evaluate("document.querySelector('.workflow-floating .workflow-brief').textContent"),expected);
-    await cmd('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});await cmd('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+   const context=await browser.newContext({viewport:{width:390,height:844},hasTouch:true,isMobile:true,deviceScaleFactor:1});
+   await context.route('**/*',route=>route.request().url().startsWith(server.origin+'/')?route.continue():route.abort());
+   await context.addInitScript(()=>{window.EventSource=class{addEventListener(){}close(){}};window.setInterval=()=>0;});
+   const page=await context.newPage();
+   await page.goto(server.origin+'/?project='+encodeURIComponent(helper.project));
+   await page.waitForFunction(()=>typeof state!=='undefined');
+   const mount=async data=>{
+    server.state.data=data;
+    await page.evaluate(({data,model,project,backlog,language})=>{
+     Object.assign(state,{project,backlog,view:'backlog',detail:model.id,detailTask:model,raw:false,loadError:'',language,sidebarMode:'expanded',
+      snapshot:{all_items:{[model.id]:model},counts:{all:1,done:1},access:{status:'full'},workload:{agents:[]}},
+      listData:{items:[model],counts:{all:1,done:1}},hub:{projects:[]}});
+     activityDetailViews.clear();
+     activityDetailCache.set(activityDetailKey(model.id,project),data);
+     render();
+    },{data,model:helper.task(data),project:helper.project,backlog:helper.backlog,language});
+    await page.locator('.workflow-controls').scrollIntoViewIfNeeded();
+   };
+   const refresh=()=>page.evaluate(()=>loadTaskActivity(state.detail,state.project));
+   const rerender=()=>page.evaluate(()=>renderActivityDetailControls(state.detail,state.project));
+   const dialog=page.locator('.workflow-floating.is-pinned');
+   const selected=()=>page.locator('[data-workflow-fragment].is-selected').getAttribute('data-workflow-fragment');
+   const active=()=>page.evaluate(()=>document.activeElement.dataset.workflowFragment||document.activeElement.id);
+   const exact=async()=>JSON.parse(await dialog.locator('#workflowIntervalEvidence pre').textContent());
+   await mount(structuredClone(fixture));
+   const chart=page.locator('.workflow-timeline-scroll'),entries=chart.locator('[data-workflow-entry]');
+   assert.equal(await entries.count(),3);
+   assert.equal(await chart.locator('[data-workflow-execution]').count(),0);
+   const paint=await chart.locator('.workflow-agent-row').evaluateAll(rows=>rows.map(row=>[...row.querySelectorAll('.workflow-run-surface,.workflow-gap-paint')].map(node=>node.getBoundingClientRect().toJSON()).sort((a,b)=>a.left-b.left)));
+   assert.ok(paint.every(row=>row.every((band,i)=>!i||row[i-1].right<=band.left+.1)));
+   const widths=await page.evaluate(()=>({page:document.documentElement.scrollWidth,viewport:innerWidth}));
+   assert.ok(widths.page<=widths.viewport);
+   for(const entry of await entries.all()){
+    await entry.scrollIntoViewIfNeeded();
+    assert.equal(await entry.evaluate(node=>{const box=node.getBoundingClientRect();return document.elementFromPoint(box.x+box.width/2,box.y+box.height/2)?.closest('[data-workflow-entry]')===node;}),true);
+    const sourceId=JSON.parse(await entry.getAttribute('data-workflow-entry'))[1];
+    const fragment=await entry.getAttribute('data-workflow-fragment');
+    await entry.hover();
+    assert.equal(await entry.getAttribute('aria-describedby'),'workflowActivityFloating');
+    await entry.click();
+    assert.equal(await selected(),fragment);
+    assert.equal((await exact()).interval.id,sourceId);
+    await page.keyboard.press('Escape');
+    assert.equal(await active(),fragment);
    }
-   const factCenters=await evaluate(`([...document.querySelectorAll('[data-workflow-fact]')].map(b=>{const r=b.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;return document.elementFromPoint(x,y)?.closest('[data-workflow-fact]')===b}))`);assert.ok(factCenters.length&&factCenters.every(Boolean),'actual fact centers remain reachable');
-   const bounds=await evaluate(`(()=>{const b=document.querySelector('[data-workflow-interval]');b.focus();return {x:b.getBoundingClientRect().x,y:b.getBoundingClientRect().y}})()`);
-   await cmd('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});await cmd('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
-   assert.equal(await evaluate("Boolean(document.querySelector('.workflow-floating.is-pinned:not([hidden])'))"),true);
-   assert.match(await evaluate("document.querySelector('.workflow-floating').textContent"),/실제 구현 설명/);
-   await cmd('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});await cmd('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
-   const before=await evaluate("JSON.stringify(activityDetailPrefs('A100','fixture').window)");await evaluate("document.querySelector('#workflowZoomIn').click()");await evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))");assert.notEqual(await evaluate("JSON.stringify(activityDetailPrefs('A100','fixture').window)"),before);
-   await evaluate("document.querySelector('#workflowFit').click()");await evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))");assert.equal(await evaluate("JSON.stringify(activityDetailPrefs('A100','fixture').window)"),before,'Fit restores the full pre-zoom window');
-   const point=await evaluate("(()=>{const b=document.querySelector('[data-workflow-row-select]'),r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()");
-   await cmd('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:point.x,y:point.y}]});await cmd('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
-   await evaluate("new Promise(r=>requestAnimationFrame(r))");assert.match(await evaluate("document.querySelector('.workflow-floating').textContent"),language==='ko'?/이 세션의 기록 현황/:/This session’s recorded scope/);
-   const screenshot=await cmd('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(out,language+'-narrow.png'),Buffer.from(screenshot.data,'base64'));report.checks.push(language+': actual keyboard pin/Escape, zoom, touch row summary, overlap, 390px rendered');
+   const open=chart.locator('.wf-kind-activity_open');
+   assert.equal(await open.count(),2);
+   const right=open.last(),rightKey=await right.getAttribute('data-workflow-fragment');
+   assert.notEqual(rightKey,await open.first().getAttribute('data-workflow-fragment'));
+   await right.focus();
+   await rerender();
+   assert.equal(await active(),rightKey);
+   await page.keyboard.press('Enter');
+   assert.equal((await exact()).interval.id,'activity_open');
+   for(const update of [refresh,rerender,refresh]){
+    await update();
+    assert.equal(await selected(),rightKey);
+    assert.equal((await exact()).interval.id,'activity_open');
+   }
+   await page.keyboard.press('Escape');
+   assert.equal(await active(),rightKey);
+   await page.locator('.workflow-row-label').first().tap();
+   for(const interval of fixture.workflow.rows[0].intervals.slice(2)){
+    const evidence=dialog.locator('[data-workflow-evidence-interval="'+interval.id+'"]');
+    await evidence.locator('summary').focus();
+    await page.keyboard.press('Enter');
+    assert.deepEqual(JSON.parse(await evidence.locator('pre').innerText()),interval);
+   }
+   await page.keyboard.press('Escape');
+   const before=await chart.evaluate(node=>node.querySelector('.workflow-timeline-canvas').dataset.viewStart);
+   await page.locator('#workflowZoomIn').click();
+   assert.notEqual(await chart.evaluate(node=>node.querySelector('.workflow-timeline-canvas').dataset.viewStart),before);
+   await page.locator('#workflowFit').click();
+   assert.equal(await chart.evaluate(node=>node.querySelector('.workflow-timeline-canvas').dataset.viewStart),before);
+
+   // A measured middle phase splits both a confirmed wait and the native
+   // execution source around it. The right anchors must reconcile separately.
+   const overlapping=structuredClone(fixture),row=overlapping.workflow.rows[0];
+   row.intervals=[
+    {...row.intervals[0],start:'2026-11-05T00:25:00.000Z',end:'2026-11-05T00:30:00.000Z'},
+    {...row.intervals[3],end:'2026-11-05T01:00:00.000Z'}
+   ];
+   row.gaps=[{status:'confirmed_wait',start:'2026-11-05T00:20:00.000Z',end:'2026-11-05T00:35:00.000Z'}];
+   await mount(overlapping);
+   const execution=chart.locator('[data-workflow-execution]'),wait=chart.locator('[data-workflow-gap="confirmed_wait"]');
+   for(const category of [execution,wait]){
+    assert.equal(await category.count(),2);
+    const last=category.last(),key=await last.getAttribute('data-workflow-fragment');
+    await last.focus();await page.keyboard.press('Enter');
+    await refresh();
+    assert.equal(await selected(),key);
+    await rerender();
+    assert.equal(await selected(),key);
+    await page.keyboard.press('Escape');
+    assert.equal(await active(),key);
+   }
+   const lastExecution=execution.last(),lastExecutionKey=await lastExecution.getAttribute('data-workflow-fragment');
+   await lastExecution.focus();await page.keyboard.press('Enter');
+   await page.evaluate(()=>{
+    const wf=activityDetailCache.get(activityDetailKey(state.detail,state.project)).workflow;
+    const start=Date.parse(wf.axis.start);
+    workflowSetWindow(wf,activityDetailPrefs(state.detail),start+25*60000,start+50*60000);
+    renderActivityDetailControls(state.detail,state.project);
+   });
+   assert.equal(await selected(),lastExecutionKey);
+   // Restrict the viewport to the left fragment with the same source still
+   // present. The old right anchor must close, without selecting the left.
+   await page.evaluate(()=>{
+    const wf=activityDetailCache.get(activityDetailKey(state.detail,state.project)).workflow;
+    const start=Date.parse(wf.axis.start);
+    workflowSetWindow(wf,activityDetailPrefs(state.detail),start,start+19*60000);
+    renderActivityDetailControls(state.detail,state.project);
+   });
+   assert.equal(await dialog.count(),0);
+   assert.equal(await chart.locator('.is-selected').count(),0);
+   assert.equal(await active(),'workflowTimelineViewport');
+   proof.push({language,width:390,visibleFragments:3,hiddenSources:3,refreshes:5,pointer:true,keyboard:true,touch:true,offscreenDismissal:true});
+   await context.close();
   }
-  fs.writeFileSync(path.join(out,'browser-report.json'),JSON.stringify(report,null,2));
- })(),timeout]);}finally{clearTimeout(timer);if(!exited)await Promise.race([call('Browser.close').catch(()=>{}),new Promise(r=>setTimeout(r,500))]);chrome.kill();fs.writeFileSync(path.join(out,'chrome.stderr'),stderr);}
+ }finally{await browser?.close();await server.close();}
+ if(process.env.A100_BROWSER_EVIDENCE){
+  const out=path.resolve(process.env.A100_BROWSER_EVIDENCE);fs.mkdirSync(out,{recursive:true});
+  fs.writeFileSync(path.join(out,'browser-report.json'),JSON.stringify(proof,null,2));
+ }
 });
 
 test('A100 missing terminal fields stay unknown in actual labels and accessible renderer text',()=>{

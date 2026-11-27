@@ -39,7 +39,7 @@ test('KOEN semantics distinguish facts, bounds, wait, collection failure, unmeas
 test('marker wiring participates in floating, input, refresh and focus reconciliation',()=>{
  assert.match(source,/const workflowAnchorSelector=.*data-workflow-marker/);
  assert.match(source,/data-workflow-marker-fingerprint|workflowFingerprint/);
- assert.match(source,/focusedMarker/);assert.match(source,/workflowMarkerOptions/);
+ assert.match(source,/workflowRestoreFocus\(canvas,focused,viewport\)/);assert.match(source,/workflowMarkerOptions/);
  const css=fs.readFileSync(path.join(web,'style.css'),'utf8');assert.match(css,/workflow-marker-option[^}]*min-height:44px/);assert.match(css,/workflow-fact-point[^\n]*focus-visible/);
 });
 
