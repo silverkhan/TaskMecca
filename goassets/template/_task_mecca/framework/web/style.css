@@ -2483,7 +2483,7 @@ select.tm-combo-native{position:absolute!important;width:1px!important;height:1p
 .workflow-state-execution{background:var(--surface);border:1px solid var(--muted);transform:rotate(45deg);width:8px;height:8px;margin-inline:3px}
 .workflow-state-unreported{background:var(--surface);border:1px dotted var(--muted)}
 .workflow-state-wait,.workflow-state-confirmed_wait{background:repeating-linear-gradient(0deg,var(--surface) 0 3px,color-mix(in srgb,var(--muted) 35%,var(--surface)) 3px 4px)}
-.workflow-state-unmeasured{background:color-mix(in srgb,var(--muted) 7%,transparent);border-block-end:1px dotted color-mix(in srgb,var(--muted) 22%,transparent)}
+.workflow-state-unmeasured{background:color-mix(in srgb,var(--muted) 32%,var(--surface))}
 .workflow-state-native_observed{background:color-mix(in srgb,var(--muted) 4%,transparent);border-block:1px dashed color-mix(in srgb,var(--muted) 35%,transparent)}
 .workflow-state-collection_failed{background:repeating-linear-gradient(45deg,var(--surface) 0 3px,color-mix(in srgb,var(--muted) 40%,var(--surface)) 3px 4px);border-block:1px dotted var(--muted)}
 .workflow-gap-paint{position:absolute;inset-block-start:4px;box-sizing:border-box;pointer-events:auto;padding:0;border:0;border-radius:0;color:inherit;cursor:pointer;min-width:0}
@@ -2510,7 +2510,9 @@ select.tm-combo-native{position:absolute!important;width:1px!important;height:1p
   .workflow-type-paint{background-color:CanvasText;border-inline-end:1px solid Canvas;forced-color-adjust:none}
   .workflow-open-paint{background-color:Canvas;border:1px solid CanvasText}
   .workflow-type-swatch{border:1px solid CanvasText;background-color:Canvas}
-  .workflow-fact-point,.workflow-gap-paint{border:1px dotted CanvasText;background:Canvas}
+  .workflow-fact-point{border:1px solid CanvasText;background:Canvas}
+ .workflow-gap-paint{border:1px solid CanvasText;background:Canvas;forced-color-adjust:none}
+ .workflow-gap-paint.workflow-state-confirmed_wait{background:repeating-linear-gradient(0deg,Canvas 0 3px,CanvasText 3px 4px)}
 }
 .workflow-edge-fade{position:absolute;top:25px;bottom:0;width:28px;pointer-events:none;z-index:3}
 .workflow-edge-left{left:calc(var(--workflow-label-width) + 8px);background:linear-gradient(to right,var(--surface),color-mix(in srgb,var(--surface) 65%,transparent) 35%,transparent)}
