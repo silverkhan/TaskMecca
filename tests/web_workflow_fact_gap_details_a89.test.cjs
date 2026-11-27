@@ -62,3 +62,18 @@ test('B-5 paints only participation gaps and preserves the same phase across clo
  assert.equal(entry(completed),entry(open));
  assert.match(completed,/wf-kind-activity_unreported[^>]*data-workflow-state="unreported"/);
 });
+
+test('B-5 an overlapping reported wait has its own lane below tentative Activity',()=>{
+ const a=load('en'),p=payload(),row=p.workflow.rows[0];
+ const phase=row.intervals.find(interval=>interval.kind==='activity_open');
+ phase.start='2026-11-05T00:16:00.000Z';
+ const html=a.activityMetricsBody(p,'A89-FIXTURE');
+ const wait=html.match(/<button[^>]*data-workflow-gap="confirmed_wait"[^>]*>/)?.[0];
+ const run=html.match(/(<div class="workflow-run [^>]*>)<div class="workflow-run-surface is-open"/)?.[1];
+ assert.ok(wait);
+ assert.ok(run);
+ const waitTop=Number(wait.match(/inset-block-start:([\d.]+)px/)?.[1]);
+ const runTop=Number(run.match(/--workflow-run-top:([\d.]+)px/)?.[1]);
+ const runHeight=Number(run.match(/--workflow-run-height:([\d.]+)px/)?.[1]);
+ assert.ok(waitTop>=runTop+runHeight,'known wait is not painted behind tentative Activity');
+});

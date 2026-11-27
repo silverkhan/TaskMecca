@@ -6551,12 +6551,12 @@ function workflowPlotHTML(wf,prefs,ko,drawWindow=null){
   const selected=prefs.round==='all'?'all':String(prefs.round),visible=selected==='all'?rows:rows.filter(r=>workflowRowRounds(r).some(n=>String(n??'unknown')===selected));
   const originNS=workflowTimeNS(axis.start),origin=Date.parse(axis.start),relative=ns=>Number(ns-originNS)/1000000,pctNS=ns=>(relative(ns)-(view.start-origin))/span*100;
   const ticks=[0,.25,.5,.75,1].map(p=>'<span data-workflow-tick="'+p+'" style="left:'+p*100+'%;transform:translateX('+(p===0?0:p===1?-100:-50)+'%)">'+esc(workflowTimeLabel(view.start+span*p,view,ko))+'</span>').join('');
-  const gapHTML=(row,height)=>{
+  const gapHTML=(row,gaps,geometry,lanes)=>{
     const markers=workflowMarkers(wf,row).filter(marker=>marker.kind==='gap');
-    return workflowParticipationGaps(wf,row,selected).map(({status,from,to,index})=>{
+    return gaps.map(({status,from,to,index,separateLane})=>{
       if(relative(to)+origin<draw.start||relative(from)+origin>draw.end)return '';
-      const marker=markers[index];
-      return '<button type="button" class="workflow-gap-paint workflow-state-'+status+'" data-workflow-gap="'+esc(marker.value.status||'unmeasured')+'"'+workflowMarkerAttrs(marker,ko)+' style="left:'+pctNS(from)+'%;width:'+(Number(to-from)/1000000/span*100)+'%;height:'+height+'px"></button>';
+      const marker=markers[index],top=4+(separateLane?lanes*geometry.pitch:0);
+      return '<button type="button" class="workflow-gap-paint workflow-state-'+status+'" data-workflow-gap="'+esc(marker.value.status||'unmeasured')+'"'+workflowMarkerAttrs(marker,ko)+' style="left:'+pctNS(from)+'%;width:'+(Number(to-from)/1000000/span*100)+'%;height:'+geometry.height+'px;inset-block-start:'+top+'px"></button>';
     }).join('');
   };
   const intervalHTML=(row,interval,index,layout,run)=>{
@@ -6594,8 +6594,11 @@ function workflowPlotHTML(wf,prefs,ko,drawWindow=null){
       const stamp=at.toString(),lane=factCounts.get(stamp)||0;factCounts.set(stamp,lane+1);factLanes=Math.max(factLanes,lane+1);
       return '<button type="button" class="workflow-fact-point" data-workflow-fact="'+esc(marker.value.id||'')+'"'+workflowMarkerAttrs(marker,ko)+' data-workflow-fact-lane="'+lane+'" style="left:'+pctNS(at)+'%;top:'+(10+lane*28)+'px"></button>';
     }).join('');
-    const geometry=workflowLaneGeometry(layout.lanes,expanded),factTop=intervals.length?geometry.activityHeight:0,factRail=points?'<div class="workflow-fact-rail" style="top:'+factTop+'px;height:'+(geometry.factHeight*factLanes)+'px">'+points+'</div>':'';
-    return '<div class="workflow-agent-row" '+(intervals.some(i=>['activity','activity_open'].includes(i.kind))||facts.length||(row.gaps||[]).length?'data-workflow-row':'data-workflow-execution-row')+'="'+esc(row.id)+'"><div class="workflow-agent-label">'+label+results+workflowMarkerOptions(wf,row,prefs,ko)+(lane?'<button type="button" class="workflow-row-expand" data-workflow-row-expand="'+esc(row.id)+'" aria-expanded="'+expanded+'" aria-label="'+esc(workflowText(ko,(expanded?'접기: ':'펼치기: ')+(lane+1)+'개 동시 구간',(expanded?'Collapse: ':'Expand: ')+(lane+1)+' concurrent intervals'))+'">'+(lane+1)+'</button>':'')+'</div><div class="workflow-agent-plot"><div class="workflow-agent-track" style="height:'+Math.max(geometry.activityHeight,factTop+(points?geometry.factHeight*factLanes:0))+'px">'+gapHTML(row,geometry.height)+runs+factRail+'</div></div></div>';
+    const geometry=workflowLaneGeometry(layout.lanes,expanded);
+    const gaps=workflowParticipationGaps(wf,row,selected).map(gap=>({...gap,separateLane:gap.status==='confirmed_wait'&&layout.entries.some(entry=>entry.toNS>gap.from&&entry.fromNS<gap.to)}));
+    const activityHeight=geometry.activityHeight+(gaps.some(gap=>gap.separateLane)?geometry.pitch:0);
+    const factTop=intervals.length?activityHeight:0,factRail=points?'<div class="workflow-fact-rail" style="top:'+factTop+'px;height:'+(geometry.factHeight*factLanes)+'px">'+points+'</div>':'';
+    return '<div class="workflow-agent-row" '+(intervals.some(i=>['activity','activity_open'].includes(i.kind))||facts.length||(row.gaps||[]).length?'data-workflow-row':'data-workflow-execution-row')+'="'+esc(row.id)+'"><div class="workflow-agent-label">'+label+results+workflowMarkerOptions(wf,row,prefs,ko)+(lane?'<button type="button" class="workflow-row-expand" data-workflow-row-expand="'+esc(row.id)+'" aria-expanded="'+expanded+'" aria-label="'+esc(workflowText(ko,(expanded?'접기: ':'펼치기: ')+(lane+1)+'개 동시 구간',(expanded?'Collapse: ':'Expand: ')+(lane+1)+' concurrent intervals'))+'">'+(lane+1)+'</button>':'')+'</div><div class="workflow-agent-plot"><div class="workflow-agent-track" style="height:'+Math.max(activityHeight,factTop+(points?geometry.factHeight*factLanes:0))+'px">'+gapHTML(row,gaps,geometry,layout.lanes)+runs+factRail+'</div></div></div>';
   }).join('');
   return '<div class="workflow-ruler-row"><span>'+esc(workflowText(ko,'역할 · 회차','Role · round'))+'</span><div class="activity-time-ruler workflow-axis-track">'+ticks+'</div></div>'+rowHTML+(!rowHTML?'<p class="workflow-empty">'+esc(workflowText(ko,'실제 활동 구간 미측정 · 실행 보고는 근거에서 확인할 수 있습니다.','Actual activity unmeasured · execution reports are available in sources.'))+'</p>':'');
 }

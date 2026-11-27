@@ -208,8 +208,62 @@ func TestB5WorkflowKeepsObservedPhaseWhenTerminalReportClosesIt(t *testing.T) {
 		input.Now = now
 		v := phase(input)
 		if v.Kind != "activity_unreported" || !v.Start.Equal(start.OccurredAt) || v.End == nil || !v.End.Equal(terminal.OccurredAt) ||
-			v.Type != string(start.Type) || v.Evidence != start.Evidence || v.EndEventID != terminal.EventID || v.Measured || v.DurationMillis != nil {
+			v.Type != string(start.Type) || v.Evidence != start.Evidence || v.EndEventID != terminal.EventID ||
+			v.EndEvidenceSource != "" || v.RuntimeTerminal != nil || v.Measured || v.DurationMillis != nil {
 			t.Fatalf("closed and reloaded phase = %+v", v)
 		}
+	}
+}
+
+func TestB5PersistedTerminalSourceRequiresExactBoundary(t *testing.T) {
+	_, at := workflowFixture()
+	stamp := func(minute int) string { return at(minute).Format(time.RFC3339Nano) }
+	start := Event{EventID: "start", TaskID: "T", Action: Start, Role: RoleWorker, AgentID: "native", RuntimeAttemptID: "attempt", AssignmentID: "assignment", Type: Implementation, OccurredAt: at(2)}
+	terminal := start
+	terminal.EventID, terminal.Action, terminal.Source, terminal.OccurredAt = "end", Abandon, "runtime_terminal", at(5)
+	events := []Event{start, terminal}
+	for _, tc := range []struct {
+		name                string
+		source, want        runtimeobs.EvidenceSource
+		observed, completed int
+	}{
+		{name: "T3 with later observation", source: runtimeobs.EvidenceT3, want: runtimeobs.EvidenceT3, observed: 7, completed: 5},
+		{name: "T3 equal clocks", source: runtimeobs.EvidenceT3, want: runtimeobs.EvidenceT3, observed: 5, completed: 5},
+		{name: "T3 matching observation only", source: runtimeobs.EvidenceT3, observed: 5, completed: 4},
+		{name: "Hook exact end", source: runtimeobs.EvidenceHook, want: runtimeobs.EvidenceHook, observed: 5},
+		{name: "Hook different end", source: runtimeobs.EvidenceHook, observed: 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempt := runtimeobs.Attempt{
+				AttemptID: "attempt", TaskID: "T", AgentPath: "/root/controller/w", RuntimeAgentID: "native", SessionID: "native", Provider: "codex", TurnID: "turn",
+				BindingState: runtimeobs.BindingBound, BindingEvidence: map[string]string{"assignment_id": "assignment"},
+				Terminal: true, CurrentState: runtimeobs.StateCompleted, EndedAt: stamp(tc.observed), LastObservedAt: stamp(8),
+				StateEvidenceSource: tc.source, StateObservationQuality: runtimeobs.QualityObserved,
+			}
+			if tc.source == runtimeobs.EvidenceT3 {
+				attempt.NativeReceipt = &runtimeobs.T3Receipt{
+					Origin: "t3_local_projection_v2", ThreadID: "thread", RunID: "run", NativeAttemptID: "turn",
+					SessionID: "native", Provider: "codex", State: runtimeobs.StateCompleted, ObservedAt: stamp(8), CompletedAt: stamp(tc.completed),
+				}
+			}
+			w := SummarizeWorkflow(WorkflowInput{TaskID: "T", Events: events, Summary: Summarize("T", events), ExecutionObservations: []runtimeobs.Attempt{attempt}, Now: at(9)})
+			for _, row := range w.Rows {
+				for _, v := range row.Intervals {
+					if v.ID != start.EventID {
+						continue
+					}
+					if v.Kind != "activity_unreported" || v.End == nil || !v.End.Equal(terminal.OccurredAt) ||
+						v.EndEventID != terminal.EventID || v.EndEvidenceSource != tc.want || v.Measured || v.DurationMillis != nil {
+						t.Fatalf("persisted phase = %+v", v)
+					}
+					if tc.want == "" && v.RuntimeTerminal != nil || tc.want != "" && (v.RuntimeTerminal == nil ||
+						v.RuntimeTerminal.Source != tc.want || !v.RuntimeTerminal.ObservedAt.Equal(at(tc.observed))) {
+						t.Fatalf("terminal evidence = %+v", v.RuntimeTerminal)
+					}
+					return
+				}
+			}
+			t.Fatal("persisted phase missing")
+		})
 	}
 }

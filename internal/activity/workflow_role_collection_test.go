@@ -229,7 +229,15 @@ func TestA85RepairWaitDoesNotCrossNativeAttemptRows(t *testing.T) {
 	for _, id := range []string{"a", "b"} {
 		attempts = append(attempts, runtimeobs.Attempt{AttemptID: "attempt-" + id, TaskID: "A-85", AgentPath: "/root/controller/pairi", RuntimeAgentID: "native-" + id, SessionID: "native-" + id, Provider: "codex", BindingState: runtimeobs.BindingBound, BindingEvidence: map[string]string{"assignment_id": "assignment-" + id}, StartedAt: at(0).Format(time.RFC3339Nano), LastObservedAt: at(5).Format(time.RFC3339Nano), CurrentState: runtimeobs.StateRunning, StateEvidenceSource: runtimeobs.EvidenceHook, StateObservationQuality: runtimeobs.QualityObserved})
 	}
-	w := SummarizeWorkflow(WorkflowInput{TaskID: "A-85", Facts: facts, ExecutionObservations: attempts, Now: at(5)})
+	events := []Event{
+		{EventID: "open-phase", TaskID: "A-85", Role: RoleWorker, AgentID: "native-a", RuntimeAttemptID: "attempt-a", AssignmentID: "assignment-a", Action: Start, Type: Implementation, OccurredAt: at(0)},
+		{EventID: "other-start", TaskID: "A-85", Role: RoleWorker, AgentID: "native-b", RuntimeAttemptID: "attempt-b", AssignmentID: "assignment-b", Action: Start, Type: Implementation, OccurredAt: at(1)},
+		{EventID: "other-stop", TaskID: "A-85", Role: RoleWorker, AgentID: "native-b", RuntimeAttemptID: "attempt-b", AssignmentID: "assignment-b", Action: Stop, Type: Implementation, OccurredAt: at(3)},
+	}
+	w := SummarizeWorkflow(WorkflowInput{TaskID: "A-85", Events: events, Summary: Summarize("A-85", events), Facts: facts, ExecutionObservations: attempts, Now: at(5)})
+	if w.Measurement.AgentTimeMillis != 120000 || w.Measurement.ObservedWallMillis != 120000 {
+		t.Fatalf("confirmed wait or open phase inflated measured work: %+v", w.Measurement)
+	}
 	foundA := false
 	for _, r := range w.Rows {
 		for _, g := range r.Gaps {

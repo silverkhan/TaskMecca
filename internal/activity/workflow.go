@@ -435,7 +435,11 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		}
 		add(string(s.Role), s.AgentID, n, v)
 	}
-	terminalFor := workflowTerminalLookup(in)
+	lookupTerminal := workflowTerminalLookup(in)
+	terminalFor := func(id, actor, native, assignment string, start time.Time) (time.Time, runtimeobs.EvidenceSource, bool) {
+		boundary, ok := lookupTerminal(id, actor, native, assignment, start)
+		return boundary.observedAt, boundary.source, ok
+	}
 	addReportedPhase := func(start Event, terminal *Event) {
 		interval := WorkflowInterval{ID: start.EventID, Kind: "activity_open", Type: string(start.Type), Start: start.OccurredAt, AttemptID: start.RuntimeAttemptID, AssignmentID: start.AssignmentID, HandoffID: start.HandoffID, Evidence: start.Evidence, Explanation: start.Explanation, ExplanationLanguage: start.ExplanationLanguage}
 		interval.ExplanationOrigin = start.ExplanationOrigin
@@ -443,15 +447,22 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		interval.TaskRevision = start.TaskRevision
 		interval.Provider = start.Provider
 		interval.SessionID = start.SessionID
-		end, source, ended := terminalFor(start.RuntimeAttemptID, "", start.AgentID, start.AssignmentID, start.OccurredAt)
+		boundary, verified := lookupTerminal(start.RuntimeAttemptID, "", start.AgentID, start.AssignmentID, start.OccurredAt)
+		end := boundary.observedAt
 		if terminal != nil {
-			end, source, ended = terminal.OccurredAt, runtimeobs.EvidenceHook, true
+			end = terminal.OccurredAt
 			interval.EndEventID = terminal.EventID
+			// The persisted closure fixes the endpoint. Its legacy source
+			// field cannot identify which provider supplied that endpoint.
+			verified = verified && boundary.completedAt.Equal(end)
 		}
-		if ended {
+		if terminal != nil || verified {
 			// Runtime end bounds the unknown interval; it is not a measured phase end.
-			interval.Kind, interval.End, interval.EndEvidence, interval.EndEvidenceSource = "activity_unreported", &end, "native_terminal", source
-			interval.RuntimeTerminal = &WorkflowTerminalEvidence{ObservedAt: end, Source: source}
+			interval.Kind, interval.End, interval.EndEvidence = "activity_unreported", &end, "native_terminal"
+			if verified {
+				interval.EndEvidenceSource = boundary.source
+				interval.RuntimeTerminal = &WorkflowTerminalEvidence{ObservedAt: boundary.observedAt, Source: boundary.source}
+			}
 		}
 		add(string(start.Role), start.AgentID, roundNumber(start.OccurredAt, boundaries, known), interval)
 	}

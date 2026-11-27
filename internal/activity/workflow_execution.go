@@ -389,6 +389,9 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 						}
 					}
 				}
+				if piece.Status == "confirmed_wait" {
+					piece.Evidence[0].Reason = "Confirmed wait is tracked independently of measured Activity"
+				}
 				out = append(out, piece)
 			}
 		}
@@ -487,6 +490,19 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 				}
 			}
 		}
+		// Confirmed waits describe a particular attempt. Keep them even
+		// where a tentative phase or a concurrent interval spans the wait.
+		// Add them to the covered bounds so the complement can't duplicate them.
+		confirmed := []WorkflowGap{}
+		for _, s := range sources {
+			if s.status != "confirmed_wait" || !attempts[s.evidence.AttemptID] || !matches(r.AgentID, s.agent) {
+				continue
+			}
+			if wait, ok := clipInterval(s.start, s.end, lo, hi); ok {
+				confirmed = append(confirmed, WorkflowGap{Start: wait.start, End: wait.end})
+				displayed = append(displayed, wait)
+			}
+		}
 		sort.Slice(displayed, func(i, j int) bool { return displayed[i].start.Before(displayed[j].start) })
 		cursor := lo
 		gaps := []WorkflowGap{}
@@ -501,14 +517,19 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 		if cursor.Before(hi) {
 			gaps = append(gaps, WorkflowGap{Start: cursor, End: hi})
 		}
-		r.Gaps = append(outside, classify(gaps, r.AgentID, attempts)...)
+		r.Gaps = append(outside, classify(append(gaps, confirmed...), r.AgentID, attempts)...)
 		sort.SliceStable(r.Gaps, func(i, j int) bool { return r.Gaps[i].Start.Before(r.Gaps[j].Start) })
 	}
 }
 
 // Resolve the exact attempt and binding, never a logical name or another run.
 // Duplicate attempt candidates fail closed, including contradictory terminal/live states.
-func workflowTerminalLookup(in WorkflowInput) func(string, string, string, string, time.Time) (time.Time, runtimeobs.EvidenceSource, bool) {
+type workflowTerminalBoundary struct {
+	observedAt, completedAt time.Time
+	source                  runtimeobs.EvidenceSource
+}
+
+func workflowTerminalLookup(in WorkflowInput) func(string, string, string, string, time.Time) (workflowTerminalBoundary, bool) {
 	attempts := map[string]runtimeobs.Attempt{}
 	ambiguous := map[string]bool{}
 	for _, a := range in.ExecutionObservations {
@@ -517,40 +538,41 @@ func workflowTerminalLookup(in WorkflowInput) func(string, string, string, strin
 		}
 		attempts[a.AttemptID] = a
 	}
-	return func(id, actor, native, assignment string, start time.Time) (time.Time, runtimeobs.EvidenceSource, bool) {
+	return func(id, actor, native, assignment string, start time.Time) (workflowTerminalBoundary, bool) {
 		a, ok := attempts[id]
-		invalid := func() (time.Time, runtimeobs.EvidenceSource, bool) { return time.Time{}, "", false }
 		if !ok || id == "" || ambiguous[id] || a.TaskID != in.TaskID || a.BindingState != runtimeobs.BindingBound || !a.Terminal || a.RuntimeAgentID == "" || a.SessionID == "" || a.Provider == "" || !runtimeobs.HasObservedExecution(a) {
-			return invalid()
+			return workflowTerminalBoundary{}, false
 		}
 		if (actor != "" && actor != a.AgentPath) || (native != "" && !workflowAttemptAlias(a, native)) || (assignment != "" && assignment != a.BindingEvidence["assignment_id"]) {
-			return invalid()
+			return workflowTerminalBoundary{}, false
 		}
 		if boundNative := a.BindingEvidence["runtime_agent_id"]; boundNative != "" && boundNative != a.RuntimeAgentID {
-			return invalid()
+			return workflowTerminalBoundary{}, false
 		}
 		switch a.CurrentState {
 		case runtimeobs.StateCompleted, runtimeobs.StateErrored, runtimeobs.StateInterrupted, runtimeobs.StateShutdown:
 		default:
-			return invalid()
+			return workflowTerminalBoundary{}, false
 		}
 		end, valid := workflowTime(a.EndedAt)
 		if !valid || end.Before(start) || end.After(in.Now) {
-			return invalid()
+			return workflowTerminalBoundary{}, false
 		}
+		completion := end
 		if a.StateEvidenceSource == runtimeobs.EvidenceT3 {
 			r := a.NativeReceipt
 			if r == nil || r.ThreadID == "" || r.RunID == "" {
-				return invalid()
+				return workflowTerminalBoundary{}, false
 			}
 			completed, valid := workflowTime(r.CompletedAt)
-			// Folded EndedAt is the observation boundary, not native CompletedAt.
-			// Preserve that clock: do not backdate an Activity or invent phase time.
+			// Persisted terminal Activity uses exact native completion.
+			// The folded observation clock remains available separately.
 			observed, observedOK := workflowTime(r.ObservedAt)
 			if !valid || !observedOK || completed.After(observed) || completed.After(end) || observed.After(in.Now) {
-				return invalid()
+				return workflowTerminalBoundary{}, false
 			}
+			completion = completed
 		}
-		return end, a.StateEvidenceSource, true
+		return workflowTerminalBoundary{observedAt: end, completedAt: completion, source: a.StateEvidenceSource}, true
 	}
 }
