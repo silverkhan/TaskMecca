@@ -112,13 +112,14 @@ func readActivityWorkflow(project, task string, events []activity.Event, summary
 	}
 	snapshot, _ := control["snapshot"].(map[string]any)
 	revision := fmt.Sprintf("%d:%s|%d:%s|%s|%v|%v|%v", len(events), lastEvent, len(facts), lastFact, cached.checkedAt.Format(time.RFC3339Nano), snapshot["version"], snapshot["trust"], snapshot["source_revision"]) + "|" + string(observationRevision) + fmt.Sprint(observationErr)
+	input := activity.WorkflowInput{ExecutionObservations: observations, TaskID: task, Events: events, Summary: summary, Facts: facts, Handoffs: cached.ledger.Handoffs, Control: control, Now: now}
 	workflowResponseCache.Lock()
 	prior, found := workflowResponseCache.items[key]
 	workflowResponseCache.Unlock()
 	if found && prior.revision == revision && now.Sub(prior.at) < 2*time.Second {
-		return attachReviewerPresentation(project, task, activity.AttachExecutionCoverage(project, task, prior.value))
+		return attachReviewerPresentation(project, task, activity.AttachExecutionCoverage(project, task, prior.value, input))
 	}
-	out := activity.SummarizeWorkflow(activity.WorkflowInput{ExecutionObservations: observations, TaskID: task, Events: events, Summary: summary, Facts: facts, Handoffs: cached.ledger.Handoffs, Control: control, Now: now})
+	out := activity.SummarizeWorkflow(input)
 	out.Snapshot["execution_evidence_source"] = "runtime_ledger_read_only"
 	if observationErr != nil {
 		out.Snapshot["execution_evidence_error"] = observationErr.Error()
@@ -149,7 +150,7 @@ func readActivityWorkflow(project, task string, events []activity.Event, summary
 	}
 	workflowResponseCache.items[key] = workflowResponseEntry{at: now, revision: revision, value: out}
 	workflowResponseCache.Unlock()
-	return attachReviewerPresentation(project, task, activity.AttachExecutionCoverage(project, task, out))
+	return attachReviewerPresentation(project, task, activity.AttachExecutionCoverage(project, task, out, input))
 }
 
 func attachReviewerPresentation(project, task string, w activity.Workflow) activity.Workflow {

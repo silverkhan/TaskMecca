@@ -2474,7 +2474,6 @@ select.tm-combo-native{position:absolute!important;width:1px!important;height:1p
 .workflow-type-reference{display:flex;flex-wrap:wrap;gap:6px 16px;padding:0;margin:0 0 14px;list-style:none;color:var(--text)}
 .workflow-type-reference>li{display:flex;align-items:center;gap:6px;min-width:0;overflow-wrap:anywhere}
 .workflow-legend-help .workflow-state-legend{margin-bottom:8px;font-size:11px}
-.workflow-unmeasured-clip .workflow-state-unmeasured{background:transparent;border-block-end:1px dotted color-mix(in srgb,var(--muted) 35%,transparent)}
 @media(max-width:720px){.workflow-legend-help>summary{min-height:36px}.workflow-type-legend,.workflow-type-reference{gap:6px 12px}}
 
 .workflow-view .activity-type-row>span{display:flex;align-items:center;gap:6px;overflow-wrap:anywhere}
@@ -2487,10 +2486,7 @@ select.tm-combo-native{position:absolute!important;width:1px!important;height:1p
 .workflow-state-unmeasured{background:color-mix(in srgb,var(--muted) 7%,transparent);border-block-end:1px dotted color-mix(in srgb,var(--muted) 22%,transparent)}
 .workflow-state-native_observed{background:color-mix(in srgb,var(--muted) 4%,transparent);border-block:1px dashed color-mix(in srgb,var(--muted) 35%,transparent)}
 .workflow-state-collection_failed{background:repeating-linear-gradient(45deg,var(--surface) 0 3px,color-mix(in srgb,var(--muted) 40%,var(--surface)) 3px 4px);border-block:1px dotted var(--muted)}
-.workflow-unmeasured-row{display:grid;grid-template-columns:var(--workflow-label-width) minmax(0,1fr);align-items:center;min-height:26px;color:var(--muted);font-size:10px}
-.workflow-unmeasured-clip{overflow:hidden;height:10px;margin:0 8px}
-.workflow-unmeasured-clip .workflow-coverage-track{height:10px}
-.workflow-gap-paint{position:absolute;inset-block:0;box-sizing:border-box;pointer-events:auto;padding:0;border-inline:0;border-block-start:0;border-radius:0;color:inherit;cursor:pointer;min-width:0}
+.workflow-gap-paint{position:absolute;inset-block-start:4px;box-sizing:border-box;pointer-events:auto;padding:0;border:0;border-radius:0;color:inherit;cursor:pointer;min-width:0}
 .workflow-fact-point{position:absolute;top:10px;width:7px;height:7px;padding:0;min-width:0;border:1px solid var(--muted);border-radius:0;background:var(--surface);transform:translateX(-50%) rotate(45deg);box-sizing:border-box;cursor:pointer}
 .workflow-fact-point::after{content:"";position:absolute;inset:-6px}
 :is(.workflow-fact-point,.workflow-gap-paint):is(:hover,:focus-visible,.is-selected){outline:2px solid var(--accent);outline-offset:2px;z-index:3}
@@ -2499,9 +2495,6 @@ select.tm-combo-native{position:absolute!important;width:1px!important;height:1p
 .workflow-agent-label:has(>.workflow-marker-options){position:relative;flex-wrap:wrap}
 .workflow-agent-label:has(>.workflow-marker-options)>.workflow-row-label{flex:1 0 100%}
 .workflow-agent-label>.workflow-marker-options{margin-inline-start:12px}
-.workflow-unmeasured-row>span{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px}
-.workflow-gap-paint.workflow-state-native_observed{border-block:1px dashed color-mix(in srgb,var(--muted) 35%,transparent)}
-.workflow-gap-paint.workflow-state-collection_failed{border-block:1px dotted var(--muted)}
 .workflow-marker-options[open]>div{position:absolute;inset-inline-start:0;top:100%;z-index:6;width:min(300px,65vw);max-height:260px;overflow:auto;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.18);padding:4px}
 .workflow-marker-option{display:block;width:100%;min-height:44px;padding:8px;text-align:start;color:var(--text);background:transparent;border:0;border-radius:4px;white-space:normal;overflow-wrap:anywhere;font:12px/1.5 var(--font-family,system-ui);cursor:pointer}
 .workflow-marker-option small{display:block;color:var(--muted);font-variant-numeric:tabular-nums}
@@ -2634,8 +2627,8 @@ select.tm-combo-native{position:absolute!important;width:1px!important;height:1p
 .workflow-brief-evidence>span{color:var(--muted)}
 
 /* Evidence boundaries use the incumbent neutral palette, never measured fills. */
-.workflow-state-before_participation,.workflow-state-after_participation{background:transparent;opacity:.5;border:1px dashed currentColor}
-.workflow-interval.wf-kind-operation_execution,.workflow-interval.wf-kind-execution_report,.workflow-interval.wf-kind-activity_unreported{background:var(--surface-2);border:1px dashed currentColor;min-width:3px}
+.workflow-interval.wf-kind-operation_execution,.workflow-interval.wf-kind-execution_report{background:var(--surface-2);border:1px solid currentColor;min-width:3px}
+.workflow-interval.wf-kind-activity_unreported{background:color-mix(in srgb,var(--wf-type-color) 40%,var(--surface));border:1px solid var(--wf-type-color);min-width:3px}
 .workflow-session-activities{padding-inline-start:1.25rem;margin-block:1rem}
 .workflow-session-activities li{margin-block:1rem}
 .workflow-session-activities p{margin-block:.25rem;overflow-wrap:anywhere}

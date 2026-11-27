@@ -259,7 +259,7 @@ func ReadExecutionCoverage(project, task string, w Workflow) ExecutionCoverage {
 // AttachExecutionCoverage preserves the A90 Workflow type and all measurement
 // fields. Detail lives under reporting.roles[].execution_coverage. Copy the
 // reporting slice before enrichment so shared workflow-cache values stay pure.
-func AttachExecutionCoverage(project, task string, w Workflow) Workflow {
+func AttachExecutionCoverage(project, task string, w Workflow, input WorkflowInput) Workflow {
 	detail := ReadExecutionCoverage(project, task, w)
 	w.Reporting.Roles = append([]RoleReportingCoverage(nil), w.Reporting.Roles...)
 	byRole := map[string][]ExecutionCoverageItem{}
@@ -292,6 +292,7 @@ func AttachExecutionCoverage(project, task string, w Workflow) Workflow {
 		w.Reporting.Roles[idx].ExecutionCoverage = &d
 	}
 	workflowAttachOperationIntervals(&w, detail)
+	workflowGapEvidence(input, &w)
 	workflowDiagnoseCoverage(&w)
 	for _, key := range []string{"execution_evidence_error", "handoff_error"} {
 		if cause, ok := w.Snapshot[key].(string); ok && cause != "" {
@@ -342,6 +343,20 @@ func workflowAttachOperationIntervals(w *Workflow, detail ExecutionCoverage) {
 		w.Rows[i].Intervals = append([]WorkflowInterval(nil), w.Rows[i].Intervals...)
 	}
 	seen := map[string]bool{}
+	operationActors := map[string]string{}
+	for _, item := range detail.Items {
+		if item.Boundary == nil || item.NativeID == "" || item.AttemptID == "" || (item.Category != "closed_operation" && item.Category != "open_start") {
+			continue
+		}
+		key := item.Role + "|" + item.AttemptID
+		actor := item.Boundary.Provider + "|" + item.NativeID
+		if prior, ok := operationActors[key]; ok && prior != actor {
+			operationActors[key] = ""
+		} else {
+			operationActors[key] = actor
+		}
+	}
+
 	for _, item := range detail.Items {
 		if item.Boundary == nil || item.Boundary.Provider == "" || item.NativeID == "" || item.AttemptID == "" || item.OperationID == "" || (item.Category != "closed_operation" && item.Category != "open_start") {
 			continue
@@ -360,48 +375,46 @@ func workflowAttachOperationIntervals(w *Workflow, detail ExecutionCoverage) {
 			continue
 		}
 		seen[key] = true
-		index := -1
+		index, factIndex, factMatches := -1, -1, 0
+		actor := item.Boundary.Provider + "|" + item.NativeID
+		actorRowID := "operation|" + item.Role + "|" + actor
 		for i, r := range w.Rows {
-			if r.Role != item.Role || r.SessionIdentity == nil || r.SessionIdentity.Status != "verified" || r.SessionIdentity.NativeID != item.NativeID || r.SessionIdentity.Provider != item.Boundary.Provider {
+			if r.Role != item.Role {
 				continue
 			}
-			for _, a := range r.SessionIdentity.Attempts {
-				if a.AttemptID == item.AttemptID {
+			if r.ID == actorRowID {
+				index = i
+				continue
+			}
+			if r.SessionIdentity != nil && r.SessionIdentity.Status == "verified" {
+				if r.SessionIdentity.NativeID == item.NativeID && r.SessionIdentity.Provider == item.Boundary.Provider {
 					index = i
 				}
+				continue
+			}
+			matched, conflicting := false, false
+			for _, fact := range r.RoleFacts {
+				if opActor, exists := operationActors[r.Role+"|"+fact.AttemptID]; exists {
+					conflicting = conflicting || opActor != actor
+					matched = matched || fact.AttemptID == item.AttemptID && fact.Source == "handoff_journal"
+				}
+			}
+			if !conflicting && (r.AgentID == item.NativeID || matched) {
+				factIndex = i
+				factMatches++
 			}
 		}
+		if index < 0 && factMatches == 1 {
+			index = factIndex
+			w.Rows[index].ID = actorRowID
+			w.Rows[index].AgentID = item.NativeID
+		}
 		if index < 0 {
-			w.Rows = append(w.Rows, WorkflowRow{ID: "operation|" + key, Role: item.Role, AgentID: item.NativeID, RoundStatus: "unclassified", Intervals: []WorkflowInterval{}, RoleFacts: []WorkflowRoleFact{}, Gaps: []WorkflowGap{}})
+			w.Rows = append(w.Rows, WorkflowRow{ID: actorRowID, Role: item.Role, AgentID: item.NativeID, RoundStatus: "unclassified", Intervals: []WorkflowInterval{}, RoleFacts: []WorkflowRoleFact{}, Gaps: []WorkflowGap{}})
 			index = len(w.Rows) - 1
 		}
 		b := item.Boundary
 		v := WorkflowInterval{ID: "operation|" + key, Kind: "operation_execution", Type: "operation", Start: item.Start, End: item.End, Measured: false, AttemptID: item.AttemptID, OperationID: item.OperationID, Scope: item.Scope, Evidence: item.Reason, Explanation: b.Explanation, ExplanationLanguage: b.ExplanationLanguage, ExplanationOrigin: b.ExplanationOrigin}
 		w.Rows[index].Intervals = append(w.Rows[index].Intervals, v)
-		if item.End != nil {
-			first, last := item.Start, *item.End
-			if prior := w.Rows[index].Participation; prior != nil {
-				if prior.Start.Before(first) {
-					first = prior.Start
-				}
-				if prior.End.After(last) {
-					last = prior.End
-				}
-			}
-			w.Rows[index].Participation = &WorkflowParticipation{Start: first, End: last, Basis: "observed_bounds_with_exact_operation_task_association_shared_not_exclusive", Status: "bounded"}
-			gaps := []WorkflowGap{}
-			for _, g := range w.Rows[index].Gaps {
-				if g.Status == "before_participation" && g.End.After(first) {
-					g.End = first
-				}
-				if g.Status == "after_participation" && g.Start.Before(last) {
-					g.Start = last
-				}
-				if g.End.After(g.Start) {
-					gaps = append(gaps, g)
-				}
-			}
-			w.Rows[index].Gaps = gaps
-		}
 	}
 }

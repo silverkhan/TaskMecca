@@ -166,12 +166,12 @@ func TestExecutionCoverageDetailFixtureAndCacheIsolation(t *testing.T) {
 	appendAt("apply", "phase", 3, nil)
 	appendAt("tasks", "task_link", 5, []string{"A-1", "A-2"})
 	w := Workflow{TaskID: "A-1", Reporting: ReportingCoverage{Roles: []RoleReportingCoverage{{Role: "registrar", Status: "not_recorded"}}}}
-	one := AttachExecutionCoverage(p, "A-1", w)
+	one := AttachExecutionCoverage(p, "A-1", w, WorkflowInput{TaskID: "A-1", Now: w.ComputedAt})
 	if w.Reporting.Roles[0].ExecutionCoverage != nil {
 		t.Fatal("shared cache mutated")
 	}
 	appendAt("end", "end", 8, nil)
-	two := AttachExecutionCoverage(p, "A-1", w)
+	two := AttachExecutionCoverage(p, "A-1", w, WorkflowInput{TaskID: "A-1", Now: w.ComputedAt})
 	if len(one.Reporting.Roles[0].ExecutionCoverage.Items) == len(two.Reporting.Roles[0].ExecutionCoverage.Items) {
 		t.Fatal("persisted boundary change hidden by workflow cache")
 	}

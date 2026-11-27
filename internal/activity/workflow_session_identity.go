@@ -50,7 +50,7 @@ func workflowSessionRows(in WorkflowInput, rows map[string]*WorkflowRow) map[str
 		if native := a.BindingEvidence["runtime_agent_id"]; native != "" && native != a.RuntimeAgentID {
 			continue
 		}
-		if a.StateEvidenceSource == runtimeobs.EvidenceT3 && (a.NativeReceipt.ThreadID == "" || a.NativeReceipt.RunID == "" || a.NativeReceipt.ThreadID == a.SessionID) {
+		if a.StateEvidenceSource == runtimeobs.EvidenceT3 && (a.NativeReceipt == nil || a.NativeReceipt.ThreadID == "" || a.NativeReceipt.RunID == "" || a.NativeReceipt.ThreadID == a.SessionID) {
 			continue
 		}
 		conflict := false
@@ -58,7 +58,7 @@ func workflowSessionRows(in WorkflowInput, rows map[string]*WorkflowRow) map[str
 			if e.TaskID != in.TaskID || e.RuntimeAttemptID != a.AttemptID {
 				continue
 			}
-			if string(e.Role) != role || (e.AgentID != a.RuntimeAgentID && e.AgentID != a.AgentPath) || (e.SessionID != "" && e.SessionID != a.SessionID) || (e.Provider != "" && e.Provider != a.Provider) || !workflowSessionAssociation(in, a, e.AssignmentID, e.HandoffID) {
+			if string(e.Role) != role || !workflowAttemptAlias(a, e.AgentID) || (e.SessionID != "" && e.SessionID != a.SessionID) || (e.Provider != "" && e.Provider != a.Provider) || !workflowSessionAssociation(in, a, e.AssignmentID, e.HandoffID) {
 				conflict = true
 			}
 		}
@@ -66,10 +66,32 @@ func workflowSessionRows(in WorkflowInput, rows map[string]*WorkflowRow) map[str
 			attempts[a.AttemptID] = a
 		}
 	}
+	// Lifecycle actors can be recorded as a role path, with an attempt
+	// belonging to the subject of the transition. Resolve that path only
+	// when task-local evidence identifies one native actor.
+	paths := map[string]runtimeobs.Attempt{}
+	ambiguousPaths := map[string]bool{}
+	for _, a := range attempts {
+		if !workflowSessionAssociation(in, a, "", "") {
+			continue
+		}
+		if prior, ok := paths[a.AgentPath]; ok && (prior.Provider != a.Provider || prior.SessionID != a.SessionID) {
+			ambiguousPaths[a.AgentPath] = true
+		}
+		if prior, ok := paths[a.AgentPath]; !ok || a.AttemptID < prior.AttemptID {
+			paths[a.AgentPath] = a
+		}
+	}
 	result := map[string]*WorkflowRow{}
-	resolve := func(row *WorkflowRow, attempt, assignment, handoff string) *WorkflowRow {
+	resolve := func(row *WorkflowRow, attempt, assignment, handoff string, lifecycleActor bool) *WorkflowRow {
 		a, ok := attempts[attempt]
-		ok = ok && row.Role == workflowActorRole(a.AgentPath) && (row.AgentID == a.AgentPath || row.AgentID == a.RuntimeAgentID) && workflowSessionAssociation(in, a, assignment, handoff)
+		if lifecycleActor && handoff == "" && (attempt == "" || ok && row.Role != workflowActorRole(a.AgentPath)) && !ambiguousPaths[row.AgentID] {
+			a, ok = paths[row.AgentID]
+			if ok {
+				attempt, assignment = a.AttemptID, ""
+			}
+		}
+		ok = ok && row.Role == workflowActorRole(a.AgentPath) && workflowAttemptAlias(a, row.AgentID) && workflowSessionAssociation(in, a, assignment, handoff)
 		key := row.ID
 		if ok {
 			key = fmt.Sprintf("%s|session:%s:%s", row.Role, a.Provider, a.SessionID)
@@ -121,10 +143,10 @@ func workflowSessionRows(in WorkflowInput, rows map[string]*WorkflowRow) map[str
 	}
 	for _, row := range rows {
 		if len(row.Intervals)+len(row.RoleFacts) == 0 {
-			resolve(row, "", "", "")
+			resolve(row, "", "", "", false)
 		}
 		for _, v := range row.Intervals {
-			out := resolve(row, v.AttemptID, v.AssignmentID, v.HandoffID)
+			out := resolve(row, v.AttemptID, v.AssignmentID, v.HandoffID, false)
 			v.Round = workflowRoundCopy(row.Round)
 			v.RoundStatus = row.RoundStatus
 			out.Intervals = append(out.Intervals, v)
@@ -137,7 +159,7 @@ func workflowSessionRows(in WorkflowInput, rows map[string]*WorkflowRow) map[str
 			}
 		}
 		for _, f := range row.RoleFacts {
-			out := resolve(row, f.AttemptID, f.AssignmentID, f.HandoffID)
+			out := resolve(row, f.AttemptID, f.AssignmentID, f.HandoffID, f.Source == "lifecycle_ledger" || f.Source == "controller_report" || f.Source == "registrar_report")
 			f.Round = workflowRoundCopy(row.Round)
 			f.RoundStatus = row.RoundStatus
 			out.RoleFacts = append(out.RoleFacts, f)
@@ -162,6 +184,10 @@ func workflowSessionRows(in WorkflowInput, rows map[string]*WorkflowRow) map[str
 		})
 	}
 	return result
+}
+
+func workflowAttemptAlias(a runtimeobs.Attempt, actor string) bool {
+	return actor != "" && (actor == a.AgentPath || actor == a.RuntimeAgentID || actor == a.SessionID || a.NativeReceipt != nil && actor == a.NativeReceipt.ThreadID)
 }
 
 func roundKey(n *int) string {

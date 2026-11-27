@@ -435,42 +435,69 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		add(string(s.Role), s.AgentID, n, v)
 	}
 	terminalFor := workflowTerminalLookup(in)
-	latestWorker := (*Event)(nil)
-	latestOpen := (*Event)(nil)
-	for _, history := range eventByActor {
-		if len(history) == 0 {
-			continue
+	addReportedPhase := func(start Event, terminal *Event) {
+		interval := WorkflowInterval{ID: start.EventID, Kind: "activity_open", Type: string(start.Type), Start: start.OccurredAt, AttemptID: start.RuntimeAttemptID, AssignmentID: start.AssignmentID, HandoffID: start.HandoffID, Evidence: start.Evidence, Explanation: start.Explanation, ExplanationLanguage: start.ExplanationLanguage}
+		interval.ExplanationOrigin = start.ExplanationOrigin
+		interval.ContractSHA256 = start.ContractSHA256
+		interval.TaskRevision = start.TaskRevision
+		interval.Provider = start.Provider
+		interval.SessionID = start.SessionID
+		end, source, ended := terminalFor(start.RuntimeAttemptID, "", start.AgentID, start.AssignmentID, start.OccurredAt)
+		if terminal != nil {
+			end, source, ended = terminal.OccurredAt, runtimeobs.EvidenceHook, true
+			interval.Evidence = terminal.Evidence
 		}
-		latest := history[0]
-		for _, e := range history[1:] {
-			if e.OccurredAt.After(latest.OccurredAt) || (e.OccurredAt.Equal(latest.OccurredAt) && (e.RecordedAt.After(latest.RecordedAt) || (e.RecordedAt.Equal(latest.RecordedAt) && e.EventID > latest.EventID))) {
-				latest = e
-			}
-		}
-		if latest.Action != Start && latest.Action != Switch {
-			continue
-		}
-		if latestOpen == nil || latest.OccurredAt.After(latestOpen.OccurredAt) {
-			copy := latest
-			latestOpen = &copy
-		}
-		interval := WorkflowInterval{ID: latest.EventID, Kind: "activity_open", Type: string(latest.Type), Start: latest.OccurredAt, AttemptID: latest.RuntimeAttemptID, AssignmentID: latest.AssignmentID, HandoffID: latest.HandoffID, Evidence: latest.Evidence, Explanation: latest.Explanation, ExplanationLanguage: latest.ExplanationLanguage}
-		interval.ExplanationOrigin = latest.ExplanationOrigin
-		interval.ContractSHA256 = latest.ContractSHA256
-		interval.TaskRevision = latest.TaskRevision
-		interval.Provider = latest.Provider
-		interval.SessionID = latest.SessionID
-		if end, source, ok := terminalFor(latest.RuntimeAttemptID, "", latest.AgentID, latest.AssignmentID, latest.OccurredAt); ok {
+		if ended {
 			// Runtime end bounds the unknown interval; it is not a measured phase end.
 			interval.Kind, interval.End, interval.EndEvidence, interval.EndEvidenceSource = "activity_unreported", &end, "native_terminal", source
 			interval.RuntimeTerminal = &WorkflowTerminalEvidence{ObservedAt: end, Source: source}
 		}
-		add(string(latest.Role), latest.AgentID, roundNumber(latest.OccurredAt, boundaries, known), interval)
-		if latest.Role == RoleWorker && (latestWorker == nil || latest.OccurredAt.After(latestWorker.OccurredAt)) {
-			copy := latest
-			latestWorker = &copy
+		add(string(start.Role), start.AgentID, roundNumber(start.OccurredAt, boundaries, known), interval)
+	}
+	latestWorker := (*Event)(nil)
+	latestOpen := (*Event)(nil)
+	for _, history := range eventByActor {
+		sort.SliceStable(history, func(i, j int) bool {
+			a, b := history[i], history[j]
+			if !a.OccurredAt.Equal(b.OccurredAt) {
+				return a.OccurredAt.Before(b.OccurredAt)
+			}
+			if !a.RecordedAt.Equal(b.RecordedAt) {
+				return a.RecordedAt.Before(b.RecordedAt)
+			}
+			return a.EventID < b.EventID
+		})
+		var open *Event
+		for i := range history {
+			e := &history[i]
+			switch e.Action {
+			case Start:
+				if open == nil {
+					open = e
+				}
+			case Switch:
+				if open != nil {
+					open = e
+				}
+			case Stop, Abandon:
+				if open != nil && e.Action == Abandon && e.Source == "runtime_terminal" {
+					addReportedPhase(*open, e)
+				}
+				open = nil
+			}
+		}
+		if open == nil {
+			continue
+		}
+		addReportedPhase(*open, nil)
+		if latestOpen == nil || open.OccurredAt.After(latestOpen.OccurredAt) {
+			latestOpen = open
+		}
+		if open.Role == RoleWorker && (latestWorker == nil || open.OccurredAt.After(latestWorker.OccurredAt)) {
+			latestWorker = open
 		}
 	}
+
 	facts := []LifecycleFact{}
 	for _, f := range in.Facts {
 		if f.TaskID == in.TaskID {

@@ -434,6 +434,8 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 			include(v.Start)
 			if v.End != nil {
 				include(*v.End)
+			} else if v.Kind == "activity_open" || v.Kind == "operation_execution" {
+				include(*w.Axis.End)
 			}
 		}
 		for _, f := range r.RoleFacts {
@@ -469,18 +471,22 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 			}
 			r.Participation = &WorkflowParticipation{Start: first, End: last, Basis: "observed_bounds_not_exclusive_presence", Status: "bounded"}
 		}
-		measured := []timingInterval{}
+		displayed := []timingInterval{}
 		for _, v := range r.Intervals {
-			if v.Measured && v.End != nil {
-				if x, ok := clipInterval(v.Start, *v.End, lo, hi); ok {
-					measured = append(measured, x)
+			end := v.End
+			if end == nil && (v.Kind == "activity_open" || v.Kind == "operation_execution") {
+				end = w.Axis.End
+			}
+			if end != nil && v.Kind != "native_observed" {
+				if x, ok := clipInterval(v.Start, *end, lo, hi); ok {
+					displayed = append(displayed, x)
 				}
 			}
 		}
-		sort.Slice(measured, func(i, j int) bool { return measured[i].start.Before(measured[j].start) })
+		sort.Slice(displayed, func(i, j int) bool { return displayed[i].start.Before(displayed[j].start) })
 		cursor := lo
 		gaps := []WorkflowGap{}
-		for _, v := range measured {
+		for _, v := range displayed {
 			if v.start.After(cursor) {
 				gaps = append(gaps, WorkflowGap{Start: cursor, End: v.start})
 			}
@@ -513,7 +519,7 @@ func workflowTerminalLookup(in WorkflowInput) func(string, string, string, strin
 		if !ok || id == "" || ambiguous[id] || a.TaskID != in.TaskID || a.BindingState != runtimeobs.BindingBound || !a.Terminal || a.RuntimeAgentID == "" || a.SessionID == "" || a.Provider == "" || !runtimeobs.HasObservedExecution(a) {
 			return invalid()
 		}
-		if (actor != "" && actor != a.AgentPath) || (native != "" && native != a.RuntimeAgentID) || (assignment != "" && assignment != a.BindingEvidence["assignment_id"]) {
+		if (actor != "" && actor != a.AgentPath) || (native != "" && !workflowAttemptAlias(a, native)) || (assignment != "" && assignment != a.BindingEvidence["assignment_id"]) {
 			return invalid()
 		}
 		if boundNative := a.BindingEvidence["runtime_agent_id"]; boundNative != "" && boundNative != a.RuntimeAgentID {
