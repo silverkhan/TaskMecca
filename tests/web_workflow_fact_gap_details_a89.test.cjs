@@ -42,3 +42,23 @@ test('marker wiring participates in floating, input, refresh and focus reconcili
  assert.match(source,/focusedMarker/);assert.match(source,/workflowMarkerOptions/);
  const css=fs.readFileSync(path.join(web,'style.css'),'utf8');assert.match(css,/workflow-marker-option[^}]*min-height:44px/);assert.match(css,/workflow-fact-point[^\n]*focus-visible/);
 });
+
+test('B-5 paints only participation gaps and preserves the same phase across closure',()=>{
+ const a=load('en'),p=payload(),wf=p.workflow,row=wf.rows[0];
+ row.gaps.push({status:'before_participation',start:wf.axis.start,end:'2026-11-05T00:01:00.000Z'});
+ const open=a.activityMetricsBody(p,'A89-FIXTURE');
+ assert.match(open,/class="workflow-gap-paint workflow-state-confirmed_wait" data-workflow-gap="confirmed_wait"/);
+ assert.match(open,/class="workflow-gap-paint workflow-state-unmeasured" data-workflow-gap="native_observed"/);
+ assert.doesNotMatch(open,/data-workflow-gap="(?:before|after)_participation"|class="workflow-unmeasured-row"/);
+ assert.match(open,/Observed facts and unmeasured interval evidence[\s\S]*Before observed participation/);
+ const phase=row.intervals.find(interval=>interval.kind==='activity_open');
+ const entry=html=>[...html.matchAll(/data-workflow-entry="([^"]+)"/g)].map(match=>match[1]).find(key=>key.includes('&quot;open&quot;'));
+ assert.ok(entry(open));
+ phase.kind='activity_unreported';
+ phase.end='2026-11-05T00:45:00.000Z';
+ phase.end_evidence='native_terminal';
+ phase.end_evidence_source='hook';
+ const completed=a.activityMetricsBody(p,'A89-FIXTURE');
+ assert.equal(entry(completed),entry(open));
+ assert.match(completed,/wf-kind-activity_unreported[^>]*data-workflow-state="unreported"/);
+});

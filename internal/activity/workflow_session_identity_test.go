@@ -422,3 +422,26 @@ func TestA97SourceHandoffKeepsCounterpartDistinct(t *testing.T) {
 		})
 	}
 }
+
+func TestB5WorkflowCombinesAttemptAliasesAndResumeWithoutCombiningDistinctAgents(t *testing.T) {
+	_, at := workflowFixture()
+	path := "/root/controller/worker"
+	first := a97Attempt("first", "runtime-first", path)
+	first.SessionID = "session-one"
+	first.NativeReceipt = &runtimeobs.T3Receipt{ThreadID: "thread-one", RunID: "t3-run"}
+	resume := a97Attempt("resume", "runtime-resume", path)
+	resume.SessionID = first.SessionID
+	other := a97Attempt("other", "native-other", path)
+	rows := map[string]*WorkflowRow{
+		"first": {ID: "first", Role: "worker", AgentID: first.NativeReceipt.ThreadID, Intervals: []WorkflowInterval{{ID: "first-phase", AttemptID: first.AttemptID}}},
+		"next":  {ID: "next", Role: "worker", AgentID: resume.RuntimeAgentID, Intervals: []WorkflowInterval{{ID: "resumed-phase", AttemptID: resume.AttemptID}}},
+		"other": {ID: "other", Role: "worker", AgentID: other.SessionID, Intervals: []WorkflowInterval{{ID: "other-phase", AttemptID: other.AttemptID}}},
+	}
+	input := WorkflowInput{TaskID: "T", ExecutionObservations: []runtimeobs.Attempt{first, resume, other}, Now: at(12)}
+	got := workflowSessionRows(input, rows)
+	joined := got["worker|session:codex:session-one"]
+	distinct := got["worker|session:codex:native-other"]
+	if len(got) != 2 || joined == nil || distinct == nil || len(joined.Intervals) != 2 || len(joined.SessionIdentity.Attempts) != 2 || len(distinct.Intervals) != 1 {
+		t.Fatalf("session rows = %+v", got)
+	}
+}

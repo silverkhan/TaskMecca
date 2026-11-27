@@ -100,7 +100,7 @@ func workflowSessionRows(in WorkflowInput, rows map[string]*WorkflowRow) map[str
 		if out == nil {
 			out = &WorkflowRow{ID: key, Role: row.Role, AgentID: row.AgentID, Round: row.Round, RoundStatus: row.RoundStatus, Intervals: []WorkflowInterval{}, RoleFacts: []WorkflowRoleFact{}, SessionIdentity: &WorkflowSessionIdentity{Status: "unverified", Aliases: []string{}, Attempts: []WorkflowSessionAttempt{}, Reason: "Exact task-bound observed attempt, assignment and actor identity are required; names and paths alone are insufficient"}}
 			if ok {
-				out.AgentID = a.RuntimeAgentID
+				out.AgentID = a.SessionID
 				out.SessionIdentity.Status = "verified"
 				out.SessionIdentity.Reason = ""
 				out.SessionIdentity.Provider = a.Provider

@@ -170,3 +170,46 @@ func TestReadWorkflowExecutionsInvalidatesRuntimeCacheWithoutWrites(t *testing.T
 		t.Fatal("read created Activity ledger")
 	}
 }
+
+func TestB5WorkflowKeepsObservedPhaseWhenTerminalReportClosesIt(t *testing.T) {
+	_, at := workflowFixture()
+	start := Event{EventID: "real-phase-start", TaskID: "T", Action: Start, Role: RoleWorker, AgentID: "native", RuntimeAttemptID: "attempt", Type: Implementation, OccurredAt: at(2), Evidence: "original phase evidence"}
+	input := WorkflowInput{
+		TaskID: "T",
+		Events: []Event{start},
+		Facts:  []LifecycleFact{{EventID: "registered", TaskID: "T", Kind: "registered", OccurredAt: at(0)}},
+		Now:    at(4),
+	}
+	phase := func(in WorkflowInput) WorkflowInterval {
+		t.Helper()
+		in.Summary = Summarize(in.TaskID, in.Events)
+		w := SummarizeWorkflow(in)
+		if w.Measurement.Worker.Millis != nil || w.Measurement.AgentTimeMillis != 0 {
+			t.Fatalf("unmeasured phase inflated work time: %+v", w.Measurement)
+		}
+		for _, row := range w.Rows {
+			for _, v := range row.Intervals {
+				if v.ID == start.EventID {
+					return v
+				}
+			}
+		}
+		t.Fatal("original phase disappeared")
+		return WorkflowInterval{}
+	}
+	if v := phase(input); v.Kind != "activity_open" || v.End != nil {
+		t.Fatalf("running phase = %+v", v)
+	}
+	terminal := start
+	terminal.EventID, terminal.Action, terminal.Source, terminal.OccurredAt = "exact-terminal", Abandon, "runtime_terminal", at(5)
+	input.Events = append(input.Events, terminal)
+	input.Facts = append(input.Facts, LifecycleFact{EventID: "completed", TaskID: "T", Kind: "completed", OccurredAt: at(6)})
+	for _, now := range []time.Time{at(7), at(20)} {
+		input.Now = now
+		v := phase(input)
+		if v.Kind != "activity_unreported" || !v.Start.Equal(start.OccurredAt) || v.End == nil || !v.End.Equal(terminal.OccurredAt) ||
+			v.Type != string(start.Type) || v.Evidence != start.Evidence || v.EndEventID != terminal.EventID || v.Measured || v.DurationMillis != nil {
+			t.Fatalf("closed and reloaded phase = %+v", v)
+		}
+	}
+}

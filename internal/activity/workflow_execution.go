@@ -318,6 +318,10 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 	paths := map[string]string{}
 	for _, a := range workflowObservedAttempts(in) {
 		paths[a.RuntimeAgentID] = a.AgentPath
+		paths[a.SessionID] = a.AgentPath
+		if a.NativeReceipt != nil && a.NativeReceipt.ThreadID != "" {
+			paths[a.NativeReceipt.ThreadID] = a.AgentPath
+		}
 	}
 	matches := func(row, source string) bool {
 		return row == "" || (source != "" && (source == row || paths[row] == source || paths[source] == row))
@@ -434,7 +438,7 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 			include(v.Start)
 			if v.End != nil {
 				include(*v.End)
-			} else if v.Kind == "activity_open" || v.Kind == "operation_execution" {
+			} else if (v.Kind == "activity_open" || v.Kind == "operation_execution") && !w.Axis.End.Before(v.Start) {
 				include(*w.Axis.End)
 			}
 		}

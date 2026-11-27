@@ -134,6 +134,7 @@ type WorkflowInterval struct {
 	SessionID           string                    `json:"session_id,omitempty"`
 	RuntimeTerminal     *WorkflowTerminalEvidence `json:"runtime_terminal,omitempty"`
 	EndEvidence         string                    `json:"end_evidence,omitempty"`
+	EndEventID          string                    `json:"end_event_id,omitempty"`
 	EndEvidenceSource   runtimeobs.EvidenceSource `json:"end_evidence_source,omitempty"`
 	ID                  string                    `json:"id"`
 	Kind                string                    `json:"kind"`
@@ -257,7 +258,7 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		in.Now = time.Now().UTC()
 	}
 	events, _ := EffectiveEvents(in.Events)
-	filtered := events[:0]
+	filtered := make([]Event, 0, len(events))
 	for _, e := range events {
 		if e.TaskID == in.TaskID {
 			filtered = append(filtered, e)
@@ -445,7 +446,7 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		end, source, ended := terminalFor(start.RuntimeAttemptID, "", start.AgentID, start.AssignmentID, start.OccurredAt)
 		if terminal != nil {
 			end, source, ended = terminal.OccurredAt, runtimeobs.EvidenceHook, true
-			interval.Evidence = terminal.Evidence
+			interval.EndEventID = terminal.EventID
 		}
 		if ended {
 			// Runtime end bounds the unknown interval; it is not a measured phase end.
@@ -629,7 +630,7 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 				continue
 			}
 			a, ok := terminalByAttempt[interval.AttemptID]
-			if !ok || ambiguousAttempts[interval.AttemptID] || a.TaskID != in.TaskID || a.BindingState != runtimeobs.BindingBound || a.RuntimeAgentID == "" || a.AgentPath == "" || (row.AgentID != a.RuntimeAgentID && row.AgentID != a.AgentPath) {
+			if !ok || ambiguousAttempts[interval.AttemptID] || a.TaskID != in.TaskID || a.BindingState != runtimeobs.BindingBound || a.RuntimeAgentID == "" || a.AgentPath == "" || !workflowAttemptAlias(a, row.AgentID) {
 				continue
 			}
 			candidate := workflowReadableAgentName(a.AgentPath)

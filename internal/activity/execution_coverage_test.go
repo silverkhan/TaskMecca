@@ -262,3 +262,28 @@ func TestA100ParallelOperationsStateUnionNotActivity(t *testing.T) {
 		t.Fatal("parallel/shared operation became exclusive Activity", w.Coverage)
 	}
 }
+
+func TestB5WorkflowJoinsRegistrarOperationToExactHandoffActor(t *testing.T) {
+	_, at := workflowFixture()
+	end := at(2)
+	w := Workflow{TaskID: "T", Rows: []WorkflowRow{
+		{ID: "registrar-path", Role: "registrar", AgentID: "/root/registrar", RoleFacts: []WorkflowRoleFact{{ID: "prepared", Source: "handoff_journal", AttemptID: "exact-one"}}},
+	}}
+	items := []ExecutionCoverageItem{
+		{Role: "registrar", NativeID: "one", AttemptID: "exact-one", OperationID: "registration", TaskIDs: []string{"T"}, Category: "closed_operation", Start: at(1), End: &end, Boundary: &runtimeobs.OperationBoundary{Provider: "codex"}},
+		{Role: "registrar", NativeID: "one", AttemptID: "resumed-one", OperationID: "second", TaskIDs: []string{"T"}, Category: "open_start", Start: at(3), Boundary: &runtimeobs.OperationBoundary{Provider: "codex"}},
+		{Role: "registrar", NativeID: "two", AttemptID: "exact-two", OperationID: "registration", TaskIDs: []string{"T"}, Category: "open_start", Start: at(1), Boundary: &runtimeobs.OperationBoundary{Provider: "codex"}},
+	}
+	workflowAttachOperationIntervals(&w, ExecutionCoverage{Items: items})
+	if len(w.Rows) != 2 || w.Rows[0].AgentID != "one" || len(w.Rows[0].RoleFacts) != 1 || len(w.Rows[0].Intervals) != 2 ||
+		w.Rows[1].AgentID != "two" || len(w.Rows[1].RoleFacts) != 0 || len(w.Rows[1].Intervals) != 1 {
+		t.Fatalf("registrar operation rows = %+v", w.Rows)
+	}
+	for _, row := range w.Rows {
+		for _, v := range row.Intervals {
+			if v.Measured || v.DurationMillis != nil {
+				t.Fatalf("operation counted as Activity: %+v", v)
+			}
+		}
+	}
+}
