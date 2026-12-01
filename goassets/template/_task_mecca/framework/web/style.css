@@ -2526,6 +2526,10 @@ select.tm-combo-native{position:absolute!important;width:1px!important;height:1p
 .workflow-member{display:block;width:100%;min-height:32px;padding:5px 6px;text-align:left;font:inherit;font-size:11px;color:var(--text);background:transparent;border:0;border-bottom:1px solid var(--border);cursor:pointer}
 .workflow-member small{display:block;color:var(--muted);font-size:10px}
 .workflow-member[aria-pressed="true"]{background:var(--surface2)}
+.workflow-touch-choices.workflow-member-list{max-height:none;margin-top:8px;overflow:visible}
+.workflow-touch-choices .workflow-member{min-height:44px;padding:8px 6px;font-size:12px}
+.workflow-touch-choices small{font-size:11px;font-variant-numeric:tabular-nums}
+.workflow-touch-choices .workflow-member:is(:hover,:focus-visible){background:var(--surface2)}
 @media(max-width:720px){
   .workflow-edge-fade{width:20px}
   .workflow-chart-footer .workflow-pan-button{width:44px;min-height:44px}

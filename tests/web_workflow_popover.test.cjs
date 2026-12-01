@@ -50,10 +50,49 @@ test('actual Activity geometry and native hover, pinned popover, focus, tap and 
    assert.equal(await page.evaluate(()=>JSON.stringify(activityDetailCache.get(activityDetailKey('FLOW-1',state.project)).workflow)),executionOriginal);
    (report.executionSeparation??=[]).push({mobile,activity:19,reportedOnlyExecution:1,activityLanes:1,displayLanes:1,metricUnchanged:true,rawSourceUnchanged:true});await mount(data);
 
-   // At mobile fit-all, the 3px interval can share a hit area with its
-   // neighbour. Keep that default-view limitation explicit: these subsequent
-   // interactions use supported native zoom, not a default-centre hit fix.
    const centerMobileTarget=async()=>{if(mobile){await bar.evaluate(el=>el.scrollIntoView({block:'center',inline:'nearest'}));await settle();}};
+   if(mobile){
+    await centerMobileTarget();
+    const canvas=page.locator('.workflow-timeline-canvas');
+    const readView=()=>canvas.evaluate(el=>[el.dataset.viewStart,el.dataset.viewEnd]);
+    const fitView=await readView();
+    assert.deepEqual(fitView,[String(Date.parse(data.workflow.axis.start)),String(Date.parse(data.workflow.axis.end))]);
+    const box=await bar.boundingBox();
+    const tapCenter=()=>page.touchscreen.tap(box.x+box.width/2,box.y+box.height/2);
+    const choices=page.getByRole('dialog',{name:'구간 선택'});
+    const exact=async source=>{
+     await tapCenter();
+     await choices.waitFor();
+     assert.equal(await choices.locator('#workflowIntervalEvidence').count(),0,'no source is selected until a candidate is chosen');
+     const choice=choices.getByRole('button').filter({hasText:source.start});
+     assert.equal(await choice.count(),1);
+     assert.ok((await choice.boundingBox()).height>=44);
+     assert.ok((await choice.textContent()).includes(source.end));
+     if(process.env.WORKFLOW_VISUAL_CAPTURE==='1'&&source.id===shortSource.id){
+      const name='mobile-fit-interval-chooser.png';
+      await page.screenshot({path:path.join(out,name),animations:'disabled'});report.screens.push(name);
+     }
+     await choice.tap();
+     const evidence=popover.locator('#workflowIntervalEvidence');
+     await evidence.locator('summary').tap();
+     assert.deepEqual(JSON.parse(await evidence.locator('pre').textContent()).interval,source);
+     assert.deepEqual(await readView(),fitView);
+     return evidence;
+    };
+    const evidence=await exact(shortSource);
+    await page.evaluate(()=>loadTaskActivity('FLOW-1',state.project));
+    await page.waitForFunction(()=>!activityDetailPending.size);
+    assert.equal(await evidence.evaluate(el=>el.open),true);
+    assert.deepEqual(JSON.parse(await evidence.locator('pre').textContent()).interval,shortSource);
+    await page.keyboard.press('Escape');
+    assert.equal(await popover.count(),0);
+    assert.equal(await bar.evaluate(el=>el===document.activeElement),true);
+    await exact(proportionalSource);
+    await page.keyboard.press('Escape');
+    assert.equal(await popover.count(),0);
+    (report.mobileSelection??=[]).push({fitView,tapCenter:box,viewport:390,sourceIds:[shortSource.id,proportionalSource.id],nativeTap:true,unchangedAfterRefresh:true});
+   }
+   // Ctrl-wheel zoom remains a separate supported interaction.
    const navigateDenseMobile=async()=>{
     if(!mobile)return;
     await centerMobileTarget();
@@ -64,13 +103,12 @@ test('actual Activity geometry and native hover, pinned popover, focus, tap and 
     const after=await bar.evaluate(el=>{const r=el.getBoundingClientRect();return {key:el.dataset.workflowInterval,atCenter:document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)?.closest('[data-workflow-interval]')?.dataset.workflowInterval||null,box:r.toJSON(),viewStart:document.querySelector('.workflow-timeline-canvas').dataset.viewStart,viewEnd:document.querySelector('.workflow-timeline-canvas').dataset.viewEnd};});
     assert.equal(after.atCenter,after.key,'native zoom makes the intended interval the actual hit target');
     assert.equal(await page.evaluate(()=>JSON.stringify(activityDetailCache.get(activityDetailKey('FLOW-1',state.project)).workflow)),original,'native viewport navigation preserves source workflow');
-    (report.mobileNavigation??=[]).push({before,after,nativeControlWheelDelta:-600,ordinaryScrollToCenter:true,sourceUnchanged:true,defaultFitAllCentreTargetingFixed:false});
+    (report.mobileNavigation??=[]).push({before,after,nativeControlWheelDelta:-600,ordinaryScrollToCenter:true,sourceUnchanged:true});
    };
    await navigateDenseMobile();
    const focusBefore=await page.evaluate(()=>document.activeElement?.id);await bar.hover();assert.equal(await page.locator('.workflow-floating[role="tooltip"]').isVisible(),true);assert.equal(await page.evaluate(()=>document.activeElement?.id),focusBefore);await bar.click();assert.match(await popover.textContent(),/테스트 · 11초/);assert.equal(await popover.getAttribute('aria-modal'),null);assert.equal(await page.locator('#workflowIntervalEvidence').evaluate(el=>el.open),false);await page.locator('#workflowIntervalEvidence>summary').click();assert.match(await page.locator('#workflowIntervalEvidence pre').textContent(),/targeted_test/);await page.locator('#workflowIntervalEvidence pre').evaluate(el=>{const r=document.createRange();r.selectNodeContents(el);getSelection().removeAllRanges();getSelection().addRange(r);});assert.match(await page.evaluate(()=>getSelection().toString()),/duplicate-range|eleven-second-test/);await page.keyboard.press(process.platform==='darwin'?'Meta+C':'Control+C');assert.match(await page.evaluate(()=>navigator.clipboard.readText()),/eleven-second-test/);assert.equal(await popover.isVisible(),true);
    await page.locator('#workflowIntervalEvidence>summary').click();await page.locator('.workflow-section').evaluate(el=>scrollTo(0,el.getBoundingClientRect().top+scrollY-(document.querySelector('.topbar')?.getBoundingClientRect().height||0)-18));await centerMobileTarget();await bar.click();assert.equal(await popover.count(),0,'same item toggles off');await bar.focus();await page.keyboard.press('Enter');assert.equal(await popover.isVisible(),true);assert.equal(await popover.evaluate(el=>el===document.activeElement),true);await page.keyboard.press('Escape');assert.equal(await popover.count(),0);assert.equal(await page.evaluate(()=>state.detail),'FLOW-1');assert.equal(await bar.evaluate(el=>el===document.activeElement),true);assert.equal(await page.locator('.workflow-floating:not([hidden])').count(),0);
    await page.keyboard.press('Space');assert.equal(await popover.isVisible(),true);await page.locator('[data-workflow-interval]').nth(1).click();assert.match(await popover.textContent(),/구현|테스트/);await page.locator('#workflowFit').click();assert.equal(await popover.count(),0);
-   if(mobile){await navigateDenseMobile();await bar.tap();assert.equal(await popover.isVisible(),true);await bar.tap();assert.equal(await popover.count(),0);}
    // Exact-source refresh retains the same key; changed/missing source cannot show stale data.
    await bar.focus();await page.keyboard.press('Enter');await page.evaluate(()=>loadTaskActivity('FLOW-1',state.project));await page.waitForFunction(()=>!activityDetailPending.size);assert.equal(await popover.isVisible(),true);const changed=structuredClone(data);changed.workflow.rows[0].intervals[0].duration_ms=12000;server.state.data=changed;await page.evaluate(()=>loadTaskActivity('FLOW-1',state.project));await page.waitForFunction(()=>!activityDetailPending.size);assert.equal(await popover.count(),0);assert.equal(await page.locator('.is-selected[data-workflow-interval]').count(),0);
    await mount(data);await bar.focus();await page.keyboard.press('Enter');await page.evaluate(()=>{const wf=activityDetailCache.get(activityDetailKey('FLOW-1',state.project)).workflow;wf.rows[0].round=1;document.querySelector('#activityDetailRound').value='0';document.querySelector('#activityDetailRound').dispatchEvent(new Event('change',{bubbles:true}));});assert.equal(await popover.count(),0);
@@ -79,6 +117,19 @@ test('actual Activity geometry and native hover, pinned popover, focus, tap and 
    const combo=page.locator('.workflow-round-filter .tm-combo-trigger');await combo.click();const dropdown=await page.locator('.tm-combo-popup').boundingBox();assert.ok(dropdown.x>=0&&dropdown.x+dropdown.width<=(mobile?390:1440));const comboGeometry=await combo.evaluate(el=>({paddingRight:parseFloat(getComputedStyle(el).paddingRight),width:el.clientWidth,scrollWidth:el.scrollWidth,height:el.getBoundingClientRect().height,chevronRight:parseFloat(getComputedStyle(el,'::after').right)}));assert.ok(comboGeometry.paddingRight>=comboGeometry.chevronRight+15);assert.ok(comboGeometry.scrollWidth<=comboGeometry.width);await page.locator('.tm-combo-option').first().click();assert.equal(await combo.getAttribute('aria-expanded'),'false');
    const edge=structuredClone(data);edge.workflow.rows[0].intervals=[{...edge.workflow.rows[0].intervals[0],start:edge.workflow.axis.start,end:new Date(Date.parse(edge.workflow.axis.start)+11000).toISOString()},{...edge.workflow.rows[0].intervals[1],start:new Date(Date.parse(edge.workflow.axis.end)-11000).toISOString(),end:edge.workflow.axis.end,duration_ms:11000}];
    const placements=[];await mount(edge);for(const index of [0,1]){await page.locator('[data-workflow-interval]').nth(index).focus();await page.keyboard.press('Enter');await settle();const r=await popover.boundingBox();assert.ok(r.x>=7&&r.y>=7&&r.x+r.width<=(mobile?390:1440)-7);placements.push(r);await page.keyboard.press('Escape');}
+   if(mobile){
+    const longType='workflow-type-'+('long-label-'.repeat(22));
+    const longTitle=structuredClone(edge);
+    longTitle.workflow.rows[0].intervals[0].type=longType;
+    await mount(longTitle);
+    await centerMobileTarget();
+    await bar.tap();
+    assert.ok((await popover.locator('.workflow-floating-head strong').textContent()).includes(longType));
+    assert.ok(await popover.evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await bar.tap();
+    assert.equal(await popover.count(),0,'a second tap toggles an isolated target off');
+    await mount(edge);
+   }
    await page.setViewportSize(mobile?{width:430,height:800}:{width:1280,height:900});await page.locator('[data-workflow-interval]').last().focus();await page.keyboard.press('Enter');await settle();const resized=await popover.boundingBox();assert.ok(resized.x+resized.width<=(mobile?430:1280)-7);await page.mouse.wheel(0,40);await settle();if(await popover.count()){const scrolled=await popover.boundingBox();assert.ok(scrolled.y>=7);}
    await page.setViewportSize(mobile?{width:390,height:844}:{width:1440,height:1000});
    if(!mobile&&process.env.WORKFLOW_COST_SAMPLE!=='0'){

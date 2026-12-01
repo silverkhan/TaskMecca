@@ -22,13 +22,14 @@ import (
 )
 
 type batchTask struct {
-	Key           string   `json:"key"`
-	ID            string   `json:"id"`
-	Path          string   `json:"path"`
-	SourceSHA256  string   `json:"source_sha256,omitempty"`
-	DependsOn     []string `json:"depends_on"`
-	ContentSHA256 string   `json:"content_sha256"`
-	EventID       string   `json:"event_id"`
+	Key                string   `json:"key"`
+	ID                 string   `json:"id"`
+	Path               string   `json:"path"`
+	SourceSHA256       string   `json:"source_sha256,omitempty"`
+	DependsOn          []string `json:"depends_on"`
+	ContentSHA256      string   `json:"content_sha256"`
+	EventID            string   `json:"event_id"`
+	RegistrationSHA256 string   `json:"registration_sha256,omitempty"`
 }
 
 type batchPlan struct {
@@ -59,6 +60,8 @@ type batchItemResult struct {
 	Key               string `json:"key"`
 	ID                string `json:"id"`
 	File              string `json:"file"`
+	State             string `json:"state,omitempty"`
+	Location          string `json:"location,omitempty"`
 	Registered        bool   `json:"registered"`
 	LifecycleRecorded bool   `json:"lifecycle_recorded"`
 	Error             string `json:"error,omitempty"`
@@ -152,10 +155,20 @@ func runContractBatchCLI(action string, args []string, out, stderr io.Writer) (e
 		}
 	}
 	if action == "status" {
-		plan, err := readBatchPlan(batchJournalPath(abs, *requestID))
+		path := batchJournalPath(abs, *requestID)
+		if err := safeBatchFolder(path, abs); err != nil {
+			return printBatchResult(batchResult{RequestID: *requestID, Status: "unknown", Error: err.Error(), NextAction: batchReconcileAction}, *asJSON, out, stderr)
+		}
+		plan, err := readBatchPlan(path)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
+			if *asJSON {
+				_ = printBatchResult(batchResult{RequestID: *requestID, Status: "unknown", Error: err.Error(), NextAction: batchReconcileAction}, true, out, stderr)
+			}
 			return 1
+		}
+		if plan.Project != abs || plan.RequestID != *requestID {
+			return printBatchResult(batchResult{RequestID: *requestID, Status: "unknown", Error: "batch journal project or request does not match", NextAction: batchReconcileAction}, *asJSON, out, stderr)
 		}
 		result := batchStatus(plan)
 		return printBatchResult(result, *asJSON, out, stderr)
@@ -233,6 +246,10 @@ func runContractBatchCLI(action string, args []string, out, stderr io.Writer) (e
 	}
 	defer release()
 	path := batchJournalPath(abs, *requestID)
+	if err := safeBatchFolder(path, abs); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	plan, err := readBatchPlan(path)
 	if errors.Is(err, os.ErrNotExist) {
 		plan, err = makeContractBatchPlan(abs, *prefix, *requestID, manifest, manifestHash)
@@ -251,7 +268,7 @@ func runContractBatchCLI(action string, args []string, out, stderr io.Writer) (e
 	} else if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
-	} else if plan.ManifestSHA256 != manifestHash || plan.Prefix != *prefix || plan.PlanDigest != *expect || plan.Project != abs {
+	} else if plan.ManifestSHA256 != manifestHash || plan.Prefix != *prefix || plan.PlanDigest != *expect || plan.Project != abs || plan.RequestID != *requestID {
 		fmt.Fprintln(stderr, "IDEMPOTENCY_CONFLICT: request already used with different manifest, project, prefix or plan digest")
 		return 3
 	}
@@ -291,6 +308,9 @@ func runContractBatchCLI(action string, args []string, out, stderr io.Writer) (e
 		for _, item := range result.Tasks {
 			fmt.Fprintf(out, "%s %s registered=%t lifecycle=%t %s\n", item.Key, item.ID, item.Registered, item.LifecycleRecorded, item.Error)
 		}
+		if result.Error != "" {
+			fmt.Fprintln(out, result.Error)
+		}
 		if result.NextAction != "" {
 			fmt.Fprintln(out, result.NextAction)
 		}
@@ -318,7 +338,7 @@ func printBatchResult(v batchResult, asJSON bool, out, stderr io.Writer) int {
 	}
 	fmt.Fprintf(out, "%s request=%s\n", v.Status, v.RequestID)
 	for _, task := range v.Tasks {
-		fmt.Fprintf(out, "%s %s file=%t event=%t\n", task.Key, task.ID, task.Registered, task.LifecycleRecorded)
+		fmt.Fprintf(out, "%s %s registered=%t event=%t %s %s\n", task.Key, task.ID, task.Registered, task.LifecycleRecorded, task.File, task.Error)
 	}
 	return 0
 }
@@ -383,11 +403,20 @@ func makeContractBatchPlan(project, prefix, request string, m contractManifest, 
 		path := filepath.Join(folder, fmt.Sprintf("%06d.%s.item-%s.todo.md", number, id, slugHash))
 		content := renderRegisteredContract(task, id, deps)
 		item := batchTask{Key: task.Key, ID: id, Path: path, ContentSHA256: hashBatchBytes([]byte(content)), EventID: backlog.LifecycleEventID(id, "registered", "cli-batch:"+request+":"+task.Key), DependsOn: deps}
+		item.RegistrationSHA256, err = batchRegistrationDigest(content, id, task.Key)
+		if err != nil {
+			return plan, fmt.Errorf("rendered registration document for %s: %w", id, err)
+		}
 		if task.SourceText != "" {
 			item.SourceSHA256 = hashBatchBytes([]byte(task.SourceText))
 		}
 		plan.Tasks = append(plan.Tasks, item)
 	}
+	plan.PlanDigest = batchPlanDigest(plan)
+	return plan, nil
+}
+
+func batchPlanDigest(plan batchPlan) string {
 	body, _ := json.Marshal(struct {
 		Project   string
 		Prefix    string
@@ -396,14 +425,12 @@ func makeContractBatchPlan(project, prefix, request string, m contractManifest, 
 		Folder    string
 		Catalog   string
 		Tasks     []batchTask
-	}{plan.Project, plan.Prefix, plan.RequestID, manifestSHA, folder, plan.CatalogSHA256, plan.Tasks})
-	plan.PlanDigest = hashBatchBytes(body)
-	return plan, nil
+	}{plan.Project, plan.Prefix, plan.RequestID, plan.ManifestSHA256, plan.Folder, plan.CatalogSHA256, plan.Tasks})
+	return hashBatchBytes(body)
 }
 
 // Never write into a symlinked backlog directory; do not escape the project boundary.
 func safeBatchFolder(folder, project string) error {
-	base := filepath.Join(project, "_task_mecca")
 	relative, err := filepath.Rel(project, folder)
 	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 		return errors.New("unsafe backlog folder outside project")
@@ -423,7 +450,6 @@ func safeBatchFolder(folder, project string) error {
 			return errors.New("project boundary missing")
 		}
 	}
-	_ = base
 	return nil
 }
 
@@ -469,6 +495,13 @@ func writeBatchPlan(path string, p batchPlan) error {
 
 func readBatchPlan(path string) (batchPlan, error) {
 	var plan batchPlan
+	info, err := os.Lstat(path)
+	if err != nil {
+		return plan, err
+	}
+	if !info.Mode().IsRegular() {
+		return plan, errors.New("batch journal is not a regular file")
+	}
 	body, err := os.ReadFile(path)
 	if err != nil {
 		return plan, err
@@ -523,72 +556,66 @@ func applyContractBatch(plan batchPlan, m contractManifest, admitted ...*registr
 		r.Error = "manifest/journal item count mismatch"
 		return r
 	}
-	if err := safeBatchFolder(plan.Folder, plan.Project); err != nil {
-		r.Status = "failed"
-		r.Error = err.Error()
+	evidence := inspectBatchEvidence(plan, &m)
+	r = evidence.result(plan)
+	if evidence.unknown || evidence.blocked || len(evidence.pending) == 0 {
 		return r
+	}
+
+	documents := make([][]byte, len(evidence.pending))
+	for n, i := range evidence.pending {
+		item := plan.Tasks[i]
+		raw := originalBatchDocument(&m, item, i)
+		digest, err := batchRegistrationDigest(string(raw), item.ID, item.Key)
+		if raw == nil || err != nil || digest != item.RegistrationSHA256 {
+			r.Status, r.NextAction = "unknown", batchReconcileAction
+			r.Tasks[i].Error = "manifest and journal do not reproduce the original registration document"
+			return r
+		}
+		documents[n] = raw
 	}
 	if err := os.MkdirAll(plan.Folder, 0755); err != nil {
-		r.Status = "failed"
-		r.Error = err.Error()
+		r.Status, r.Error = "failed", err.Error()
 		return r
 	}
-	scan, readErr := backlog.ReadLifecycleTransitions(plan.Project)
-	if readErr != nil {
-		r.Status = "failed"
-		r.Error = readErr.Error()
-		return r
+	for n, i := range evidence.pending {
+		item := plan.Tasks[i]
+		fact := batchRegistrationFact(item, plan.RequestID, collector, nil)
+		if err := registerPendingBatchItem(plan, item, fact, documents[n]); err != nil {
+			r = inspectBatchEvidence(plan, &m).result(plan)
+			r.Status, r.Error = "partial", fmt.Sprintf("%s: %v", item.ID, err)
+			if r.NextAction == "" {
+				r.NextAction = batchReconcileAction
+			}
+			return r
+		}
+		r.Written = true
 	}
-	for i, item := range plan.Tasks {
-		row := batchItemResult{Key: item.Key, ID: item.ID, File: item.Path}
-		if item.Key != m.Tasks[i].Key {
-			row.Error = "manifest/journal order mismatch"
-			r.Status = "partial"
-			r.Tasks = append(r.Tasks, row)
-			break
-		}
-		expected := []byte(renderRegisteredContract(m.Tasks[i], item.ID, item.DependsOn))
-		if hashBatchBytes(expected) != item.ContentSHA256 {
-			row.Error = "journal/document digest mismatch"
-			r.Status = "partial"
-			r.Tasks = append(r.Tasks, row)
-			break
-		}
-		if err := writeOrVerifyBatchFile(item.Path, expected); err != nil {
-			row.Error = err.Error()
-			r.Status = "partial"
-			r.Tasks = append(r.Tasks, row)
-			break
-		}
-		row.Registered = true
-		transition := batchRegistrationFact(item, plan.RequestID, collector, scan.Events)
-		_, err := backlog.RecordLifecycleTransition(plan.Project, transition, time.Now())
-		if err != nil {
-			row.Error = err.Error()
-			r.Status = "partial"
-			r.Tasks = append(r.Tasks, row)
-			break
-		}
-		row.LifecycleRecorded = true
-		r.Tasks = append(r.Tasks, row)
-	}
-	if r.Status != "success" {
-		r.NextAction = "Fix reported errors, then rerun contract apply with identical --request-id, input and --expect-plan; do not create a new request ID."
-	}
-	return r
+	result := inspectBatchEvidence(plan, &m).result(plan)
+	result.Written = r.Written
+	return result
 }
 
-func writeOrVerifyBatchFile(path string, expected []byte) error {
-	old, err := os.ReadFile(path)
-	if err == nil {
-		if bytes.Equal(old, expected) {
-			return nil
-		}
-		return fmt.Errorf("FILE_CONFLICT: existing file differs: %s", path)
-	}
-	if !os.IsNotExist(err) {
+func registerPendingBatchItem(plan batchPlan, item batchTask, fact backlog.LifecycleTransition, document []byte) error {
+	path := batchIntentPath(plan, item)
+	intent, err := json.Marshal(batchWriteIntent{PlanDigest: plan.PlanDigest, Fact: fact})
+	if err != nil {
 		return err
 	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	if err := publishBatchFile(path, intent); err != nil {
+		return fmt.Errorf("write registration intent: %w", err)
+	}
+	if err := publishBatchFile(item.Path, document); err != nil {
+		return fmt.Errorf("write canonical item: %w", err)
+	}
+	_, err = backlog.RecordLifecycleTransition(plan.Project, fact, time.Now())
+	return err
+}
+
+func publishBatchFile(path string, expected []byte) error {
 	// Stage and fsync before atomic exclusive publication. A crash leaves
 	// only an ignorable staging file, never a truncated canonical task.
 	staging, err := os.CreateTemp(filepath.Dir(path), ".cli-batch-*.tmp")
@@ -607,11 +634,7 @@ func writeOrVerifyBatchFile(path string, expected []byte) error {
 	}
 	if err = os.Link(staging.Name(), path); err != nil {
 		if os.IsExist(err) {
-			previous, readErr := os.ReadFile(path)
-			if readErr == nil && bytes.Equal(previous, expected) {
-				return nil
-			}
-			return fmt.Errorf("FILE_CONFLICT: destination was created concurrently: %s", path)
+			return fmt.Errorf("FILE_CONFLICT: destination already exists: %s", path)
 		}
 		return fmt.Errorf("safe exclusive file publish failed (original retained): %w", err)
 	}
@@ -623,44 +646,4 @@ func writeOrVerifyBatchFile(path string, expected []byte) error {
 		return errors.New("file verification failed")
 	}
 	return nil
-}
-
-func batchStatus(plan batchPlan) batchResult {
-	r := batchResult{RequestID: plan.RequestID, PlanDigest: plan.PlanDigest, Status: "success", Tasks: []batchItemResult{}, Written: true}
-	scan, err := backlog.ReadLifecycleTransitions(plan.Project)
-	if err != nil {
-		r.Status = "unknown"
-		r.Error = err.Error()
-		return r
-	}
-	events := map[string]backlog.LifecycleTransition{}
-	for _, e := range scan.Events {
-		events[e.EventID] = e
-	}
-	if len(scan.Findings) > 0 {
-		r.Status = "unknown"
-		r.Error = "lifecycle findings require inspection"
-	}
-	for _, item := range plan.Tasks {
-		event, eventFound := events[item.EventID]
-		entry := batchItemResult{Key: item.Key, ID: item.ID, File: item.Path, LifecycleRecorded: eventFound && event.TaskID == item.ID && event.Kind == "registered" && event.EvidenceRef == "cli-batch:"+plan.RequestID}
-		data, e := os.ReadFile(item.Path)
-		entry.Registered = e == nil && hashBatchBytes(data) == item.ContentSHA256
-		if e != nil && !os.IsNotExist(e) {
-			entry.Error = e.Error()
-			r.Status = "unknown"
-		}
-		if e == nil && !entry.Registered {
-			entry.Error = "registered file changed or corrupted"
-			r.Status = "unknown"
-		}
-		if (!entry.Registered || !entry.LifecycleRecorded) && r.Status == "success" {
-			r.Status = "partial"
-		}
-		r.Tasks = append(r.Tasks, entry)
-	}
-	if r.Status != "success" {
-		r.NextAction = "Use contract apply with the original request-id, input and plan digest after resolving errors."
-	}
-	return r
 }

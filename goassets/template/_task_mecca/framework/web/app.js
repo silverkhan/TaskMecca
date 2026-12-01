@@ -6554,17 +6554,15 @@ function workflowActivityLayout(row,axisEnd,includeExecution=false){
   }
   return {entries,runs,lanes:Math.max(1,ends.length)};
 }
-// Painted lanes and their vertical pointer regions never overlap. Very dense
-// collapsed rows grow only enough to keep a two-pixel paint in each lane.
 // Select one visible source per time slice. Original times and measurements
 // stay in the DTO, including sources fully covered by a higher-priority bar.
 function workflowSinglePaint(entries,gaps,axis){
-  const start=workflowTimeNS(axis.start),end=workflowTimeNS(axis.end),edges=[];
+  const start=workflowTimeNS(axis.start),end=workflowTimeNS(axis.end),starts=[];
+  const stride=entries.length+gaps.length;
   const add=(item,priority,order)=>{
     const from=item.fromNS<start?start:item.fromNS,to=item.toNS>end?end:item.toNS;
     if(from>=to)return;
-    const candidate={...item,priority,order};
-    edges.push({at:from,start:true,candidate},{at:to,start:false,candidate});
+    starts.push({from,to,rank:priority*stride+order,candidate:{...item,priority,order}});
   };
   entries.forEach((entry,index)=>{
     const {interval}=entry;
@@ -6574,26 +6572,46 @@ function workflowSinglePaint(entries,gaps,axis){
     add(entry,priority,index);
   });
   gaps.forEach((gap,index)=>add({...gap,fromNS:gap.from,toNS:gap.to},gap.status==='confirmed_wait'?1:5,entries.length+index));
-  edges.sort((a,b)=>a.at<b.at?-1:a.at>b.at?1:0);
-  const active=new Set(),slices=[];
-  let previous=start;
-  for(let index=0;index<edges.length;){
-    const at=edges[index].at;
-    if(at>previous&&active.size){
-      let winner;
-      for(const item of active){
-        if(!winner||item.priority<winner.priority||(item.priority===winner.priority&&item.order<winner.order))winner=item;
-      }
+  starts.sort((a,b)=>a.from<b.from?-1:a.from>b.from?1:0);
+  const heap=[],slices=[];
+  const push=item=>{
+    let index=heap.length;
+    while(index>0){
+      const parent=(index-1)>>1;
+      if(heap[parent].rank<=item.rank)break;
+      heap[index]=heap[parent];
+      index=parent;
+    }
+    heap[index]=item;
+  };
+  const pop=()=>{
+    const last=heap.pop();
+    if(!heap.length)return;
+    let index=0,child=1;
+    while(child<heap.length){
+      if(child+1<heap.length&&heap[child+1].rank<heap[child].rank)child++;
+      if(last.rank<=heap[child].rank)break;
+      heap[index]=heap[child];
+      index=child;
+      child=index*2+1;
+    }
+    heap[index]=last;
+  };
+  let index=0,fromNS=start;
+  while(index<starts.length||heap.length){
+    if(!heap.length)fromNS=starts[index].from;
+    while(index<starts.length&&starts[index].from===fromNS)push(starts[index++]);
+    // A covered source's end cannot change the winner. Discard expired
+    // entries only when they reach the top of the priority queue.
+    while(heap.length&&heap[0].to<=fromNS)pop();
+    if(heap.length){
+      const winner=heap[0],nextStart=starts[index]?.from;
+      const toNS=nextStart!==undefined&&nextStart<winner.to?nextStart:winner.to;
       const last=slices.at(-1);
-      if(last?.candidate===winner&&last.toNS===previous)last.toNS=at;
-      else slices.push({candidate:winner,fromNS:previous,toNS:at});
+      if(last?.candidate===winner.candidate&&last.toNS===fromNS)last.toNS=toNS;
+      else slices.push({candidate:winner.candidate,fromNS,toNS});
+      fromNS=toNS;
     }
-    while(index<edges.length&&edges[index].at===at){
-      const edge=edges[index++];
-      if(edge.start)active.add(edge.candidate);
-      else active.delete(edge.candidate);
-    }
-    previous=at;
   }
   return slices;
 }
@@ -6634,7 +6652,7 @@ function workflowPlotHTML(wf,prefs,ko,drawWindow=null){
     const full=detail+'\n'+JSON.stringify({role:row.role,agent_id:row.agent_id,display_name:row.display_name,display_name_source:row.display_name_source,interval},null,2)+'\n'+workflowText(ko,'실행: ','Attempt: ')+(interval.attempt_id||'—')+'\n'+workflowText(ko,'배정: ','Assignment: ')+(interval.assignment_id||'—')+'\n'+workflowText(ko,'인계: ','Handoff: ')+(interval.handoff_id||'—')+(interval.evidence?'\n'+interval.evidence:'');
     const kind=['activity','activity_open','activity_unreported','execution_report','handoff_review','operation_execution','operation_unreported'].includes(interval.kind)?interval.kind:'execution_report';
     const height=18,total=run.toNS-run.fromNS,fragmentKey=workflowFragmentKey(key,fromNS);
-    return '<button type="button" class="workflow-interval wf-role-'+workflowRoleClass(row.role)+' wf-kind-'+kind+' wf-type-'+workflowTypeClass(interval.type)+(point?' workflow-fact-point wf-execution-point':'')+(prefs.selection?.key===fragmentKey?' is-selected':'')+'" data-workflow-type="'+esc(interval.type||'')+'" data-workflow-state="'+(kind==='activity_open'?'open':kind==='activity'?'measured':kind==='activity_unreported'?'unreported':'execution')+'" data-workflow-entry="'+esc(key)+'" data-workflow-fragment="'+esc(fragmentKey)+'"'+(['activity','activity_open'].includes(interval.kind)?' data-workflow-interval="'+esc(key)+'"':' data-workflow-execution="'+esc(key)+'"')+' data-workflow-start="'+from+'" data-workflow-end="'+to+'" data-workflow-relative-start="'+relative(fromNS)+'" data-workflow-relative-end="'+relative(toNS)+'" data-workflow-detail="'+esc(full)+'" data-workflow-summary="'+esc(detail)+'" data-workflow-title="'+esc(label+' · '+(interval.measured?activityDisplayDuration(interval.duration_ms,ko):workflowText(ko,'미측정','Unmeasured')))+'" data-workflow-fingerprint="'+esc(JSON.stringify([row.display_name,row.display_name_source,row.name_evidence,reviewRowPresentation(wf,row),interval]))+'" aria-label="'+esc(detail)+ '"'+(point?' style="left:'+pctNS(fromNS)+'%;top:10px"':' style="left:'+(total?Number(fromNS-run.fromNS)/Number(total)*100:0)+'%;width:'+(total?Number(toNS-fromNS)/Number(total)*100:100)+'%;top:4px;height:'+height+'px"')+'><span class="activity-timeline-duration-label">'+esc(label)+(interval.measured?' '+esc(activityDisplayDuration(interval.duration_ms,ko)):'')+'</span></button>';
+    return '<button type="button" class="workflow-interval wf-role-'+workflowRoleClass(row.role)+' wf-kind-'+kind+' wf-type-'+workflowTypeClass(interval.type)+(point?' workflow-fact-point wf-execution-point':'')+(prefs.selection?.key===fragmentKey?' is-selected':'')+'" data-workflow-type="'+esc(interval.type||'')+'" data-workflow-state="'+(kind==='activity_open'?'open':kind==='activity'?'measured':kind==='activity_unreported'?'unreported':'execution')+'" data-workflow-entry="'+esc(key)+'" data-workflow-fragment="'+esc(fragmentKey)+'"'+(['activity','activity_open'].includes(interval.kind)?' data-workflow-interval="'+esc(key)+'"':' data-workflow-execution="'+esc(key)+'"')+' data-workflow-start="'+from+'" data-workflow-end="'+to+'" data-workflow-source-start="'+esc(interval.start||'')+'" data-workflow-source-end="'+esc(interval.end||'')+'" data-workflow-relative-start="'+relative(fromNS)+'" data-workflow-relative-end="'+relative(toNS)+'" data-workflow-detail="'+esc(full)+'" data-workflow-summary="'+esc(detail)+'" data-workflow-title="'+esc(label+' · '+(interval.measured?activityDisplayDuration(interval.duration_ms,ko):workflowText(ko,'미측정','Unmeasured')))+'" data-workflow-fingerprint="'+esc(JSON.stringify([row.display_name,row.display_name_source,row.name_evidence,reviewRowPresentation(wf,row),interval]))+'" aria-label="'+esc(detail)+ '"'+(point?' style="left:'+pctNS(fromNS)+'%;top:10px"':' style="left:'+(total?Number(fromNS-run.fromNS)/Number(total)*100:0)+'%;width:'+(total?Number(toNS-fromNS)/Number(total)*100:100)+'%;top:4px;height:'+height+'px"')+'><span class="activity-timeline-duration-label">'+esc(label)+(interval.measured?' '+esc(activityDisplayDuration(interval.duration_ms,ko)):'')+'</span></button>';
   };
   const rowHTML=visible.slice(0,ACTIVITY_DETAIL_MAX_ROWS).map(row=>{
     const entries=workflowSourceEntries(selected==='all'?row:{...row,intervals:workflowRoundIntervals(row,selected)},axis.end,true),intervals=entries.map(e=>e.interval);
@@ -6662,7 +6680,7 @@ function workflowPlotHTML(wf,prefs,ko,drawWindow=null){
       const width=Number(run.toNS-run.fromNS)/1000000/span*100,left=pctNS(run.fromNS);
       if(!run.entries){
         const {status,index}=run.slice.candidate,marker=gapMarkers[index];
-        return '<button type="button" class="workflow-gap-paint workflow-state-'+status+'" data-workflow-gap="'+esc(marker.value.status||'unmeasured')+'" data-workflow-fragment="'+esc(workflowFragmentKey(marker.key,run.fromNS))+'" data-workflow-visual-start="'+run.fromNS+'" data-workflow-visual-end="'+run.toNS+'"'+workflowMarkerAttrs(marker,ko)+' style="left:'+left+'%;width:'+width+'%;height:18px"></button>';
+        return '<button type="button" class="workflow-gap-paint workflow-state-'+status+'" data-workflow-gap="'+esc(marker.value.status||'unmeasured')+'" data-workflow-fragment="'+esc(workflowFragmentKey(marker.key,run.fromNS))+'" data-workflow-source-start="'+esc(marker.value.start||'')+'" data-workflow-source-end="'+esc(marker.value.end||'')+'" data-workflow-choice-title="'+esc(workflowMarkerLabel(marker,ko))+'" data-workflow-visual-start="'+run.fromNS+'" data-workflow-visual-end="'+run.toNS+'"'+workflowMarkerAttrs(marker,ko)+' style="left:'+left+'%;width:'+width+'%;height:18px"></button>';
       }
       const members=run.entries.map(({candidate})=>workflowIntervalKey(row,candidate.interval));
       // A very short isolated interval can grow into available empty space,
@@ -6759,6 +6777,7 @@ function workflowFloatingView(root,viewport,wf,pref,ko){
   const abort=new AbortController(),options={signal:abort.signal},surface=document.createElement('div');
   surface.className='workflow-floating';surface.hidden=true;document.body.append(surface);
   let anchor=null,pinned=false,keyboard=false,positionFrame=0,disposed=false,returningFocus=false;
+  const closeButton=label=>'<button type="button" class="workflow-floating-close" aria-label="'+esc(label)+'">×</button>';
   const memberFingerprint=node=>node?.closest('.workflow-run')?.dataset.workflowMembers||null;
   const anchorVisible=node=>{if(node.dataset.workflowMarker){if(node.classList.contains('workflow-marker-option'))return !node.closest('details:not([open])')&&Boolean(node.getClientRects().length);const marker=JSON.parse(node.dataset.workflowMarker),value=(marker[2]==='fact'?wf.rows.find(r=>r.id===marker[1])?.role_facts:marker[1]===null?wf.unmeasured_intervals:wf.rows.find(r=>r.id===marker[1])?.gaps)?.[marker[4]],view=workflowViewWindow(wf,pref),start=node.dataset.workflowVisualStart?Number(BigInt(node.dataset.workflowVisualStart)/1000000n):Date.parse(value?.at||value?.start||''),end=node.dataset.workflowVisualEnd?Number(BigInt(node.dataset.workflowVisualEnd)/1000000n):Date.parse(value?.at||value?.end||'');return Number.isFinite(start)&&Number.isFinite(end)&&end>=view.start&&start<=view.end;}if(!node.dataset.workflowEntry)return true;const view=workflowViewWindow(wf,pref),origin=Date.parse(wf.axis.start);return Number(node.dataset.workflowRelativeEnd)>=view.start-origin&&Number(node.dataset.workflowRelativeStart)<=view.end-origin;};
   const anchors=()=>[...root.querySelectorAll(workflowAnchorSelector)];
@@ -6811,7 +6830,7 @@ function workflowFloatingView(root,viewport,wf,pref,ko){
     surface.setAttribute('aria-label',title);surface.tabIndex=pin?-1:0;
     if(pin){
       const content=workflowFloatingContent(row,interval,marker,ko,reviewRowPresentation(wf,row));
-      surface.innerHTML='<div class="workflow-floating-head"><strong'+(interval?' class="workflow-type-label wf-type-'+workflowTypeClass(interval.type)+'"':'')+'>'+(interval?workflowTypeSwatch(interval.type):'')+esc(title)+'</strong><button type="button" class="workflow-floating-close" aria-label="'+esc(workflowText(ko,'구간 상세 닫기','Close interval details'))+'">×</button></div>'+content+'<details id="workflowIntervalEvidence"><summary>'+esc(workflowText(ko,'정확한 근거','Exact evidence'))+'</summary><pre>'+esc(JSON.stringify({role:row?.role,agent_id:row?.agent_id,display_name:row?.display_name||null,display_name_source:row?.display_name_source||'unverified',name_evidence:row?.name_evidence,session_display:row?.session_display,session_identity:row?.session_identity,role_facts:interval?undefined:row?.role_facts,round:row?.round,interval:interval||undefined,intervals:interval?undefined:row?.intervals},null,2))+'</pre></details>';
+      surface.innerHTML='<div class="workflow-floating-head"><strong'+(interval?' class="workflow-type-label wf-type-'+workflowTypeClass(interval.type)+'"':'')+'>'+(interval?workflowTypeSwatch(interval.type):'')+esc(title)+'</strong>'+closeButton(workflowText(ko,'구간 상세 닫기','Close interval details'))+'</div>'+content+'<details id="workflowIntervalEvidence"><summary>'+esc(workflowText(ko,'정확한 근거','Exact evidence'))+'</summary><pre>'+esc(JSON.stringify({role:row?.role,agent_id:row?.agent_id,display_name:row?.display_name||null,display_name_source:row?.display_name_source||'unverified',name_evidence:row?.name_evidence,session_display:row?.session_display,session_identity:row?.session_identity,role_facts:interval?undefined:row?.role_facts,round:row?.round,interval:interval||undefined,intervals:interval?undefined:row?.intervals},null,2))+'</pre></details>';
       if(row)surface.querySelector('#workflowIntervalEvidence').insertAdjacentHTML('beforebegin',workflowReviewPresentationDetail(wf,row,interval,marker,ko));
       if(marker)surface.querySelector('.workflow-floating-head strong').textContent=workflowMarkerLabel(marker,ko);
       if(marker)surface.querySelector('#workflowIntervalEvidence pre').textContent=JSON.stringify({role:row?.role||null,agent_id:row?.agent_id||null,display_name:row?.display_name||null,round:row?.round??null,[marker.kind]:marker.value},null,2);
@@ -6836,7 +6855,46 @@ function workflowFloatingView(root,viewport,wf,pref,ko){
       surface.scrollTop=reading.scrollTop;
     }else if(pin&&fromKeyboard)surface.focus({preventScroll:true});
   };
+  const showTouch=(x,y)=>{
+    const hit=document.elementFromPoint(x,y),direct=hit?.closest(workflowAnchorSelector);
+    const track=hit?.closest('.workflow-agent-track');
+    if(!track||direct?.classList.contains('workflow-fact-point')){show(direct,true);return;}
+    // A touch can reach several painted sources even when the browser's
+    // hit target is only one button. Use clipped paint bounds on this row.
+    const clip=track.parentElement.getBoundingClientRect(),nearby=new Map();
+    for(const node of track.querySelectorAll('.workflow-run [data-workflow-entry],.workflow-gap-paint')){
+      if(node.tabIndex<0)continue;
+      const rect=node.getBoundingClientRect(),left=Math.max(rect.left,clip.left),right=Math.min(rect.right,clip.right);
+      if(left>right||y<rect.top-5||y>rect.bottom+5||x<left-12||x>right+12)continue;
+      const key=node.dataset.workflowEntry||node.dataset.workflowMarker;
+      const distance=Math.max(left-x,x-right,0);
+      if(!nearby.has(key)||distance<nearby.get(key).distance||node===direct)nearby.set(key,{node,distance});
+    }
+    const choices=[...nearby.values()].map(({node})=>node);
+    if(choices.length<2){show(choices[0]||direct,true);return;}
+    close(false);
+    anchor=choices.includes(direct)?direct:choices[0];
+    pinned=true;keyboard=true;
+    const title=workflowText(ko,'구간 선택','Choose an interval');
+    surface.id='workflowActivityFloating';
+    surface.classList.add('is-pinned');surface.setAttribute('role','dialog');
+    surface.setAttribute('aria-label',title);surface.tabIndex=-1;
+    surface.innerHTML='<div class="workflow-floating-head"><strong>'+esc(title)+'</strong>'+closeButton(workflowText(ko,'구간 선택 닫기','Close interval chooser'))+'</div><div class="workflow-member-list workflow-touch-choices"></div>';
+    const list=surface.querySelector('.workflow-touch-choices');
+    for(const node of choices){
+      const {workflowTitle,workflowChoiceTitle,workflowSourceStart,workflowSourceEnd}=node.dataset;
+      const button=document.createElement('button');
+      button.type='button';button.className='workflow-member';
+      button.innerHTML='<strong>'+esc(workflowChoiceTitle||workflowTitle)+'</strong><small>'+esc(workflowText(ko,'시작 ','Start ')+workflowSourceStart)+'</small><small>'+esc(workflowSourceEnd?workflowText(ko,'종료 ','End ')+workflowSourceEnd:workflowText(ko,'종료 미관측','End unobserved'))+'</small>';
+      button.addEventListener('click',()=>{close(false);show(node,true,true);},options);
+      list.append(button);
+    }
+    surface.querySelector('.workflow-floating-close').addEventListener('click',()=>close(true),options);
+    surface.hidden=false;place();
+    if(!surface.hidden)surface.focus({preventScroll:true});
+  };
   const reconcile=()=>{
+    if(pinned&&!pref.selection){close(true);return;}
     if(pinned||pref.selection){const selection=pref.selection,node=selection&&anchors().find(n=>workflowAnchorKey(n)===selection.key&&n.dataset.workflowFingerprint===selection.fingerprint&&memberFingerprint(n)===selection.membersFingerprint&&anchorVisible(n));
       if(!node){const restore=selection?.focused||surface.contains(document.activeElement);close(false);if(restore)viewport.focus({preventScroll:true});return;}
       if(!pinned)show(node,true,Boolean(selection.keyboard&&selection.focused),selection.reading);
@@ -6863,7 +6921,7 @@ function workflowFloatingView(root,viewport,wf,pref,ko){
     }
     abort.abort();observer.disconnect();cancelAnimationFrame(positionFrame);surface.remove();
   };
-  return {show,reconcile,place:queuePlace,dispose};
+  return {show,showTouch,reconcile,place:queuePlace,dispose};
 }
 function bindWorkflowControls(taskID,project,root){
   const pref=activityDetailPrefs(taskID,project),ko=state.language==='ko',payload=activityDetailCache.get(activityDetailKey(taskID,project)),wf=payload?.workflow;
@@ -6931,7 +6989,12 @@ function bindWorkflowControls(taskID,project,root){
   const touchContacts=new Map();
   const plotRect=()=>canvas.querySelector('.workflow-axis-track').getBoundingClientRect();
   const inPlot=(x,rect)=>x>=rect.left&&x<=rect.right;
-  viewport.addEventListener('click',e=>{if(e.detail>0&&performance.now()<suppressClick){e.preventDefault();return;}suppressClick=0;select(e.target,e.detail===0);});
+  viewport.addEventListener('click',e=>{
+    if(e.detail>0&&performance.now()<suppressClick){e.preventDefault();return;}
+    suppressClick=0;
+    if(e.pointerType==='touch')floating?.showTouch(e.clientX,e.clientY);
+    else select(e.target,e.detail===0);
+  });
   root.addEventListener('keydown',e=>{
     if(e.target!==viewport&&!e.target.closest?.('[data-workflow-entry],[data-workflow-row-select],[data-workflow-pan],[data-workflow-marker]'))return;if(e.ctrlKey||e.metaKey||e.altKey)return;
     if(!['+','=','-','Home','0','ArrowLeft','ArrowRight'].includes(e.key))return;
@@ -7042,7 +7105,7 @@ function workflowMetricsBody(payload,taskID){
   const elapsed=metricRows[0][2],unknown=metricRows[3][2];
   const summary='<div class="workflow-context"><div class="workflow-context-line"><strong>'+esc(current.processing_role==='reviewer'&&current.phase==='controller_review'?workflowText(ko,'검수 단계','Review phase'):workflowPhaseLabel(current.phase,ko))+'</strong>'+(!completed?'<span>'+esc(actor)+'</span>':'')+'<span>'+esc(workflowRoundLabel(current.round,ko))+'</span><span>'+esc(workflowText(ko,'전체 ','Total ')+elapsed)+'</span></div>'+(!completed?'<p class="workflow-next">'+esc(workflowText(ko,'다음: ','Next: ')+workflowActionLabel(current.next_action,ko))+'</p>':'')+'<p class="workflow-quality" data-measurement-status="'+esc(status)+'"><span>'+esc(observation)+'</span><span>'+esc(workflowText(ko,'활동 미측정 ','Unmeasured activity ')+unknown)+'</span></p></div>'+workflowReportedWaitSummary(current,ko)+(reopened?'<p class="workflow-reopened">'+esc(workflowText(ko,'이전 완료 후 재개 · ','Resumed after completion · ')+activityEventTime(completionHistory.at(-1),ko))+'</p>':'')+(sourceIssue?'<p class="workflow-source-warning" role="status">'+esc(workflowText(ko,'갱신 실패 · 마지막 확인 결과를 표시합니다. 새로고침으로 재시도하세요.','Refresh failed · last verified result retained. Refresh to retry.'))+'</p>':stale?'<p class="workflow-source-note">'+esc(workflowText(ko,trust==='pending'?'원천 확인 전 · 확인 가능한 기록 기준':'원천이 오래됐습니다 · 마지막 확인 결과',trust==='pending'?'Source pending · available records':'Stale source · last verified result'))+'</p>':'');
   const controls='<div class="workflow-controls"><div class="workflow-zoom-buttons" role="group" aria-label="'+esc(workflowText(ko,'시간축 확대','Timeline zoom'))+'"><span class="workflow-zoom-label">'+esc(workflowText(ko,'시간축 확대','Timeline zoom'))+'</span><button id="workflowZoomOut" type="button" aria-label="'+esc(workflowText(ko,'시간축 축소','Zoom out'))+'" title="'+esc(workflowText(ko,'축소 (−)','Zoom out (−)'))+'">−</button><button id="workflowZoomIn" type="button" aria-label="'+esc(workflowText(ko,'시간축 확대','Zoom in'))+'" title="'+esc(workflowText(ko,'확대 (+)','Zoom in (+)'))+'">+</button><button id="workflowFit" type="button" title="'+esc(workflowText(ko,'전체 기간 보기 (Home)','Fit full period (Home)'))+'">'+esc(workflowText(ko,'전체 보기','Fit all'))+'</button></div><label class="workflow-round-filter"><span class="sr-only">'+esc(workflowText(ko,'업무 회차','Work round'))+'</span><select id="activityDetailRound"><option value="all"'+(selected==='all'?' selected':'')+'>'+esc(workflowText(ko,'모든 회차','All rounds'))+'</option>'+roundValues.map(n=>'<option value="'+n+'"'+(selected===String(n)?' selected':'')+'>'+esc(workflowRoundLabel(n,ko))+'</option>').join('')+(rows.some(r=>workflowRowRounds(r).some(n=>n==null))?'<option value="unknown"'+(selected==='unknown'?' selected':'')+'>'+esc(workflowRoundLabel(null,ko))+'</option>':'')+'</select></label><button type="button" id="activityDetailRefresh">'+esc(workflowText(ko,'새로고침','Refresh'))+'</button></div>';
-  const timeline=validAxis?'<div id="workflowTimelineViewport" class="workflow-timeline-scroll" tabindex="0" aria-label="'+esc(workflowText(ko,'작업 시간축. 가로 드래그로 이동, Ctrl 휠이나 두 손가락으로 확대·축소, Shift 드래그로 구간 확대. 더블클릭 또는 +와 −로 확대 축소, 화살표로 이동, Home으로 전체 보기.','Workflow timeline. Drag to pan, Ctrl-wheel or pinch to zoom, Shift-drag to zoom a range. Double-click or +/− to zoom, arrows to pan, Home to fit.'))+'"><div class="workflow-timeline-canvas" data-axis-start="'+esc(axis.start)+'" data-axis-end="'+esc(axis.end)+'" data-view-start="'+view.start+'" data-view-end="'+view.end+'">'+workflowPlotHTML(wf,prefs,ko)+'</div><div class="workflow-edge-fade workflow-edge-left" data-workflow-fade="left" aria-hidden="true"'+(!edges.left?' hidden':'')+'></div><div class="workflow-edge-fade workflow-edge-right" data-workflow-fade="right" aria-hidden="true"'+(!edges.right?' hidden':'')+'></div></div><div class="workflow-chart-footer"><div class="workflow-pan-row">'+workflowPanButton('left',ko,!edges.left)+'<span class="workflow-navigation-help"><span class="workflow-pointer-help">'+esc(workflowText(ko,'드래그로 이동 · Ctrl+휠로 확대 · Shift+드래그로 구간 확대','Drag to pan · Shift-drag to zoom a range'))+'</span><span class="workflow-touch-help">'+esc(workflowText(ko,'가로로 밀어 이동 · 두 손가락으로 확대·축소','Swipe pan · pinch zoom'))+'</span></span>'+workflowPanButton('right',ko,!edges.right)+'</div><output id="workflowVisibleRange" class="workflow-visible-range" aria-label="'+esc(workflowText(ko,'보이는 시간 범위','Visible time range'))+'">'+esc(view?workflowVisibleRange(view,ko,axis):'—')+'</output></div>':'<p class="workflow-empty">'+esc(workflowText(ko,'시작·종료 경계를 확인할 수 없어 시간축을 그리지 않았습니다.','Time axis unavailable without verified bounds.'))+'</p>';
+  const timeline=validAxis?'<div id="workflowTimelineViewport" class="workflow-timeline-scroll" tabindex="0" aria-label="'+esc(workflowText(ko,'작업 시간축. 가로 드래그로 이동, Ctrl 휠이나 두 손가락으로 확대·축소, Shift 드래그로 구간 확대. 더블클릭 또는 +와 −로 확대 축소, 화살표로 이동, Home으로 전체 보기.','Workflow timeline. Drag to pan, Ctrl-wheel or pinch to zoom, Shift-drag to zoom a range. Double-click or +/− to zoom, arrows to pan, Home to fit.'))+'"><div class="workflow-timeline-canvas" data-axis-start="'+esc(axis.start)+'" data-axis-end="'+esc(axis.end)+'" data-view-start="'+view.start+'" data-view-end="'+view.end+'">'+workflowPlotHTML(wf,prefs,ko)+'</div><div class="workflow-edge-fade workflow-edge-left" data-workflow-fade="left" aria-hidden="true"'+(!edges.left?' hidden':'')+'></div><div class="workflow-edge-fade workflow-edge-right" data-workflow-fade="right" aria-hidden="true"'+(!edges.right?' hidden':'')+'></div></div><div class="workflow-chart-footer"><div class="workflow-pan-row">'+workflowPanButton('left',ko,!edges.left)+'<span class="workflow-navigation-help"><span class="workflow-pointer-help">'+esc(workflowText(ko,'드래그로 이동 · Ctrl+휠로 확대 · Shift+드래그로 구간 확대','Drag to pan · Shift-drag to zoom a range'))+'</span><span class="workflow-touch-help">'+esc(workflowText(ko,'탭하여 구간 선택 · 가로로 밀어 이동 · 두 손가락으로 확대·축소','Tap to select · swipe to pan · pinch to zoom'))+'</span></span>'+workflowPanButton('right',ko,!edges.right)+'</div><output id="workflowVisibleRange" class="workflow-visible-range" aria-label="'+esc(workflowText(ko,'보이는 시간 범위','Visible time range'))+'">'+esc(view?workflowVisibleRange(view,ko,axis):'—')+'</output></div>':'<p class="workflow-empty">'+esc(workflowText(ko,'시작·종료 경계를 확인할 수 없어 시간축을 그리지 않았습니다.','Time axis unavailable without verified bounds.'))+'</p>';
   const roundDetail='<p class="workflow-round-explanation">'+esc(workflowText(ko,'최초 작업과 보완차수는 같은 업무의 검토·수정 과정입니다. 재개나 새 업무를 뜻하지 않습니다.','Initial work and correction rounds describe review and corrections within this task, not resumed sessions or new scope.'))+'</p><details class="workflow-disclosure" id="workflowRoundDetails"><summary>'+esc(workflowText(ko,'회차와 검토·수정 관계','Rounds, reviews and corrections'))+' <span>'+rounds.length+'</span></summary><ol class="workflow-round-list">'+rounds.map(r=>'<li><strong>'+esc(workflowRoundLabel(r.number,ko))+'</strong><span>'+esc(activityEventTime(r.started_at,ko))+'</span>'+(r.reason?'<p>'+esc(r.reason)+'</p>':'<p>'+esc(workflowText(ko,'등록 또는 실제 활동 보고에 연결된 최초 작업입니다.','Initial work linked to registration or a real activity report.'))+'</p>')+(r.verification_results?.length?'<small>'+esc(workflowText(ko,'검증 결과: ','Verification: ')+r.verification_results.map(v=>workflowOutcome(v,ko)||v).join(' · '))+'</small>':'')+'<details><summary>'+esc(workflowText(ko,'연결 근거','Linked evidence'))+'</summary><pre>'+esc(JSON.stringify({basis:r.basis,previous_round:r.previous_round,handoff:r.handoff_id,assignment_ids:r.assignment_ids,attempt_ids:r.attempt_ids,handoff_ids:r.handoff_ids,commits:r.commits},null,2))+'</pre></details></li>').join('')+'</ol></details>';
   const totals=Object.entries(payload.summary?.by_type_ms||{}).filter(([,ms])=>Number.isFinite(ms)&&ms>=0).sort((a,b)=>b[1]-a[1]),max=Math.max(1,...totals.map(([,ms])=>ms));
   const events=Array.isArray(payload.events)?payload.events:[];
