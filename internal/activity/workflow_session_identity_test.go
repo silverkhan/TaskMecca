@@ -513,6 +513,54 @@ func TestA97SupportedControllerClaimAndRegistrarBinding(t *testing.T) {
 	}
 }
 
+func TestCorroboratedSessionFactsJoinOnlyTheExactActor(t *testing.T) {
+	_, at := workflowFixture()
+	registrar := a97Attempt("registrar", "registrar-native", "/root/registrar")
+	controller := a97Attempt("controller", "controller-native", "/root/controller")
+	for _, a := range []*runtimeobs.Attempt{&registrar, &controller} {
+		a.BindingEvidence = map[string]string{"runtime_agent_id": a.RuntimeAgentID}
+		a.BindingSource, a.BindingAt = "explicit", at(1).Format(time.RFC3339Nano)
+		a.StateEvidenceSource, a.TurnID = runtimeobs.EvidenceT3, "turn-"+a.AttemptID
+		a.NativeReceipt = &runtimeobs.T3Receipt{Origin: "t3_local_projection_v2", Provider: a.Provider, SessionID: a.SessionID,
+			ThreadID: "thread-" + a.AttemptID, RunID: "run-" + a.AttemptID, NativeAttemptID: a.TurnID, State: a.CurrentState,
+			StartedAt: a.StartedAt, ObservedAt: a.LastObservedAt}
+	}
+	h := handoffjournal.Handoff{HandoffID: "h", TaskID: "T", SourceAgentPath: registrar.AgentPath, SourceAttemptID: registrar.AttemptID,
+		PreparedAt: at(2).Format(time.RFC3339Nano), ClaimedAt: at(4).Format(time.RFC3339Nano), ClaimedBy: controller.AgentPath,
+		ClaimedAttemptID: controller.AttemptID, Target: handoffjournal.Target{AgentPath: controller.AgentPath, AttemptID: controller.AttemptID,
+			RuntimeAgentID: controller.RuntimeAgentID, SessionID: controller.SessionID, Provider: controller.Provider},
+		DeliveryStatus: "dispatch_ok", Steps: map[string]handoffjournal.StepState{"dispatch": {Result: "ok", ObservedAt: at(3).Format(time.RFC3339Nano)}}}
+	in := WorkflowInput{TaskID: "T", Now: at(10), ExecutionObservations: []runtimeobs.Attempt{registrar, controller},
+		Handoffs:    map[string]handoffjournal.Handoff{"h": h},
+		Assignments: []runtimeobs.Assignment{{AssignmentID: "worker-assignment", TaskID: "T", AgentPath: "/root/controller/worker", AssignedAt: at(5).Format(time.RFC3339Nano)}}}
+	rows := map[string]*WorkflowRow{
+		"registrar": {ID: "registrar", Role: "registrar", AgentID: registrar.AgentPath, RoleFacts: []WorkflowRoleFact{
+			{ID: "prepare", Kind: "handoff_prepared", At: at(2), Source: "handoff_journal", AttemptID: registrar.AttemptID, HandoffID: "h"},
+			{ID: "deliver", Kind: "handoff_delivered", At: at(3), Source: "handoff_journal", AttemptID: registrar.AttemptID, HandoffID: "h"},
+			{ID: "wrong-time", Kind: "handoff_delivered", At: at(4), Source: "handoff_journal", AttemptID: registrar.AttemptID, HandoffID: "h"},
+			{ID: "legacy", Kind: "handoff_prepared", At: at(2), Source: "handoff_journal", HandoffID: "h"},
+		}},
+		"controller": {ID: "controller", Role: "controller", AgentID: controller.AgentPath, RoleFacts: []WorkflowRoleFact{
+			{ID: "assigned", Kind: "assigned", At: at(6), Source: "controller_report", AttemptID: controller.AttemptID, AssignmentID: "worker-assignment"},
+			{ID: "foreign", Kind: "assigned", At: at(6), Source: "controller_report", AttemptID: controller.AttemptID, AssignmentID: "foreign-assignment"},
+		}},
+	}
+	got := workflowSessionRows(in, rows)
+	expected := map[string]string{"prepare": registrar.SessionID, "deliver": registrar.SessionID, "assigned": controller.SessionID, "wrong-time": "", "legacy": "", "foreign": ""}
+	for _, row := range got {
+		for _, fact := range row.RoleFacts {
+			want, ok := expected[fact.ID]
+			if !ok || row.SessionIdentity.NativeID != want || (row.SessionIdentity.Status == "verified") != (want != "") {
+				t.Fatalf("wrong session for %s: %+v", fact.ID, row.SessionIdentity)
+			}
+			delete(expected, fact.ID)
+		}
+	}
+	if len(expected) != 0 {
+		t.Fatalf("missing facts: %v", expected)
+	}
+}
+
 func TestA97TasklessReaderCandidateNeedsTaskClaim(t *testing.T) {
 	_, at := workflowFixture()
 	project := t.TempDir()

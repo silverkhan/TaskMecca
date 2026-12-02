@@ -195,6 +195,101 @@ func TestMeasuredOperationCollisionPreservesEachTaskStart(t *testing.T) {
 	}
 }
 
+func TestRegistrationClaimsParticipateInCrossTaskOverlap(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, scope, task string
+		end               int
+		linked, sameActor bool
+		conflict          bool
+	}{
+		{"linked other item", "registration_item", "B-2", 5, true, true, true},
+		{"shared batch", "registration_batch", "B-1", 5, true, true, true},
+		{"open linked item", "registration_item", "B-2", -1, true, true, true},
+		{"open shared batch", "registration_batch", "B-2", -1, true, true, true},
+		{"same task", "registration_item", "B-1", 5, true, true, false},
+		{"other actor", "registration_item", "B-2", 5, true, false, false},
+		{"no verified task link", "registration_item", "B-2", 5, false, true, false},
+		{"end meets start", "registration_item", "B-2", 1, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			project := t.TempDir()
+			appendBoundary := func(b runtimeobs.OperationBoundary, seconds int) {
+				b.Provider, b.Role, b.AttemptID, b.Evidence = "codex", "registrar", "attempt", "fixture evidence"
+				if _, _, err := runtimeobs.AppendOperationBoundary(project, b, now.Add(time.Duration(seconds)*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			work := runtimeobs.OperationBoundary{OperationID: "work", Key: "start", Kind: "start", NativeID: "native", ThreadID: "thread",
+				Source: "current_native_boundary", MeasurementScope: "task", TaskIDs: []string{"B-1"}}
+			appendBoundary(work, 1)
+			work.Key, work.Kind = "end", "end"
+			appendBoundary(work, 8)
+			reg := runtimeobs.OperationBoundary{OperationID: "apply", Key: "start", Kind: "start", NativeID: "native", ThreadID: "thread",
+				Source: "registration_apply", RequestID: "request"}
+			if !tc.sameActor {
+				reg.NativeID, reg.ThreadID = "other", "other-thread"
+			}
+			appendBoundary(reg, 0)
+			if tc.linked {
+				link := reg
+				link.Kind, link.Key, link.MeasurementScope = "task_link", "link", tc.scope
+				link.TaskIDs = []string{tc.task}
+				if tc.scope == "registration_batch" {
+					link.TaskIDs = append(link.TaskIDs, "B-3")
+				}
+				for _, taskID := range link.TaskIDs {
+					link.RegistrationItems = append(link.RegistrationItems, runtimeobs.RegistrationItem{TaskID: taskID, Key: taskID, EventID: "event-" + taskID})
+				}
+				appendBoundary(link, 1)
+			}
+			if tc.end >= 0 {
+				reg.Key, reg.Kind = "end", "end"
+				appendBoundary(reg, tc.end)
+			}
+
+			detail := ReadExecutionCoverage(project, "", Workflow{})
+			check := func(operation, scope string, conflict bool, end int) {
+				t.Helper()
+				for _, item := range detail.Items {
+					if item.OperationID != operation || item.Boundary == nil || item.Boundary.Kind != "start" {
+						continue
+					}
+					if item.MeasurementScope != scope || (item.MeasurementIssue == "cross_task_overlap") != conflict ||
+						(end < 0) != (item.End == nil) || end >= 0 && !item.End.Equal(now.Add(time.Duration(end)*time.Second)) {
+						t.Fatalf("wrong projected %s evidence: %+v", operation, item)
+					}
+					return
+				}
+				t.Fatalf("missing %s START", operation)
+			}
+			workScope := "task"
+			if tc.conflict {
+				workScope = ""
+			}
+			check("work", workScope, tc.conflict, 8)
+			regScope := tc.scope
+			itemConflict := tc.scope == "registration_item" && tc.end >= 0 && tc.conflict
+			if !tc.linked || tc.end < 0 || itemConflict {
+				regScope = ""
+			}
+			check("apply", regScope, itemConflict, tc.end)
+			end := now.Add(9 * time.Second)
+			elapsed := end.Sub(now).Milliseconds()
+			for _, task := range []string{"B-1", tc.task} {
+				w := AttachExecutionCoverage(project, task, Workflow{TaskID: task,
+					Axis: WorkflowAxis{Start: &now, End: &end, ElapsedMillis: &elapsed}}, WorkflowInput{TaskID: task})
+				if tc.conflict && w.Measurement.ObservedWallMillis != 0 {
+					t.Fatalf("conflicting or shared time became exclusive on %s: %d", task, w.Measurement.ObservedWallMillis)
+				}
+				if !tc.conflict && task == "B-1" && w.Measurement.ObservedWallMillis < 7000 {
+					t.Fatalf("verified time lost on %s: %d", task, w.Measurement.ObservedWallMillis)
+				}
+			}
+		})
+	}
+}
+
 func TestPhaseReportsKeepParticipationWithoutReplacingLegacyTiming(t *testing.T) {
 	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	start := Event{TaskID: "A-1", EventID: "a", Role: RoleWorker, Type: Implementation, Action: Start, AgentID: "native",

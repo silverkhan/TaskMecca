@@ -211,11 +211,12 @@ var workflowResponseCache = struct {
 }{items: map[string]workflowResponseEntry{}}
 
 type workflowHandoffCacheEntry struct {
-	at        time.Time
-	checkedAt time.Time
-	ledger    handoffjournal.Ledger
-	records   []handoffjournal.Record
-	err       error
+	assignments []runtimeobs.Assignment
+	at          time.Time
+	checkedAt   time.Time
+	ledger      handoffjournal.Ledger
+	records     []handoffjournal.Record
+	err         error
 }
 
 func readWorkflowClaimRecords(project string) []handoffjournal.Record {
@@ -277,7 +278,11 @@ func loadWorkflowHandoffs(project string, now time.Time) workflowHandoffCacheEnt
 	workflowHandoffCache.flights[project] = done
 	workflowHandoffCache.Unlock()
 	ledger, err := handoffjournal.BuildLedger(project, now)
-	next := workflowHandoffCacheEntry{at: now, checkedAt: now, ledger: ledger, records: readWorkflowClaimRecords(project), err: err}
+	assignments, assignmentErr := runtimeobs.ListAssignments(project)
+	if assignmentErr != nil {
+		assignments = nil
+	}
+	next := workflowHandoffCacheEntry{at: now, checkedAt: now, ledger: ledger, records: readWorkflowClaimRecords(project), assignments: assignments, err: err}
 	if err != nil && ok {
 		next.ledger = cached.ledger
 		next.at = cached.at
@@ -381,7 +386,7 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	}
 	snapshot, _ := control["snapshot"].(map[string]any)
 	revision := fmt.Sprintf("%d:%s|%d:%s|%s|%v|%v|%v", len(events), lastEvent, len(facts), lastFact, cached.checkedAt.Format(time.RFC3339Nano), snapshot["version"], snapshot["trust"], snapshot["source_revision"]) + "|" + string(observationRevision) + fmt.Sprint(observationErr) + fmt.Sprintf("|participation:%d", len(summary.Participation))
-	input := activity.WorkflowInput{ExecutionObservations: observations, TaskID: task, Events: events, Summary: summary, Facts: facts, Handoffs: cached.ledger.Handoffs, Control: control, Now: now}
+	input := activity.WorkflowInput{ExecutionObservations: observations, TaskID: task, Events: events, Summary: summary, Facts: facts, Handoffs: cached.ledger.Handoffs, Assignments: cached.assignments, Control: control, Now: now}
 	workflowResponseCache.Lock()
 	prior, found := workflowResponseCache.items[key]
 	workflowResponseCache.Unlock()

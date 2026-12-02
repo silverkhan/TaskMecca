@@ -188,6 +188,7 @@ type ReportingFinding struct {
 	RequiredPhase string `json:"required_phase,omitempty"`
 }
 type WorkflowInput struct {
+	Assignments                 []runtimeobs.Assignment // read-only corroboration for Controller assignment facts
 	CollectionFailures          []WorkflowCollectionFailure
 	ExecutionObservations       []runtimeobs.Attempt
 	TaskID                      string

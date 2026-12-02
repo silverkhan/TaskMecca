@@ -2,6 +2,7 @@ package activity
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -195,14 +196,14 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 				if !interrupted[k] && startCount[k] == 1 && endCount[k] == 1 && end.After(out.Items[i].Start) {
 					registration := registrationLinks[k]
 					out.Items[i].MeasurementScope = operationMeasurement(*out.Items[i].Boundary, b, registration, taskIDs)
-					if out.Items[i].MeasurementScope == "task" && conflicts[k] {
-						out.Items[i].MeasurementScope = ""
-						out.Items[i].MeasurementIssue = "cross_task_overlap"
-					}
 					if out.Items[i].MeasurementScope != "" {
 						out.Items[i].EndBoundaryID = b.ID
 						out.Items[i].RegistrationItems = registration.RegistrationItems
 						out.Items[i].RegistrationLinkID = registration.ID
+					}
+					if conflicts[k] && (out.Items[i].MeasurementScope == "task" || out.Items[i].MeasurementScope == "registration_item") {
+						out.Items[i].MeasurementScope = ""
+						out.Items[i].MeasurementIssue = "cross_task_overlap"
 					}
 				}
 				delete(starts, k)
@@ -263,11 +264,13 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 func overlappingTaskOperations(rows []runtimeobs.OperationBoundary, task string) map[operationIdentity]bool {
 	type span struct {
 		start, end *runtimeobs.OperationBoundary
+		tasks      []string
+		scope      string
 	}
 	type operation struct {
 		starts []*runtimeobs.OperationBoundary
-		end    *runtimeobs.OperationBoundary
-		ends   int
+		ends   []*runtimeobs.OperationBoundary
+		links  []*runtimeobs.OperationBoundary
 	}
 	type boundaryIdentity struct {
 		operationIdentity
@@ -276,8 +279,8 @@ func overlappingTaskOperations(rows []runtimeobs.OperationBoundary, task string)
 	type actor struct{ provider, native, attempt string }
 	operations := map[operationIdentity]*operation{}
 	for _, b := range rows {
-		if b.Kind == "start" && b.MeasurementScope == "task" {
-			operations[operationKey(b)] = nil
+		if b.Kind == "start" && b.MeasurementScope == "task" || b.Kind == "task_link" && registrationScope(b.MeasurementScope) {
+			operations[operationKey(b)] = &operation{}
 		}
 	}
 	if len(operations) == 0 {
@@ -286,12 +289,9 @@ func overlappingTaskOperations(rows []runtimeobs.OperationBoundary, task string)
 	seen := map[boundaryIdentity]bool{}
 	for i := range rows {
 		b := &rows[i]
-		if b.Kind != "start" && b.Kind != "end" {
-			continue
-		}
 		key := operationKey(*b)
-		op, relevant := operations[key]
-		if !relevant {
+		op := operations[key]
+		if op == nil {
 			continue
 		}
 		id := boundaryIdentity{key, b.ID}
@@ -299,36 +299,49 @@ func overlappingTaskOperations(rows []runtimeobs.OperationBoundary, task string)
 			continue
 		}
 		seen[id] = true
-		if op == nil {
-			op = &operation{}
-			operations[key] = op
-		}
-		if b.Kind == "start" {
+		switch b.Kind {
+		case "start":
 			op.starts = append(op.starts, b)
-		} else {
-			op.end = b
-			op.ends++
+		case "end":
+			op.ends = append(op.ends, b)
+		case "task_link":
+			if registrationScope(b.MeasurementScope) {
+				op.links = append(op.links, b)
+			}
 		}
 	}
 	grouped := map[actor][]span{}
 	for k, op := range operations {
+		var end *runtimeobs.OperationBoundary
+		if len(op.starts) == 1 && len(op.ends) == 1 {
+			end = op.ends[0]
+		}
+		a := actor{k.provider, k.native, k.attempt}
 		for _, start := range op.starts {
-			if start.MeasurementScope != "task" || len(start.TaskIDs) != 1 ||
-				start.Source != "current_native_boundary" || start.ThreadID == "" {
-				continue
+			if start.MeasurementScope == "task" && len(start.TaskIDs) == 1 &&
+				start.Source == "current_native_boundary" && start.ThreadID != "" {
+				v := span{start: start, tasks: start.TaskIDs, scope: "task"}
+				if end != nil && !end.ObservedAt.Before(start.ObservedAt) &&
+					operationMeasurement(*start, *end, runtimeobs.OperationBoundary{}, v.tasks) == v.scope {
+					v.end = end
+				}
+				if v.end == nil || v.end.ObservedAt.After(start.ObservedAt) {
+					grouped[a] = append(grouped[a], v)
+				}
 			}
-			// A collision leaves each eligible START open from its own
-			// timestamp. An END cannot disambiguate multiple starts.
-			var end *runtimeobs.OperationBoundary
-			if len(op.starts) == 1 && op.ends == 1 && !op.end.ObservedAt.Before(start.ObservedAt) &&
-				operationMeasurement(*start, *op.end, runtimeobs.OperationBoundary{}, start.TaskIDs) == "task" {
-				if op.end.ObservedAt.Equal(start.ObservedAt) {
+			for _, link := range op.links {
+				if !registrationClaimMatches(*start, *link, link.TaskIDs) {
 					continue
 				}
-				end = op.end
+				v := span{start: start, tasks: link.TaskIDs, scope: link.MeasurementScope}
+				if end != nil && len(op.links) == 1 &&
+					operationMeasurement(*start, *end, *link, v.tasks) == v.scope {
+					v.end = end
+				}
+				if v.end == nil || v.end.ObservedAt.After(start.ObservedAt) {
+					grouped[a] = append(grouped[a], v)
+				}
 			}
-			a := actor{k.provider, k.native, k.attempt}
-			grouped[a] = append(grouped[a], span{start, end})
 		}
 	}
 	out := map[operationIdentity]bool{}
@@ -339,14 +352,37 @@ func overlappingTaskOperations(rows []runtimeobs.OperationBoundary, task string)
 				if a.end != nil && !b.start.ObservedAt.Before(a.end.ObservedAt) {
 					break
 				}
-				left, right := a.start.TaskIDs[0], b.start.TaskIDs[0]
-				if left != right && (task == "" || left == task || right == task) {
-					out[operationKey(*a.start)], out[operationKey(*b.start)] = true, true
+				left, right := operationKey(*a.start), operationKey(*b.start)
+				if left == right || (a.scope != "registration_batch" && b.scope != "registration_batch" && a.tasks[0] == b.tasks[0]) {
+					continue
+				}
+				if task == "" || slices.Contains(a.tasks, task) || slices.Contains(b.tasks, task) {
+					out[left], out[right] = true, true
 				}
 			}
 		}
 	}
 	return out
+}
+
+func registrationScope(scope string) bool {
+	return scope == "registration_item" || scope == "registration_batch"
+}
+
+func registrationClaimMatches(start, link runtimeobs.OperationBoundary, tasks []string) bool {
+	if start.Source != "registration_apply" || start.Role != "registrar" || start.ThreadID == "" || start.RequestID == "" ||
+		link.Kind != "task_link" || !registrationScope(link.MeasurementScope) || link.Source != start.Source ||
+		link.Role != start.Role || link.ThreadID != start.ThreadID || link.RequestID != start.RequestID ||
+		link.ObservedAt.Before(start.ObservedAt) || len(tasks) == 0 || len(link.RegistrationItems) != len(tasks) ||
+		(link.MeasurementScope == "registration_item" && len(tasks) != 1) {
+		return false
+	}
+	for i, item := range link.RegistrationItems {
+		if item.TaskID != tasks[i] || item.Key == "" || item.EventID == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func operationMeasurement(start, end, registration runtimeobs.OperationBoundary, tasks []string) string {
@@ -359,14 +395,8 @@ func operationMeasurement(start, end, registration runtimeobs.OperationBoundary,
 		len(tasks) == 1 && len(start.TaskIDs) == 1 && len(end.TaskIDs) == 1 && start.TaskIDs[0] == tasks[0] && end.TaskIDs[0] == tasks[0] {
 		return "task"
 	}
-	if start.Source == "registration_apply" && end.Source == start.Source && start.Role == "registrar" &&
-		registration.Source == start.Source && registration.Role == start.Role && registration.ThreadID == start.ThreadID && start.RequestID != "" && start.RequestID == end.RequestID && start.RequestID == registration.RequestID &&
-		!registration.ObservedAt.Before(start.ObservedAt) && !registration.ObservedAt.After(end.ObservedAt) && len(registration.RegistrationItems) == len(tasks) && len(tasks) > 0 {
-		for i, item := range registration.RegistrationItems {
-			if item.TaskID != tasks[i] || item.Key == "" || item.EventID == "" {
-				return ""
-			}
-		}
+	if end.Source == start.Source && start.RequestID == end.RequestID &&
+		registrationClaimMatches(start, registration, tasks) && !registration.ObservedAt.After(end.ObservedAt) {
 		return registration.MeasurementScope
 	}
 	return ""
