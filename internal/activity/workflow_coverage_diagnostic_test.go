@@ -110,9 +110,16 @@ func TestWorkflowVerificationRoundsConserveCoverage(t *testing.T) {
 				{Role: "worker", AgentID: "two", Intervals: []WorkflowInterval{span("distinct actor", 6, 8, &r1)}},
 			},
 		}
-		workflowResolveTestRounds(&w)
 		workflowMeasureTests(&w)
 		for _, v := range w.Rows[0].Intervals {
+			if v.ID == "partial overlap" {
+				if len(v.RoundSpans) != 2 || !v.Start.Equal(a100at(6)) || !v.End.Equal(a100at(8)) ||
+					v.RoundSpans[0].Round == nil || *v.RoundSpans[0].Round != r1 ||
+					!v.RoundSpans[0].End.Equal(a100at(7)) || v.RoundSpans[1].Round != nil || v.RoundStatus != "multiple" {
+					t.Fatalf("partial attribution lost its known prefix or evidence: %+v", v)
+				}
+				continue
+			}
 			wantUnknown := v.ID != "starts at boundary" && v.ID != "ends at boundary"
 			if (v.Round == nil) != wantUnknown {
 				t.Fatalf("%s round = %v; want unknown=%v", v.ID, v.Round, wantUnknown)
@@ -120,11 +127,70 @@ func TestWorkflowVerificationRoundsConserveCoverage(t *testing.T) {
 		}
 		got := w.Measurement.TestTimingByRound
 		if total := w.Measurement.Tests.Millis; total == nil || *total != 10000 ||
-			len(got) != 3 || got[0].Round != nil || *got[0].Total.Millis != 4000 ||
-			got[1].Round == nil || *got[1].Round != r1 || *got[1].Total.Millis != 4000 ||
+			len(got) != 3 || got[0].Round != nil || *got[0].Total.Millis != 3000 ||
+			got[1].Round == nil || *got[1].Round != r1 || *got[1].Total.Millis != 5000 ||
 			got[2].Round == nil || *got[2].Round != r2 || *got[2].Total.Millis != 2000 {
 			t.Fatalf("round buckets did not partition measured coverage: %+v", got)
 		}
+	}
+}
+
+func TestVerificationRoundPartitionUsesOnlyOverlappingEvidence(t *testing.T) {
+	evidence := func(lo, hi, round int) verificationRoundEvidence {
+		return verificationRoundEvidence{verificationRoundSpan: verificationRoundSpan{timingInterval{a100at(lo), a100at(hi)}, round}}
+	}
+	unknown := workflowUnknownRound
+	for _, tc := range []struct {
+		name        string
+		input, want [][3]int
+	}{
+		{"known prefix", [][3]int{{0, 4, 0}, {3, 7, unknown}}, [][3]int{{0, 3, 0}, {3, 7, unknown}}},
+		{"known suffix", [][3]int{{0, 4, unknown}, {3, 7, 1}}, [][3]int{{0, 4, unknown}, {4, 7, 1}}},
+		{"containment", [][3]int{{0, 7, 0}, {2, 4, unknown}}, [][3]int{{0, 2, 0}, {2, 4, unknown}, {4, 7, 0}}},
+		{"known inside unknown", [][3]int{{0, 7, unknown}, {2, 4, 1}}, [][3]int{{0, 7, unknown}}},
+		{"adjacency and gap", [][3]int{{0, 2, 0}, {2, 4, 1}, {5, 6, 0}}, [][3]int{{0, 2, 0}, {2, 4, 1}, {5, 6, 0}}},
+		{"chain", [][3]int{{0, 4, 0}, {3, 6, unknown}, {5, 9, 1}, {8, 11, 1}}, [][3]int{{0, 3, 0}, {3, 6, unknown}, {6, 11, 1}}},
+		{"different known claims", [][3]int{{0, 4, 0}, {3, 7, 1}}, [][3]int{{0, 3, 0}, {3, 4, unknown}, {4, 7, 1}}},
+		{"duplicate records", [][3]int{{0, 6, 0}, {0, 6, 0}, {0, 6, unknown}}, [][3]int{{0, 6, unknown}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for offset := range tc.input {
+				var input []verificationRoundEvidence
+				for i := range tc.input {
+					v := tc.input[(offset+i)%len(tc.input)]
+					input = append(input, evidence(v[0], v[1], v[2]))
+				}
+				got := workflowPartitionVerificationRounds(input)
+				if len(got) != len(tc.want) {
+					t.Fatalf("partition length = %d, want %d", len(got), len(tc.want))
+				}
+				for i, v := range tc.want {
+					want := evidence(v[0], v[1], v[2]).verificationRoundSpan
+					if !got[i].start.Equal(want.start) || !got[i].end.Equal(want.end) || got[i].round != want.round {
+						t.Fatalf("partition[%d] = %+v, want %+v", i, got[i], want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestVerificationRoundMillisConserveSubmillisecondOverlap(t *testing.T) {
+	start := a100at(0)
+	end := start.Add(3 * time.Millisecond)
+	bound := func(us int) time.Time { return start.Add(time.Duration(us) * time.Microsecond) }
+	r0 := 0
+	span := func(lo, hi int, round *int) WorkflowInterval {
+		end := bound(hi)
+		return WorkflowInterval{Type: string(BuildCheck), Start: bound(lo), End: &end, Round: round, Measured: true}
+	}
+	w := Workflow{Axis: WorkflowAxis{Start: &start, End: &end}, Rows: []WorkflowRow{
+		{Role: "worker", AgentID: "one", Intervals: []WorkflowInterval{span(0, 2000, &r0), span(1500, 3000, nil)}},
+	}}
+	workflowMeasureTests(&w)
+	got := w.Measurement.TestTimingByRound
+	if *w.Measurement.Tests.Millis != 3 || len(got) != 2 || *got[0].Total.Millis != 2 || *got[1].Total.Millis != 1 {
+		t.Fatalf("submillisecond split did not conserve reported time: %+v", got)
 	}
 }
 

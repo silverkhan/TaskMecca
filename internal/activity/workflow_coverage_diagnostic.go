@@ -93,77 +93,139 @@ func workflowMeasurementActor(row WorkflowRow) string {
 	return row.Role + "\x00reporter\x00" + row.AgentID
 }
 
-// Verification coverage belongs to a round only when the full span supports
-// it and all overlapping observations by the same actor agree. Keep the
-// original range and evidence while making uncertainty visible in the filter.
-func workflowResolveTestRounds(w *Workflow) {
-	type testSpan struct{ row, interval int }
-	byActor := map[string][]testSpan{}
-	changedRows := make([]bool, len(w.Rows))
-	unclassify := func(span testSpan) {
-		v := &w.Rows[span.row].Intervals[span.interval]
-		if v.Round != nil {
-			v.Round, v.RoundStatus = nil, roundStatus(nil)
-			changedRows[span.row] = true
+const workflowUnknownRound = -1
+
+type verificationRoundSpan struct {
+	timingInterval
+	round int
+}
+
+type verificationRoundEvidence struct {
+	row, interval int
+	verificationRoundSpan
+}
+
+func verificationRoundNumber(round *int) int {
+	if round == nil {
+		return workflowUnknownRound
+	}
+	return *round
+}
+
+func verificationRoundPointer(round int) *int {
+	if round == workflowUnknownRound {
+		return nil
+	}
+	return &round
+}
+
+// Attribute half-open spans to the common round of their active evidence.
+// Equal-time endpoints are applied together, so adjacency never creates a conflict.
+func workflowPartitionVerificationRounds(evidence []verificationRoundEvidence) []verificationRoundSpan {
+	type endpoint struct {
+		at           time.Time
+		round, delta int
+	}
+	points := make([]endpoint, 0, len(evidence)*2)
+	for _, e := range evidence {
+		points = append(points, endpoint{e.start, e.round, 1}, endpoint{e.end, e.round, -1})
+	}
+	sort.Slice(points, func(i, j int) bool { return points[i].at.Before(points[j].at) })
+	active := map[int]int{}
+	var spans []verificationRoundSpan
+	for i := 0; i < len(points); {
+		at := points[i].at
+		for i < len(points) && points[i].at.Equal(at) {
+			p := points[i]
+			active[p.round] += p.delta
+			if active[p.round] == 0 {
+				delete(active, p.round)
+			}
+			i++
+		}
+		if i == len(points) || len(active) == 0 {
+			continue
+		}
+		round := workflowUnknownRound
+		if len(active) == 1 {
+			for n := range active {
+				round = n
+			}
+		}
+		end := points[i].at
+		if n := len(spans); n > 0 && spans[n-1].round == round && spans[n-1].end.Equal(at) {
+			spans[n-1].end = end
+		} else {
+			spans = append(spans, verificationRoundSpan{timingInterval{at, end}, round})
 		}
 	}
-	interval := func(span testSpan) *WorkflowInterval {
-		return &w.Rows[span.row].Intervals[span.interval]
-	}
+	return spans
+}
+
+// Use the same partitions for the time subtotals and the filtered intervals.
+// Full evidence remains on the parent interval, even when only part is
+// attributable to a round.
+func workflowResolveTestRounds(w *Workflow) map[string][]verificationRoundSpan {
+	byActor := map[string][]verificationRoundEvidence{}
 	for i, row := range w.Rows {
 		for j, v := range row.Intervals {
-			if !workflowMeasuredTest(row, v) {
+			if !workflowMeasuredTest(row, v) || !v.End.After(v.Start) {
 				continue
 			}
-			span := testSpan{i, j}
+			round := verificationRoundNumber(v.Round)
 			for _, r := range w.Rounds {
 				if r.Number > 0 && r.StartedAt.After(v.Start) && r.StartedAt.Before(*v.End) {
-					unclassify(span)
+					round = workflowUnknownRound
 					break
 				}
 			}
-			if v.End.After(v.Start) {
-				actor := workflowMeasurementActor(row)
-				byActor[actor] = append(byActor[actor], span)
-			}
+			actor := workflowMeasurementActor(row)
+			byActor[actor] = append(byActor[actor], verificationRoundEvidence{i, j, verificationRoundSpan{timingInterval{v.Start, *v.End}, round}})
 		}
 	}
-	for _, spans := range byActor {
-		sort.Slice(spans, func(i, j int) bool {
-			return interval(spans[i]).Start.Before(interval(spans[j]).Start)
-		})
-		for first := 0; first < len(spans); {
-			initial := interval(spans[first])
-			end, ambiguous := *initial.End, initial.Round == nil
-			next := first + 1
-			for next < len(spans) {
-				v := interval(spans[next])
-				if !v.Start.Before(end) {
+	partitions := make(map[string][]verificationRoundSpan, len(byActor))
+	changed := make([]bool, len(w.Rows))
+	for actor, evidence := range byActor {
+		spans := workflowPartitionVerificationRounds(evidence)
+		partitions[actor] = spans
+		for _, e := range evidence {
+			first := sort.Search(len(spans), func(i int) bool { return spans[i].end.After(e.start) })
+			v := &w.Rows[e.row].Intervals[e.interval]
+			if !spans[first].end.Before(e.end) {
+				if n := spans[first].round; verificationRoundNumber(v.Round) != n {
+					v.Round = verificationRoundPointer(n)
+					v.RoundStatus = roundStatus(v.Round)
+					changed[e.row] = true
+				}
+				continue
+			}
+			v.RoundStatus = "multiple"
+			for _, span := range spans[first:] {
+				part, ok := clipInterval(span.start, span.end, e.start, e.end)
+				if !ok {
 					break
 				}
-				ambiguous = ambiguous || v.Round == nil || *v.Round != *initial.Round
-				if v.End.After(end) {
-					end = *v.End
-				}
-				next++
+				v.RoundSpans = append(v.RoundSpans, WorkflowIntervalRoundSpan{
+					Start: part.start, End: part.end, Round: verificationRoundPointer(span.round),
+					DurationMillis: part.end.Sub(e.start).Milliseconds() - part.start.Sub(e.start).Milliseconds(),
+				})
 			}
-			if ambiguous {
-				for _, v := range spans[first:next] {
-					unclassify(v)
-				}
-			}
-			first = next
+			changed[e.row] = true
 		}
 	}
-	for i, changed := range changedRows {
-		if !changed {
+	for i, rebuild := range changed {
+		if !rebuild {
 			continue
 		}
 		row := &w.Rows[i]
-		// Do not reuse the cached row's slice.
 		row.Rounds = nil
 		for _, v := range row.Intervals {
-			row.Rounds = workflowAppendRound(row.Rounds, v.Round, v.RoundStatus)
+			if len(v.RoundSpans) == 0 {
+				row.Rounds = workflowAppendRound(row.Rounds, v.Round, v.RoundStatus)
+			}
+			for _, part := range v.RoundSpans {
+				row.Rounds = workflowAppendRound(row.Rounds, part.Round, roundStatus(part.Round))
+			}
 		}
 		for _, f := range row.RoleFacts {
 			row.Rounds = workflowAppendRound(row.Rounds, f.Round, f.RoundStatus)
@@ -173,6 +235,7 @@ func workflowResolveTestRounds(w *Workflow) {
 			row.Round, row.RoundStatus = nil, "multiple"
 		}
 	}
+	return partitions
 }
 
 func workflowMeasuredTest(row WorkflowRow, v WorkflowInterval) bool {
@@ -214,16 +277,41 @@ func (b workflowMeasuredSpans) metric(events int) MeasuredMetric {
 // Derive verification timing from projected measured intervals, where source
 // identity, round membership and conflicting operation spans are resolved.
 func workflowMeasureTests(w *Workflow) {
+	partitions := workflowResolveTestRounds(w)
 	if w.Axis.Start == nil || w.Axis.End == nil || w.Measurement.Status == "conflict" {
 		return
 	}
-	const unknown = -1
 	total := workflowMeasuredSpans{}
 	byRole := map[string]workflowMeasuredSpans{}
-	byRound := map[int]workflowMeasuredSpans{}
-	byRoundRole := map[int]map[string]workflowMeasuredSpans{}
+	byRound := map[int]*WorkflowRoundTestTiming{}
+	addRound := func(round int, role string, millis int64) {
+		entry := byRound[round]
+		if entry == nil {
+			entry = &WorkflowRoundTestTiming{Round: verificationRoundPointer(round), Roles: map[string]MeasuredMetric{}}
+			byRound[round] = entry
+		}
+		add := func(m MeasuredMetric) MeasuredMetric {
+			if m.Millis == nil {
+				m.Millis = new(int64)
+			}
+			*m.Millis += millis
+			m.SegmentCount++
+			m.Status = "observed"
+			return m
+		}
+		entry.Total = add(entry.Total)
+		entry.Roles[role] = add(entry.Roles[role])
+	}
+	type zeroMeasurement struct {
+		actor string
+		at    time.Time
+		round int
+	}
+	zero := map[zeroMeasurement]bool{}
+	actorRoles := map[string]string{}
 	for _, row := range w.Rows {
 		a := workflowMeasurementActor(row)
+		actorRoles[a] = row.Role
 		for _, v := range row.Intervals {
 			if !workflowMeasuredTest(row, v) {
 				continue
@@ -232,24 +320,35 @@ func workflowMeasureTests(w *Workflow) {
 			if !ok {
 				continue
 			}
-			round := unknown
-			if v.Round != nil {
-				round = *v.Round
-			}
 			if byRole[row.Role] == nil {
 				byRole[row.Role] = workflowMeasuredSpans{}
 			}
-			if byRound[round] == nil {
-				byRound[round] = workflowMeasuredSpans{}
-				byRoundRole[round] = map[string]workflowMeasuredSpans{}
-			}
-			if byRoundRole[round][row.Role] == nil {
-				byRoundRole[round][row.Role] = workflowMeasuredSpans{}
-			}
 			total.add(a, span)
 			byRole[row.Role].add(a, span)
-			byRound[round].add(a, span)
-			byRoundRole[round][row.Role].add(a, span)
+			if !span.end.After(span.start) {
+				point := zeroMeasurement{a, span.start, verificationRoundNumber(v.Round)}
+				if !zero[point] {
+					addRound(point.round, row.Role, 0)
+					zero[point] = true
+				}
+			}
+		}
+	}
+	for actor, spans := range partitions {
+		var componentStart, previousEnd time.Time
+		for _, v := range spans {
+			span, ok := workflowClipMeasuredSpan(v.start, v.end, w.Axis)
+			if !ok {
+				continue
+			}
+			if !span.start.Equal(previousEnd) {
+				componentStart = span.start
+			}
+			// Use the same truncation as the total for each continuous
+			// measured range. Independently rounded pieces could lose time.
+			ms := span.end.Sub(componentStart).Milliseconds() - span.start.Sub(componentStart).Milliseconds()
+			addRound(v.round, actorRoles[actor], ms)
+			previousEnd = span.end
 		}
 	}
 	if len(total) == 0 {
@@ -268,14 +367,7 @@ func workflowMeasureTests(w *Workflow) {
 	sort.Ints(numbers)
 	m.TestTimingByRound = make([]WorkflowRoundTestTiming, 0, len(numbers))
 	for _, round := range numbers {
-		entry := WorkflowRoundTestTiming{Total: byRound[round].metric(0), Roles: map[string]MeasuredMetric{}}
-		if round != unknown {
-			entry.Round = &round
-		}
-		for role, b := range byRoundRole[round] {
-			entry.Roles[role] = b.metric(0)
-		}
-		m.TestTimingByRound = append(m.TestTimingByRound, entry)
+		m.TestTimingByRound = append(m.TestTimingByRound, *byRound[round])
 	}
 }
 

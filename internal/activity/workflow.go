@@ -169,7 +169,19 @@ type WorkflowInterval struct {
 	ExplanationLanguage string                    `json:"explanation_language,omitempty"`
 	Outcome             string                    `json:"outcome,omitempty"`
 	Lane                int                       `json:"lane"`
+
+	RoundSpans []WorkflowIntervalRoundSpan `json:"round_spans,omitempty"`
 }
+
+// WorkflowIntervalRoundSpan is a round's share of an observation. The
+// enclosing interval retains the complete source endpoints and duration.
+type WorkflowIntervalRoundSpan struct {
+	Start          time.Time `json:"start"`
+	End            time.Time `json:"end"`
+	Round          *int      `json:"round"`
+	DurationMillis int64     `json:"duration_ms"`
+}
+
 type WorkflowGap struct {
 	Start    time.Time             `json:"start"`
 	End      time.Time             `json:"end"`

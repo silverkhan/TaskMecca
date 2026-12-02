@@ -557,7 +557,6 @@ func AttachExecutionCoverageFrom(project, task string, w Workflow, input Workflo
 	}
 	workflowAttachOperationIntervals(&w, detail)
 	workflowIncludeMeasuredOperations(&w)
-	workflowResolveTestRounds(&w)
 	workflowMeasureTests(&w)
 	workflowGapEvidence(input, &w)
 	workflowAttachReportedWait(&w, detail)
