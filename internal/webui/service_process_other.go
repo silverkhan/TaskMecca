@@ -11,6 +11,8 @@ import (
     "strings"
 )
 
+func webProcessTestIsolation() bool { return false }
+
 func startManagedWebProcess(exe string,args []string,project string) error {
     logFile,err:=os.OpenFile(WebLogPath(),os.O_CREATE|os.O_WRONLY|os.O_APPEND,0644)
     if err!=nil { return err }

@@ -182,7 +182,12 @@ func serviceStatusWithToken() ServiceState {
     return state
 }
 
+var errWebProcessTestIsolation = errors.New("managed Web processes are disabled in test isolation")
+
 func StartService(config Config) (ServiceState,error) {
+    if webProcessTestIsolation() {
+        return ServiceState{}, errWebProcessTestIsolation
+    }
     if current:=ServiceStatus(); current.Running {
         if config.OpenBrowser { openBrowser(current.URL) }
         return current,nil
@@ -222,7 +227,11 @@ func StartService(config Config) (ServiceState,error) {
 }
 
 func StopService() (ServiceState,error) {
-    state:=serviceStatusWithToken()
+    // Inherited service state may point at the live HTTP stop endpoint.
+    var state ServiceState
+    if !webProcessTestIsolation() {
+        state = serviceStatusWithToken()
+    }
     if !state.Running {
         if managedWebProcessActive() {
             if err:=stopManagedWebProcess(); err!=nil { return state,err }
@@ -279,6 +288,9 @@ func StopService() (ServiceState,error) {
 }
 
 func RestartService(config Config) (ServiceState,error) {
+    if webProcessTestIsolation() {
+        return ServiceState{}, errWebProcessTestIsolation
+    }
     current:=serviceStatusWithToken()
     if current.Running {
         if config.Host=="" || config.Host=="auto" {

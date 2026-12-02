@@ -3,19 +3,24 @@
 package webui
 
 import (
-    "github.com/silverkhan/TaskMecca/internal/notify"
-    "os"
-    "os/exec"
-    "net"
-    "net/http"
-    "path/filepath"
-    "strings"
-    "testing"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/silverkhan/TaskMecca/internal/notify"
 )
 
 func TestLaunchdRollbackScriptRestoresAndKickstarts(t *testing.T) {
     t.Setenv("TASK_MECCA_HOME",t.TempDir())
-    script:=launchdRollbackScript("/Applications/Task Mecca/task-mecca","/Applications/Task Mecca/task-mecca.previous","new-instance",18765)
+    script:=launchdRollbackScriptWithKickstart("/Applications/Task Mecca/task-mecca","/Applications/Task Mecca/task-mecca.previous","new-instance",18765,30,launchdWebKickstartCommand())
     for _,needle:=range []string{"/api/health","instance_id","new-instance","/bin/cp ","upgrade-recovery.json","rollback-","rolled_back","launchctl kickstart -k","com.taskmecca.web"} {
         if !strings.Contains(script,needle) { t.Fatalf("macOS rollback helper missing %q",needle) }
     }
@@ -24,9 +29,112 @@ func TestLaunchdRollbackScriptRestoresAndKickstarts(t *testing.T) {
         t.Fatal("production rollback must retain exactly one fixed LaunchAgent kickstart")
     }
 }
-// These scripts are executed, unlike the production-renderer string contract
-// above. Never execute that renderer in tests: its absolute launchctl command
-// reaches the real fixed LaunchAgent even with an isolated TASK_MECCA_HOME.
+
+func TestDarwinStopWithoutStateUsesLaunchdFallback(t *testing.T) {
+	t.Setenv("TASK_MECCA_HOME", t.TempDir())
+	if _, err := readServiceState(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixture must have no Web state: %v", err)
+	}
+	var calls [][]string
+	loaded := true
+	original := launchdWebCommand
+	t.Cleanup(func() { launchdWebCommand = original })
+	launchdWebCommand = func(action string, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string{action}, args...))
+		switch action {
+		case "print":
+			if !loaded {
+				return nil, errors.New("fixture job not loaded")
+			}
+		case "bootout":
+			loaded = false
+		default:
+			t.Fatalf("unexpected launchctl invocation: %s %v", action, args)
+		}
+		return nil, nil
+	}
+	if _, err := StopService(); err != nil {
+		t.Fatal(err)
+	}
+	target := launchdUserDomain() + "/com.taskmecca.web"
+	want := [][]string{{"print", target}, {"print", target}, {"bootout", target}}
+	if loaded || !reflect.DeepEqual(calls, want) {
+		t.Fatalf("missing-state launchd fallback = %v (still loaded: %v), want %v", calls, loaded, want)
+	}
+}
+
+func TestDarwinStopIgnoresRecordedServiceInTestIsolation(t *testing.T) {
+	t.Setenv("TASK_MECCA_HOME", t.TempDir())
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte(`{"instance_id":"recorded-service"}`))
+	}))
+	t.Cleanup(server.Close)
+	if err := writeServiceState(ServiceState{
+		InstanceID: "recorded-service", LocalURL: server.URL, ControlToken: "fixture-token",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StopService(); err != nil {
+		t.Fatal(err)
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("isolated stop contacted the recorded service %d times", got)
+	}
+	if _, err := readServiceState(); err != nil {
+		t.Fatalf("isolated stop changed the recorded service state: %v", err)
+	}
+}
+
+func TestDarwinProductionProcessRoutesBlockedInGoTests(t *testing.T) {
+	t.Setenv(webServiceTestEnv, "") // The native Go test protection is also required.
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TASK_MECCA_HOME", t.TempDir())
+	plist := launchdWebPlistPath()
+	if err := os.MkdirAll(filepath.Dir(plist), 0700); err != nil {
+		t.Fatal(err)
+	}
+	contents := renderLaunchdPlist("/fixture/task-mecca", nil, t.TempDir())
+	if err := os.WriteFile(plist, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !webProcessTestIsolation() {
+		t.Fatal("Go test binaries must default to isolated mode")
+	}
+	if _, err := runLaunchdWebCommand("print", launchdWebTarget()); !errors.Is(err, errWebProcessTestIsolation) {
+		t.Fatalf("launchd command was not blocked: %v", err)
+	}
+	if _, err := StopService(); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveManagedWebRegistration(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(plist); err != nil || string(got) != contents {
+		t.Fatalf("protected registration was modified: %v", err)
+	}
+	if _, err := StartService(Config{}); !errors.Is(err, errWebProcessTestIsolation) {
+		t.Fatalf("start was not blocked: %v", err)
+	}
+	if _, err := RestartService(Config{}); !errors.Is(err, errWebProcessTestIsolation) {
+		t.Fatalf("restart was not blocked: %v", err)
+	}
+	if _, err := prepareManagedWebRestart(); !errors.Is(err, errWebProcessTestIsolation) {
+		t.Fatalf("managed restart preparation was not blocked: %v", err)
+	}
+	if err := detachedWebRestart("/fixture/task-mecca", nil, ""); !errors.Is(err, errWebProcessTestIsolation) {
+		t.Fatalf("detached restart was not blocked: %v", err)
+	}
+	if err := launchdRollbackWatchdog("/fixture/task-mecca", "/fixture/previous", "new", 1); !errors.Is(err, errWebProcessTestIsolation) {
+		t.Fatalf("rollback watchdog was not blocked: %v", err)
+	}
+	if script := launchdRollbackScript("/fixture/task-mecca", "/fixture/previous", "new", 1); script != "exit 1" {
+		t.Fatal("rollback script was not disabled")
+	}
+}
+// Execute the watchdog with a fake kickstart. The string-only production
+// rendering test checks the real launchctl command without executing it.
 func fixtureLaunchdRollbackScript(t *testing.T,exe,previous,targetInstance string,port int) (string,string) {
     t.Helper()
     dir:=t.TempDir()

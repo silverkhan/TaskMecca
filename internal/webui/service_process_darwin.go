@@ -12,10 +12,40 @@ import (
     "path/filepath"
     "strings"
     "strconv"
+    "testing"
     "time"
 )
 
 const launchdWebLabel = "com.taskmecca.web"
+const webServiceTestEnv = "TASK_MECCA_WEB_SERVICE_TEST"
+
+func init() {
+    if testing.Testing() {
+        // Propagate isolation to ordinary executables built and run by a test.
+        if err := os.Setenv(webServiceTestEnv, "1"); err != nil {
+            panic(err)
+        }
+    }
+}
+
+func webProcessTestIsolation() bool {
+    // testing.Testing also covers Go test binaries launched as helpers. The
+    // environment setting carries isolation into separately built CLI binaries.
+    return testing.Testing() || os.Getenv(webServiceTestEnv) == "1"
+}
+
+var launchdWebCommand = runLaunchdWebCommand
+
+func runLaunchdWebCommand(action string, args ...string) ([]byte, error) {
+    if webProcessTestIsolation() {
+        return nil, errWebProcessTestIsolation
+    }
+    cmd := exec.Command("/bin/launchctl", append([]string{action}, args...)...)
+    if action == "print" {
+        return nil, cmd.Run()
+    }
+    return cmd.CombinedOutput()
+}
 
 func launchdUserDomain() string {
     return fmt.Sprintf("gui/%d",os.Getuid())
@@ -71,13 +101,14 @@ func renderLaunchdPlist(exe string,args []string,project string) string {
 }
 
 func launchdWebLoaded() bool {
-    cmd:=exec.Command("/bin/launchctl","print",launchdWebTarget())
-    return cmd.Run()==nil
+    _,err:=launchdWebCommand("print",launchdWebTarget())
+    return err==nil
 }
 
 // ManagedWebRegistration is read-only. It refuses to treat arbitrary user
 // LaunchAgents as Task Mecca owned, even if their filename matches.
 func ManagedWebRegistration() (string, bool, error) {
+    if webProcessTestIsolation() { return "",false,nil }
     path := launchdWebPlistPath()
     data, err := os.ReadFile(path)
     if errors.Is(err, os.ErrNotExist) { return path, false, nil }
@@ -100,8 +131,7 @@ func RemoveManagedWebRegistration() error {
 
 func stopManagedWebProcess() error {
     if !launchdWebLoaded() { return nil }
-    cmd:=exec.Command("/bin/launchctl","bootout",launchdWebTarget())
-    output,err:=cmd.CombinedOutput()
+    output,err:=launchdWebCommand("bootout",launchdWebTarget())
     if err!=nil {
         msg:=strings.TrimSpace(string(output))
         if msg!="" {
@@ -113,6 +143,7 @@ func stopManagedWebProcess() error {
 }
 
 func startManagedWebProcess(exe string,args []string,project string) error {
+    if webProcessTestIsolation() { return errWebProcessTestIsolation }
     if err:=os.MkdirAll(webServiceDir(),0755); err!=nil { return err }
     plistPath:=launchdWebPlistPath()
     if err:=os.MkdirAll(filepath.Dir(plistPath),0755); err!=nil { return err }
@@ -126,8 +157,7 @@ func startManagedWebProcess(exe string,args []string,project string) error {
     if err:=os.WriteFile(tmp,[]byte(renderLaunchdPlist(exe,args,project)),0644); err!=nil { return err }
     if err:=os.Rename(tmp,plistPath); err!=nil { return err }
 
-    cmd:=exec.Command("/bin/launchctl","bootstrap",launchdUserDomain(),plistPath)
-    output,err:=cmd.CombinedOutput()
+    output,err:=launchdWebCommand("bootstrap",launchdUserDomain(),plistPath)
     if err!=nil {
         msg:=strings.TrimSpace(string(output))
         if msg!="" {
@@ -143,6 +173,7 @@ func managedWebProcessActive() bool {
 }
 
 func prepareManagedWebRestart() (bool,error) {
+    if webProcessTestIsolation() { return false,errWebProcessTestIsolation }
     if !launchdWebLoaded() { return false,nil }
     // The LaunchAgent uses KeepAlive=true. Once the current web process
     // exits after a graceful shutdown, launchd starts the upgraded binary.
@@ -150,13 +181,14 @@ func prepareManagedWebRestart() (bool,error) {
 }
 
 func launchdRollbackScript(exe,previous,targetInstance string,port int) string {
-    return launchdRollbackScriptWithAttempts(exe,previous,targetInstance,port,30)
+    if webProcessTestIsolation() { return "exit 1" }
+    return launchdRollbackScriptWithKickstart(exe,previous,targetInstance,port,30,launchdWebKickstartCommand())
 }
 
 func shQuote(value string) string { return "'" + strings.ReplaceAll(value,"'","'\\''") + "'" }
 
-func launchdRollbackScriptWithAttempts(exe,previous,targetInstance string,port,attempts int) string {
-    return launchdRollbackScriptWithKickstart(exe,previous,targetInstance,port,attempts,"/bin/launchctl kickstart -k "+shQuote(launchdWebTarget()))
+func launchdWebKickstartCommand() string {
+    return "/bin/launchctl kickstart -k "+shQuote(launchdWebTarget())
 }
 // The production wrapper always supplies the fixed LaunchAgent restart command.
 // Execution fixtures inject a non-destructive command explicitly; management-home
@@ -177,6 +209,7 @@ func launchdRollbackScriptWithKickstart(exe,previous,targetInstance string,port,
 
 func launchdRollbackWatchdog(exe,previous,targetInstance string,port int) error {
     if previous=="" { return nil }
+    if webProcessTestIsolation() { return errWebProcessTestIsolation }
     cmd:=exec.Command("/bin/sh","-c",launchdRollbackScript(exe,previous,targetInstance,port))
     cmd.Stdout=os.Stdout
     cmd.Stderr=os.Stderr
@@ -189,6 +222,7 @@ func detachedWebRestartWithRollback(exe string,args []string,project,previous st
 }
 
 func detachedWebRestart(exe string,args []string,project string) error {
+    if webProcessTestIsolation() { return errWebProcessTestIsolation }
     shellArgs:=append([]string{"-c","sleep 1; exec \"$@\"" ,"task-mecca-web-restart",exe},args...)
     cmd:=exec.Command("/bin/sh",shellArgs...)
     cmd.Dir=project
