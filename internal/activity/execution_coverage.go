@@ -556,7 +556,8 @@ func AttachExecutionCoverageFrom(project, task string, w Workflow, input Workflo
 		w.Reporting.Roles[idx].ExecutionCoverage = &d
 	}
 	workflowAttachOperationIntervals(&w, detail)
-	workflowIncludeMeasuredOperations(&w, input.Summary.Segments)
+	workflowIncludeMeasuredOperations(&w)
+	workflowResolveTestRounds(&w)
 	workflowMeasureTests(&w)
 	workflowGapEvidence(input, &w)
 	workflowAttachReportedWait(&w, detail)

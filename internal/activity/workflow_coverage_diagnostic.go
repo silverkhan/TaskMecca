@@ -2,6 +2,7 @@ package activity
 
 import (
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -80,82 +81,185 @@ func workflowTestType(_ Role, typ Type) bool {
 	return typ == TargetedTest || typ == FullRegression || typ == BuildCheck
 }
 
+// Use corroborated session identity for every measurement source. A raw
+// reporter string is never used to join different verified sessions.
+func workflowMeasurementActor(row WorkflowRow) string {
+	if s := row.SessionIdentity; s != nil && s.Status == "verified" {
+		return row.Role + "\x00session\x00" + s.Provider + "\x00" + s.NativeID
+	}
+	if strings.HasPrefix(row.ID, "operation|") {
+		return row.Role + "\x00" + row.ID
+	}
+	return row.Role + "\x00reporter\x00" + row.AgentID
+}
+
+// Verification coverage belongs to a round only when the full span supports
+// it and all overlapping observations by the same actor agree. Keep the
+// original range and evidence while making uncertainty visible in the filter.
+func workflowResolveTestRounds(w *Workflow) {
+	type testSpan struct{ row, interval int }
+	byActor := map[string][]testSpan{}
+	changedRows := make([]bool, len(w.Rows))
+	unclassify := func(span testSpan) {
+		v := &w.Rows[span.row].Intervals[span.interval]
+		if v.Round != nil {
+			v.Round, v.RoundStatus = nil, roundStatus(nil)
+			changedRows[span.row] = true
+		}
+	}
+	interval := func(span testSpan) *WorkflowInterval {
+		return &w.Rows[span.row].Intervals[span.interval]
+	}
+	for i, row := range w.Rows {
+		for j, v := range row.Intervals {
+			if !workflowMeasuredTest(row, v) {
+				continue
+			}
+			span := testSpan{i, j}
+			for _, r := range w.Rounds {
+				if r.Number > 0 && r.StartedAt.After(v.Start) && r.StartedAt.Before(*v.End) {
+					unclassify(span)
+					break
+				}
+			}
+			if v.End.After(v.Start) {
+				actor := workflowMeasurementActor(row)
+				byActor[actor] = append(byActor[actor], span)
+			}
+		}
+	}
+	for _, spans := range byActor {
+		sort.Slice(spans, func(i, j int) bool {
+			return interval(spans[i]).Start.Before(interval(spans[j]).Start)
+		})
+		for first := 0; first < len(spans); {
+			initial := interval(spans[first])
+			end, ambiguous := *initial.End, initial.Round == nil
+			next := first + 1
+			for next < len(spans) {
+				v := interval(spans[next])
+				if !v.Start.Before(end) {
+					break
+				}
+				ambiguous = ambiguous || v.Round == nil || *v.Round != *initial.Round
+				if v.End.After(end) {
+					end = *v.End
+				}
+				next++
+			}
+			if ambiguous {
+				for _, v := range spans[first:next] {
+					unclassify(v)
+				}
+			}
+			first = next
+		}
+	}
+	for i, changed := range changedRows {
+		if !changed {
+			continue
+		}
+		row := &w.Rows[i]
+		// Do not reuse the cached row's slice.
+		row.Rounds = nil
+		for _, v := range row.Intervals {
+			row.Rounds = workflowAppendRound(row.Rounds, v.Round, v.RoundStatus)
+		}
+		for _, f := range row.RoleFacts {
+			row.Rounds = workflowAppendRound(row.Rounds, f.Round, f.RoundStatus)
+		}
+		row.Round, row.RoundStatus = row.Rounds[0].Round, row.Rounds[0].Status
+		if len(row.Rounds) > 1 {
+			row.Round, row.RoundStatus = nil, "multiple"
+		}
+	}
+}
+
+func workflowMeasuredTest(row WorkflowRow, v WorkflowInterval) bool {
+	return v.Measured && v.End != nil && workflowTestType(Role(row.Role), Type(v.Type))
+}
+
+func workflowClipMeasuredSpan(start, end time.Time, axis WorkflowAxis) (timingInterval, bool) {
+	if start.Equal(end) && !start.Before(*axis.Start) && !start.After(*axis.End) {
+		return timingInterval{start.UTC(), end.UTC()}, true
+	}
+	span, ok := clipInterval(start, end, *axis.Start, *axis.End)
+	return timingInterval{span.start.UTC(), span.end.UTC()}, ok
+}
+
+type workflowMeasuredSpans map[string]map[timingInterval]struct{}
+
+func (b workflowMeasuredSpans) add(actor string, span timingInterval) {
+	if b[actor] == nil {
+		b[actor] = map[timingInterval]struct{}{}
+	}
+	b[actor][span] = struct{}{}
+}
+
+func (b workflowMeasuredSpans) metric(events int) MeasuredMetric {
+	out := MeasuredMetric{Status: "observed", EventCount: events}
+	var ms int64
+	for _, ranges := range b {
+		spans := make([]timingInterval, 0, len(ranges))
+		for span := range ranges {
+			spans = append(spans, span)
+		}
+		out.SegmentCount += len(spans)
+		ms += unionDuration(spans)
+	}
+	out.Millis = &ms
+	return out
+}
+
 // Derive verification timing from projected measured intervals, where source
 // identity, round membership and conflicting operation spans are resolved.
 func workflowMeasureTests(w *Workflow) {
 	if w.Axis.Start == nil || w.Axis.End == nil || w.Measurement.Status == "conflict" {
 		return
 	}
-	type actor struct{ role, id string }
-	type bucket map[actor]map[timingInterval]bool
-	add := func(b bucket, a actor, span timingInterval) {
-		if b[a] == nil {
-			b[a] = map[timingInterval]bool{}
-		}
-		b[a][span] = true
-	}
-	summarize := func(b bucket) MeasuredMetric {
-		out := MeasuredMetric{Status: "observed"}
-		var ms int64
-		for _, ranges := range b {
-			spans := make([]timingInterval, 0, len(ranges))
-			for span := range ranges {
-				spans = append(spans, span)
-			}
-			out.SegmentCount += len(spans)
-			ms += unionDuration(spans)
-		}
-		out.Millis = &ms
-		return out
-	}
 	const unknown = -1
-	total := bucket{}
-	byRole := map[string]bucket{}
-	byRound := map[int]bucket{}
-	byRoundRole := map[int]map[string]bucket{}
+	total := workflowMeasuredSpans{}
+	byRole := map[string]workflowMeasuredSpans{}
+	byRound := map[int]workflowMeasuredSpans{}
+	byRoundRole := map[int]map[string]workflowMeasuredSpans{}
 	for _, row := range w.Rows {
-		a := actor{row.Role, row.AgentID}
+		a := workflowMeasurementActor(row)
 		for _, v := range row.Intervals {
-			if !v.Measured || v.End == nil || !workflowTestType(Role(row.Role), Type(v.Type)) {
+			if !workflowMeasuredTest(row, v) {
 				continue
 			}
-			span, ok := clipInterval(v.Start, *v.End, *w.Axis.Start, *w.Axis.End)
+			span, ok := workflowClipMeasuredSpan(v.Start, *v.End, w.Axis)
 			if !ok {
-				if !v.Start.Equal(*v.End) || v.Start.Before(*w.Axis.Start) || v.Start.After(*w.Axis.End) {
-					continue
-				}
-				span = timingInterval{v.Start, *v.End}
+				continue
 			}
 			round := unknown
 			if v.Round != nil {
 				round = *v.Round
 			}
 			if byRole[row.Role] == nil {
-				byRole[row.Role] = bucket{}
+				byRole[row.Role] = workflowMeasuredSpans{}
 			}
 			if byRound[round] == nil {
-				byRound[round] = bucket{}
-				byRoundRole[round] = map[string]bucket{}
+				byRound[round] = workflowMeasuredSpans{}
+				byRoundRole[round] = map[string]workflowMeasuredSpans{}
 			}
 			if byRoundRole[round][row.Role] == nil {
-				byRoundRole[round][row.Role] = bucket{}
+				byRoundRole[round][row.Role] = workflowMeasuredSpans{}
 			}
-			add(total, a, span)
-			add(byRole[row.Role], a, span)
-			add(byRound[round], a, span)
-			add(byRoundRole[round][row.Role], a, span)
+			total.add(a, span)
+			byRole[row.Role].add(a, span)
+			byRound[round].add(a, span)
+			byRoundRole[round][row.Role].add(a, span)
 		}
 	}
 	if len(total) == 0 {
 		return
 	}
 	m := &w.Measurement
-	computed := summarize(total)
-	computed.EventCount = m.Tests.EventCount
-	m.Tests = computed
+	m.Tests = total.metric(m.Tests.EventCount)
 	m.TestTimingByRole = make(map[string]MeasuredMetric, len(byRole))
 	for role, b := range byRole {
-		m.TestTimingByRole[role] = summarize(b)
+		m.TestTimingByRole[role] = b.metric(0)
 	}
 	numbers := make([]int, 0, len(byRound))
 	for round := range byRound {
@@ -164,43 +268,40 @@ func workflowMeasureTests(w *Workflow) {
 	sort.Ints(numbers)
 	m.TestTimingByRound = make([]WorkflowRoundTestTiming, 0, len(numbers))
 	for _, round := range numbers {
-		entry := WorkflowRoundTestTiming{Total: summarize(byRound[round]), Roles: map[string]MeasuredMetric{}}
+		entry := WorkflowRoundTestTiming{Total: byRound[round].metric(0), Roles: map[string]MeasuredMetric{}}
 		if round != unknown {
 			entry.Round = &round
 		}
 		for role, b := range byRoundRole[round] {
-			entry.Roles[role] = summarize(b)
+			entry.Roles[role] = b.metric(0)
 		}
 		m.TestTimingByRound = append(m.TestTimingByRound, entry)
 	}
 }
 
-// Keep the historical Activity-only calculation when there are no new,
-// task-attributed operation pairs. For mixed sources, union time per actor
-// before counting agent time and union all actors for task wall time.
-func workflowIncludeMeasuredOperations(w *Workflow, segments []Segment) {
+// Preserve historical Activity-only calculations where there is no verified
+// session or measured operation. Otherwise use the same actor and ranges as
+// the projected rows, including reported Activity and observed operations.
+func workflowIncludeMeasuredOperations(w *Workflow) {
 	axis := w.Axis
 	if axis.ElapsedMillis == nil || w.Measurement.Status == "conflict" {
 		return
 	}
 	m := &w.Measurement
-	type bucket struct {
-		actors map[string][]timingInterval
-		count  int
-	}
-	buckets := map[*MeasuredMetric]*bucket{}
+	buckets := map[*MeasuredMetric]workflowMeasuredSpans{}
 	rawActors := map[string][]timingInterval{}
 	wall := []timingInterval{}
-	add := func(role Role, typ Type, agent string, start, end time.Time) {
-		key := string(role) + "\x00" + agent
+	add := func(role Role, typ Type, key string, start, end time.Time) {
 		if end.After(start) {
 			rawActors[key] = append(rawActors[key], timingInterval{start, end})
 		}
-		v, ok := clipInterval(start, end, *axis.Start, *axis.End)
+		v, ok := workflowClipMeasuredSpan(start, end, axis)
 		if !ok {
 			return
 		}
-		wall = append(wall, v)
+		if v.end.After(v.start) {
+			wall = append(wall, v)
+		}
 		metrics := []*MeasuredMetric{&m.Activity}
 		switch role {
 		case RoleWorker:
@@ -215,34 +316,27 @@ func workflowIncludeMeasuredOperations(w *Workflow, segments []Segment) {
 		}
 		for _, metric := range metrics {
 			if buckets[metric] == nil {
-				buckets[metric] = &bucket{actors: map[string][]timingInterval{}}
+				buckets[metric] = workflowMeasuredSpans{}
 			}
-			entry := buckets[metric]
-			entry.actors[key] = append(entry.actors[key], v)
-			entry.count++
+			buckets[metric].add(key, v)
 		}
 	}
+	qualified := false
 	for _, row := range w.Rows {
+		verified := row.SessionIdentity != nil && row.SessionIdentity.Status == "verified"
+		actor := workflowMeasurementActor(row)
 		for _, v := range row.Intervals {
-			if v.Measured && v.MeasurementScope != "" && v.End != nil {
-				add(Role(row.Role), Type(v.Type), v.SessionID, v.Start, *v.End)
+			if v.Measured && v.End != nil {
+				qualified = qualified || verified || v.MeasurementScope != ""
+				add(Role(row.Role), Type(v.Type), actor, v.Start, *v.End)
 			}
 		}
 	}
-	if len(wall) == 0 {
+	if !qualified || len(buckets) == 0 {
 		return
 	}
-	for _, s := range segments {
-		add(s.Role, s.Type, s.AgentID, s.StartedAt, s.EndedAt)
-	}
-	for metric, entry := range buckets {
-		var ms int64
-		for _, spans := range entry.actors {
-			ms += unionDuration(spans)
-		}
-		metric.Millis = &ms
-		metric.Status = "observed"
-		metric.SegmentCount = entry.count
+	for metric, spans := range buckets {
+		*metric = spans.metric(metric.EventCount)
 	}
 	m.AgentTimeMillis = *m.Activity.Millis
 	m.RawAgentTimeMillis = 0

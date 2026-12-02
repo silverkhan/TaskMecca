@@ -377,9 +377,7 @@ func TestMeasuredRoleWorkCombinesSourcesWithoutOverlap(t *testing.T) {
 			{Start: at(-2), End: &registrationEnd, MeasurementScope: "registration_batch"},
 		}},
 	}}
-	workflowIncludeMeasuredOperations(&w, []Segment{
-		{Role: RoleWorker, AgentID: "worker", StartedAt: at(1), EndedAt: operationEnd},
-	})
+	workflowIncludeMeasuredOperations(&w)
 	workflowDiagnoseCoverage(&w)
 	if m := w.Measurement; m.ObservedWallMillis != 7000 || m.AgentTimeMillis != 8000 || m.OutsideTaskMillis != 1000 {
 		t.Fatalf("incorrect wall, agent or outside-task totals: %+v", m)

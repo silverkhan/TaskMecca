@@ -53,6 +53,81 @@ func TestWorkflowVerificationTimingByActorAndRound(t *testing.T) {
 	}
 }
 
+func TestWorkflowMeasuredTotalsUseVerifiedActorAcrossSources(t *testing.T) {
+	start, end, elapsed := a100at(0), a100at(10), int64(10000)
+	interval := func(lo, hi int, scope string) WorkflowInterval {
+		end := a100at(hi)
+		return WorkflowInterval{Type: string(TargetedTest), Start: a100at(lo), End: &end, Measured: true, MeasurementScope: scope}
+	}
+	session := func(native string) *WorkflowSessionIdentity {
+		return &WorkflowSessionIdentity{Status: "verified", Provider: "codex", NativeID: native}
+	}
+	w := Workflow{Axis: WorkflowAxis{Start: &start, End: &end, ElapsedMillis: &elapsed}, Rows: []WorkflowRow{
+		{Role: "worker", AgentID: "native-one", SessionIdentity: session("native-one"), Intervals: []WorkflowInterval{interval(2, 6, "task")}},
+		{Role: "worker", AgentID: "/root/controller/worker", SessionIdentity: session("native-one"), Intervals: []WorkflowInterval{interval(1, 4, "")}},
+		{Role: "worker", AgentID: "t3-thread-alias", SessionIdentity: session("native-one"), Intervals: []WorkflowInterval{interval(2, 6, "")}},
+		{Role: "worker", AgentID: "/root/controller/worker", SessionIdentity: session("native-two"), Intervals: []WorkflowInterval{interval(2, 6, "")}},
+		{Role: "worker", AgentID: "/root/controller/worker", Intervals: []WorkflowInterval{interval(3, 4, "")}},
+	}}
+	workflowIncludeMeasuredOperations(&w)
+	workflowMeasureTests(&w)
+	for _, m := range []MeasuredMetric{w.Measurement.Activity, w.Measurement.Worker, w.Measurement.Tests, w.Measurement.TestTimingByRole["worker"]} {
+		if m.Millis == nil || *m.Millis != 10000 || m.SegmentCount != 4 {
+			t.Fatalf("verified aliases or distinct sessions miscounted: %+v", m)
+		}
+	}
+	if m := w.Measurement; m.ObservedWallMillis != 5000 || m.AgentTimeMillis != 10000 || m.RawAgentTimeMillis != 10000 || m.OutsideTaskMillis != 0 {
+		t.Fatalf("incorrect task wall or agent totals: %+v", m)
+	}
+}
+
+func TestWorkflowVerificationRoundsConserveCoverage(t *testing.T) {
+	start, end := a100at(0), a100at(20)
+	r0, r1, r2 := 0, 1, 2
+	span := func(id string, lo, hi int, round *int) WorkflowInterval {
+		end := a100at(hi)
+		return WorkflowInterval{ID: id, Type: string(BuildCheck), Start: a100at(lo), End: &end, Round: round, RoundStatus: roundStatus(round), Measured: true}
+	}
+	for _, reversed := range []bool{false, true} {
+		test := []WorkflowInterval{
+			span("starts at boundary", 10, 12, &r2),
+			span("ends at boundary", 8, 10, &r1),
+			span("straddles", 4, 6, &r0),
+			span("native observation with unknown round", 4, 6, nil),
+			span("partial overlap", 6, 8, &r1),
+			span("unlinked round evidence", 7, 8, nil),
+		}
+		if reversed {
+			for i, j := 0, len(test)-1; i < j; i, j = i+1, j-1 {
+				test[i], test[j] = test[j], test[i]
+			}
+		}
+		w := Workflow{
+			Axis:   WorkflowAxis{Start: &start, End: &end},
+			Rounds: []WorkRound{{Number: 0, StartedAt: start}, {Number: 1, StartedAt: a100at(5)}, {Number: 2, StartedAt: a100at(10)}},
+			Rows: []WorkflowRow{
+				{Role: "worker", AgentID: "one", Intervals: test},
+				{Role: "worker", AgentID: "two", Intervals: []WorkflowInterval{span("distinct actor", 6, 8, &r1)}},
+			},
+		}
+		workflowResolveTestRounds(&w)
+		workflowMeasureTests(&w)
+		for _, v := range w.Rows[0].Intervals {
+			wantUnknown := v.ID != "starts at boundary" && v.ID != "ends at boundary"
+			if (v.Round == nil) != wantUnknown {
+				t.Fatalf("%s round = %v; want unknown=%v", v.ID, v.Round, wantUnknown)
+			}
+		}
+		got := w.Measurement.TestTimingByRound
+		if total := w.Measurement.Tests.Millis; total == nil || *total != 10000 ||
+			len(got) != 3 || got[0].Round != nil || *got[0].Total.Millis != 4000 ||
+			got[1].Round == nil || *got[1].Round != r1 || *got[1].Total.Millis != 4000 ||
+			got[2].Round == nil || *got[2].Round != r2 || *got[2].Total.Millis != 2000 {
+			t.Fatalf("round buckets did not partition measured coverage: %+v", got)
+		}
+	}
+}
+
 func TestA102StateUnionAdmitsOnlyCompleteWaitEvidence(t *testing.T) {
 	start, end := a100at(0), a100at(30)
 	waitEnd, operationEnd := a100at(10), a100at(20)
