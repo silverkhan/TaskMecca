@@ -6410,8 +6410,23 @@ function workflowExecutionCoverage(wf,ko){
 function workflowRowRounds(row){return Array.isArray(row?.rounds)&&row.rounds.length?row.rounds.map(s=>s.round):[row?.round??null];}
 function workflowRoundMatches(value,row,selected){return selected==='all'||String((Object.hasOwn(value||{},'round')?value.round:row?.round)??'unknown')===String(selected);}
 function workflowRowRoundLabel(row,ko){return workflowRowRounds(row).map(n=>workflowRoundLabel(n,ko)).join(' · ');}
-function workflowRoundIntervals(row,selected){return (row.intervals||[]).filter(i=>workflowRoundMatches(i,row,selected));}
+function workflowRoundIntervals(row,selected){return (row.intervals||[]).flatMap(i=>selected!=='all'&&i.round_spans?.length?i.round_spans.filter(span=>workflowRoundMatches(span,row,selected)).map(span=>({...i,...span,round_status:span.round==null?'unclassified':span.round===0?'initial':'rework',source_bounds:{start:i.start,end:i.end,duration_ms:i.duration_ms,round:i.round,round_status:i.round_status}})):workflowRoundMatches(i,row,selected)?[i]:[]);}
 function workflowRoundLabel(round,ko){return round==null?workflowText(ko,'회차 미분류','Unclassified round'):Number(round)===0?workflowText(ko,'최초 작업','Initial work'):workflowText(ko,'보완'+round+'차','Correction '+round);}
+function workflowIntervalRoundLabel(interval,row,ko){
+  if(interval.round_status==='multiple')return workflowText(ko,'여러 회차','Multiple rounds');
+  return workflowRoundLabel(Object.hasOwn(interval,'round')?interval.round:row?.round,ko);
+}
+function workflowIntervalRoundEvidence(interval,ko){
+  const source=interval.source_bounds||interval;
+  if(source.round_status!=='multiple')return '';
+  const evidence=[];
+  if(interval.source_bounds){
+    const full=[workflowIntervalRoundLabel(source,null,ko),activityDisplayDuration(source.duration_ms,ko)].join(' · ');
+    evidence.push(workflowText(ko,'전체 구간 ','Full interval ')+full);
+  }
+  if(Object.hasOwn(source,'round'))evidence.push(workflowText(ko,'원시 회차 ','Source round ')+workflowRoundLabel(source.round,ko));
+  return evidence.join(' · ');
+}
 function reviewPresentationMap(value){
   const map=value?.control_snapshot?.reviewer_presentation||value?.reviewer_presentation;
   return map?.version===1&&map.by_attempt&&typeof map.by_attempt==='object'?map:null;
@@ -6543,7 +6558,7 @@ function workflowVisibleRange(view,ko,axis=null){
 }
 function workflowIntervalKey(row,interval){
   const kind=['activity_open','activity_unreported'].includes(interval.kind)?'activity':interval.kind;
-  return JSON.stringify([row.id,interval.id,kind]);
+  return JSON.stringify(interval.source_bounds?[row.id,interval.id,kind,interval.start]:[row.id,interval.id,kind]);
 }
 // Exact timestamps decide continuity/overlap; CSS geometry uses relative offsets.
 // This preserves positive sub-millisecond gaps instead of Date.parse rounding them into joins.
@@ -6702,7 +6717,7 @@ function workflowPlotHTML(wf,prefs,ko,drawWindow=null){
     const {fromNS,toNS}=fragment;
     if(point?!drawnPoint(fromNS):!intersectsDraw(fromNS,toNS))return '';
     const label=['activity','activity_open'].includes(interval.kind)&&WORKFLOW_ACTIVITY_TYPES.includes(interval.type)?workflowDisplayedType(interval.type,ko,wf,row):workflowIntervalType(interval,ko),outcome=workflowOutcome(interval.outcome,ko),key=workflowIntervalKey(row,interval);
-    const detail=[workflowActorLabel(row,ko),workflowRoundLabel(Object.hasOwn(interval,'round')?interval.round:row.round,ko),label,activityEventTime(interval.start,ko)+' — '+(interval.end?activityEventTime(interval.end,ko):workflowText(ko,'종료 미관측','End unobserved')),interval.measured?activityDisplayDuration(interval.duration_ms,ko):workflowText(ko,'활동 시간 미측정','Activity unmeasured'),toNS>fromNS?workflowText(ko,'짧은 구간은 최소 3px로 표시 · 원천 시각 유지','Short intervals use a 3px display minimum · source times preserved'):'',outcome].filter(Boolean).join(' · ');
+    const detail=[workflowActorLabel(row,ko),workflowIntervalRoundLabel(interval,row,ko),label,activityEventTime(interval.start,ko)+' — '+(interval.end?activityEventTime(interval.end,ko):workflowText(ko,'종료 미관측','End unobserved')),interval.measured?activityDisplayDuration(interval.duration_ms,ko):workflowText(ko,'활동 시간 미측정','Activity unmeasured'),toNS>fromNS?workflowText(ko,'짧은 구간은 최소 3px로 표시 · 원천 시각 유지','Short intervals use a 3px display minimum · source times preserved'):'',outcome].filter(Boolean).join(' · ');
     const full=detail+'\n'+JSON.stringify({role:row.role,agent_id:row.agent_id,display_name:row.display_name,display_name_source:row.display_name_source,interval},null,2)+'\n'+workflowText(ko,'실행: ','Attempt: ')+(interval.attempt_id||'—')+'\n'+workflowText(ko,'배정: ','Assignment: ')+(interval.assignment_id||'—')+'\n'+workflowText(ko,'인계: ','Handoff: ')+(interval.handoff_id||'—')+(interval.evidence?'\n'+interval.evidence:'');
     const kind=['activity','activity_open','activity_unreported','execution_report','handoff_review','operation_execution','operation_unreported'].includes(interval.kind)?interval.kind:'execution_report';
     const height=18,total=run.toNS-run.fromNS,fragmentKey=workflowFragmentKey(key,fromNS);
@@ -6781,9 +6796,9 @@ function workflowRecordTime(start,end,ko){
     '<small>'+esc(workflowText(ko,'시각 미확인','Time unverified'))+'</small>';
   return time(start)+(end?time(end):'');
 }
-function workflowRowSummary(row,ko,wf=null){
+function workflowRowSummary(row,ko,selected='all',wf=null){
   const markers=workflowMarkers(wf,row),facts=workflowDistinctFacts(markers),gaps=markers.filter(marker=>marker.kind==='gap');
-  const intervals=row.intervals||[];
+  const intervals=workflowRoundIntervals(row,selected);
   const records=[
     ...facts.map(marker=>({key:marker.key,value:marker.value,at:marker.value.at,label:workflowMarkerLabel(marker,ko),kind:'fact'})),
     ...intervals.map(interval=>({key:workflowIntervalKey(row,interval),value:interval,at:interval.start,end:interval.end,label:workflowIntervalType(interval,ko),kind:'interval'})),
@@ -6796,7 +6811,7 @@ function workflowRowSummary(row,ko,wf=null){
     const brief=interval?workflowBrief(value,value.kind,ko).text:value.reason||workflowMarkerNote(marker,ko);
     return '<li><details data-workflow-record="'+esc(key)+'" data-workflow-record-kind="'+kind+'"'+(interval?' data-workflow-evidence-interval="'+esc(value.id)+'"':'')+'><summary><strong>'+esc(label)+'</strong>'+
       (duration?'<small>'+esc(duration)+'</small>':'')+workflowRecordTime(at,end,ko)+'</summary>'+
-      (interval?'<small>'+esc(workflowExplanationOrigin(value,ko)+' · '+workflowRoundLabel(Object.hasOwn(value,'round')?value.round:row.round,ko))+'</small>':'')+'<p>'+esc(brief)+'</p><pre>'+esc(JSON.stringify(value,null,2))+'</pre></details></li>';
+      (interval?'<small>'+esc(workflowExplanationOrigin(value,ko)+' · '+workflowIntervalRoundLabel(value,row,ko))+'</small>':'')+(interval&&workflowIntervalRoundEvidence(value,ko)?'<p>'+esc(workflowIntervalRoundEvidence(value,ko))+'</p>':'')+'<p>'+esc(brief)+'</p><pre>'+esc(JSON.stringify(value,null,2))+'</pre></details></li>';
   }).join('');
   const totals=[facts.length+' '+workflowText(ko,'관측 사건','observed facts'),intervals.length+' '+workflowText(ko,'활동·실행 구간','activity and execution intervals'),
     gaps.length+' '+workflowText(ko,'참여 전후·미측정 구간','participation and unmeasured bounds')];
@@ -6823,17 +6838,19 @@ function workflowBrief(value,kind,ko){
   const ownReason=kind==='gap'||kind==='fact'?reasons.join(' · '):'';
   return {recorded,text:recorded?explanation:ownReason||fallback,evidence:[...new Set([evidence,...reasons].filter(v=>v.trim()))].map(v=>operationEvidence(v,language)).join(' · ')};
 }
-function workflowFloatingContent(row,interval,marker,ko,presentation=null){
-  if(row&&!interval&&!marker)return workflowRowSummary(row,ko);
+function workflowFloatingContent(row,interval,marker,ko,presentation=null,selected='all'){
+  if(row&&!interval&&!marker)return workflowRowSummary(row,ko,selected);
   const value=interval||marker?.value,brief=workflowBrief(value,interval?.kind||marker?.kind,ko);
   // Visible evidence accepts individual exact dictionary keys only; free prose stays in raw details.
   const evidenceEntries=Array.isArray(value?.evidence)?value.evidence:[],language=ko?'ko':'en';
   const evidenceCodes=[value?.source,value?.reason,typeof value?.evidence==='string'?value.evidence:null,...evidenceEntries.flatMap(e=>[e?.source,e?.reason])];
   const visibleEvidence=[...new Set(evidenceCodes.filter(code=>typeof code==='string'&&Object.hasOwn(OPERATION_EVIDENCE[language],code)))].map(code=>operationEvidence(code,language)).join(' · ');
   const field=(label,value)=>'<div><dt>'+esc(label)+'</dt><dd>'+esc(value)+'</dd></div>';
-  const badges=[row?workflowActorLabel(row,ko,presentation):workflowText(ko,'전체 미측정 경계','Unmeasured bounds'),row?(interval?workflowRoundLabel(Object.hasOwn(interval,'round')?interval.round:row.round,ko):marker?.kind==='fact'?workflowRoundLabel(Object.hasOwn(marker.value,'round')?marker.value.round:row.round,ko):workflowRowRoundLabel(row,ko)):'',workflowOutcome(interval?.outcome,ko)].filter(Boolean);
+  const badges=[row?workflowActorLabel(row,ko,presentation):workflowText(ko,'전체 미측정 경계','Unmeasured bounds'),row?(interval?workflowIntervalRoundLabel(interval,row,ko):marker?.kind==='fact'?workflowRoundLabel(Object.hasOwn(marker.value,'round')?marker.value.round:row.round,ko):workflowRowRoundLabel(row,ko)):'',workflowOutcome(interval?.outcome,ko)].filter(Boolean);
   let facts='';
   if(interval)facts=field(workflowText(ko,'시작','Start'),activityEventTime(interval.start,ko))+field(workflowText(ko,'종료','End'),interval.end?activityEventTime(interval.end,ko):workflowText(ko,'종료 미관측','End unobserved'));
+  if(interval?.measured)facts+=field(workflowText(ko,'측정 시간','Measured duration'),activityDisplayDuration(interval.duration_ms,ko));
+  const roundEvidence=interval?workflowIntervalRoundEvidence(interval,ko):'';
   if(marker){
     const v=marker.value,unknown=workflowText(ko,'근거 없음','Not provided'),evidence=Array.isArray(v.evidence)?v.evidence:[],sources=[v.source,...evidence.map(e=>e?.source)].filter(Boolean);
     facts=(marker.kind==='fact'?field(workflowText(ko,'시각','Time'),workflowMarkerTime(v.at,ko)):field(workflowText(ko,'시작','Start'),workflowMarkerTime(v.start,ko))+field(workflowText(ko,'끝','End'),workflowMarkerTime(v.end,ko)))+field(workflowText(ko,'종류','Kind'),[v.kind,v.type,v.status].filter(Boolean).join(' ')||unknown)+field(workflowText(ko,'원천','Source'),[...new Set(sources)].map(v=>operationEvidence(v,ko?'ko':'en')).join(' ')||unknown);
@@ -6849,7 +6866,7 @@ function workflowFloatingContent(row,interval,marker,ko,presentation=null){
     ?workflowText(ko,'같은 세션 표시는 전체 claim 이전 이력 '+previous.chain_transfers+'건과 검증된 native 종료에 근거합니다. 현재 권한이나 측정 시간을 추가하지 않습니다.','This session display uses the complete chain of '+previous.chain_transfers+' claim transfers and verified native ends. It adds no current authority or measured time.')
     :workflowText(ko,'같은 세션 표시는 검증된 직전 claim 이전 근거입니다. 과거 실행의 현재 권한을 복원하지 않으며 이전 이력까지 추정하지 않습니다.','This session display uses verified evidence of the last claim transfer. It restores no old execution authority and infers no earlier history.'));
   if(previous?.project_proof_basis)note+=(note?' ':'')+workflowText(ko,'프로젝트 범위는 현재 읽기 전용 host 검증으로 별도 확인했습니다. 과거 receipt 필드를 수정하지 않았습니다.','Project scope was separately checked through a current read-only host query. Historical receipt fields were not changed.');
-  return '<div class="workflow-floating-content"><p class="workflow-brief'+(brief.recorded?'':' is-unrecorded')+'">'+esc(brief.text)+'</p>'+(interval?'<p class="workflow-explanation-origin">'+esc(workflowExplanationOrigin(interval,ko))+'</p>':'')+'<div class="workflow-floating-badges">'+badges.map(b=>'<span>'+esc(b)+'</span>').join('')+'</div>'+(facts?'<dl>'+facts+'</dl>':'')+(note?'<p class="workflow-marker-note">'+esc(note)+'</p>':'')+(visibleEvidence?'<p class="workflow-brief-evidence"><span>'+esc(workflowText(ko,'근거','Evidence'))+'</span> '+esc(visibleEvidence)+'</p>':'')+'<details class="operation-raw-fields"><summary>'+esc(workflowText(ko,'원문 근거','Raw evidence'))+'</summary><pre>'+esc(JSON.stringify({runtime_terminal:interval?.runtime_terminal,previous_claim:previous,explanation:value?.explanation,explanation_origin:value?.explanation_origin,operation_id:value?.operation_id,scope:value?.scope,evidence:value?.evidence,reason:value?.reason,source:value?.source,source_at:value?.source_at,previous_attempt_id:value?.previous_attempt_id,attempt_id:value?.attempt_id,assignment_id:value?.assignment_id},null,2))+'</pre></details>'+workflowSessionDisplayDetail(row,ko)+'</div>';
+  return '<div class="workflow-floating-content"><p class="workflow-brief'+(brief.recorded?'':' is-unrecorded')+'">'+esc(brief.text)+'</p>'+(interval?'<p class="workflow-explanation-origin">'+esc(workflowExplanationOrigin(interval,ko))+'</p>':'')+'<div class="workflow-floating-badges">'+badges.map(b=>'<span>'+esc(b)+'</span>').join('')+'</div>'+(facts?'<dl>'+facts+'</dl>':'')+(roundEvidence?'<p>'+esc(roundEvidence)+'</p>':'')+(note?'<p class="workflow-marker-note">'+esc(note)+'</p>':'')+(visibleEvidence?'<p class="workflow-brief-evidence"><span>'+esc(workflowText(ko,'근거','Evidence'))+'</span> '+esc(visibleEvidence)+'</p>':'')+'<details class="operation-raw-fields"><summary>'+esc(workflowText(ko,'원문 근거','Raw evidence'))+'</summary><pre>'+esc(JSON.stringify({runtime_terminal:interval?.runtime_terminal,previous_claim:previous,explanation:value?.explanation,explanation_origin:value?.explanation_origin,operation_id:value?.operation_id,scope:value?.scope,evidence:value?.evidence,reason:value?.reason,source:value?.source,source_at:value?.source_at,previous_attempt_id:value?.previous_attempt_id,attempt_id:value?.attempt_id,assignment_id:value?.assignment_id},null,2))+'</pre></details>'+workflowSessionDisplayDetail(row,ko)+'</div>';
 }
 const workflowFloatingViews=new WeakMap();
 let workflowActiveFloating=null;
@@ -6874,7 +6891,7 @@ function workflowFloatingView(root,viewport,wf,pref,ko){
   };
   const visiblePeers=(node,row)=>{
     const members=visibleMembers(node);
-    return row?.intervals?.filter(i=>['activity','activity_open'].includes(i.kind)&&members.get(workflowIntervalKey(row,i)))||[];
+    return row?workflowRoundIntervals(row,pref.round).filter(i=>['activity','activity_open'].includes(i.kind)&&members.get(workflowIntervalKey(row,i))):[];
   };
   const readingState=()=>{const active=document.activeElement,details=surface.querySelector('#workflowIntervalEvidence'),included=surface.querySelector('.workflow-included-events'),text=surface.querySelector('#workflowIntervalEvidence pre')?.firstChild,selection=getSelection();return {open:details?.open||false,includedOpen:included?.open||false,scrollTop:surface.scrollTop,records:[...surface.querySelectorAll('[data-workflow-record][open]')].map(d=>d.dataset.workflowRecord),focus:active?.dataset?.workflowEventButton?'event:'+active.dataset.workflowEventButton:active?.parentElement?.dataset?.workflowRecord?'record:'+active.parentElement.dataset.workflowRecord:active===surface?'surface':active===surface.querySelector('#workflowIntervalEvidence>summary')?'summary':active===included?.querySelector('summary')?'included-summary':active?.dataset?.workflowMember?'member:'+active.dataset.workflowMember:active===surface.querySelector('button')?'close':null,selection:text&&selection?.anchorNode===text&&selection.focusNode===text?{anchor:selection.anchorOffset,focus:selection.focusOffset}:null};};
 
@@ -6942,21 +6959,25 @@ function workflowFloatingView(root,viewport,wf,pref,ko){
     if(clusterPoints){showCluster(node,clusterPoints,pin,fromKeyboard,reading);return;}
     const markerKey=node.dataset.workflowMarker,marker=markerKey&&[...workflowMarkers(wf),...wf.rows.flatMap(r=>workflowMarkers(wf,r))].find(m=>m.key===markerKey);
     const rowID=node.dataset.workflowRowSelect,entry=rowID||markerKey?null:JSON.parse(node.dataset.workflowEntry),row=marker?.row||wf.rows.find(r=>r.id===(rowID||entry?.[0]));
-    const interval=entry&&row?.intervals.find(i=>workflowIntervalKey(row,i)===node.dataset.workflowEntry);
+    const interval=entry&&row&&workflowRoundIntervals(row,pref.round).find(i=>workflowIntervalKey(row,i)===node.dataset.workflowEntry);
     const peers=marker||node.dataset.workflowPointTime!==undefined?[]:visiblePeers(node,row);
     if(!row&&!marker){close(false);return;}
     const title=node.dataset.workflowTitle||node.dataset.workflowSummary||workflowActorLabel(row,ko);
     surface.id='workflowActivityFloating';surface.classList.toggle('is-pinned',pin);surface.setAttribute('role',pin?'dialog':'tooltip');
     surface.setAttribute('aria-label',title);surface.tabIndex=pin?-1:0;
     if(pin){
-      const content=rowID?workflowRowSummary(row,ko,wf):workflowFloatingContent(row,interval,marker,ko,reviewRowPresentation(wf,row));
+      const content=rowID?workflowRowSummary(row,ko,pref.round,wf):workflowFloatingContent(row,interval,marker,ko,reviewRowPresentation(wf,row),pref.round);
       surface.innerHTML='<div class="workflow-floating-head"><strong'+(interval?' class="workflow-type-label wf-type-'+workflowTypeClass(interval.type)+'"':'')+'>'+(interval?workflowTypeSwatch(interval.type):'')+esc(title)+'</strong>'+closeButton(workflowText(ko,'구간 상세 닫기','Close interval details'))+'</div>'+content+'<details id="workflowIntervalEvidence"><summary>'+esc(workflowText(ko,'정확한 근거','Exact evidence'))+'</summary><pre>'+esc(JSON.stringify({role:row?.role,agent_id:row?.agent_id,display_name:row?.display_name||null,display_name_source:row?.display_name_source||'unverified',name_evidence:row?.name_evidence,session_display:row?.session_display,session_identity:row?.session_identity,role_facts:interval?undefined:row?.role_facts,round:row?.round,interval:interval||undefined,intervals:interval?undefined:row?.intervals,gaps:interval?undefined:row?.gaps,participation:interval?undefined:row?.participation,observed_activity_ms:interval?undefined:row?.observed_activity_ms},null,2))+'</pre></details>';
       if(row)surface.querySelector('#workflowIntervalEvidence').insertAdjacentHTML('beforebegin',workflowReviewPresentationDetail(wf,row,interval,marker,ko));
       if(marker)surface.querySelector('.workflow-floating-head strong').textContent=workflowMarkerLabel(marker,ko);
       if(marker)surface.querySelector('#workflowIntervalEvidence pre').textContent=JSON.stringify({role:row?.role||null,agent_id:row?.agent_id||null,display_name:row?.display_name||null,round:row?.round??null,[marker.kind]:marker.value},null,2);
       if(peers.length>1){
         const list=document.createElement('details');list.className='workflow-included-events';list.open=reading?.includedOpen??Boolean(interval&&node.getBoundingClientRect().width<7);
-        list.innerHTML='<summary>'+esc(workflowText(ko,'포함 이벤트','Included events'))+' ('+peers.length+')</summary><div class="workflow-member-list">'+peers.map(i=>'<button type="button" class="workflow-member" data-workflow-member="'+esc(workflowIntervalKey(row,i))+'" aria-pressed="'+(i===interval)+'">'+esc(workflowIntervalType(i,ko)+' · '+(i.measured?activityDisplayDuration(i.duration_ms,ko):workflowText(ko,'미측정','Unmeasured')))+'<small>'+esc(activityEventTime(i.start,ko))+'</small></button>').join('')+'</div>';
+        const memberButtons=peers.map(i=>{
+          const key=workflowIntervalKey(row,i),selected=key===node.dataset.workflowEntry;
+          return '<button type="button" class="workflow-member" data-workflow-member="'+esc(key)+'" aria-pressed="'+selected+'">'+esc(workflowIntervalType(i,ko)+' · '+(i.measured?activityDisplayDuration(i.duration_ms,ko):workflowText(ko,'미측정','Unmeasured')))+'<small>'+esc(activityEventTime(i.start,ko))+'</small></button>';
+        }).join('');
+        list.innerHTML='<summary>'+esc(workflowText(ko,'포함 이벤트','Included events'))+' ('+peers.length+')</summary><div class="workflow-member-list">'+memberButtons+'</div>';
         surface.insertBefore(list,surface.querySelector('#workflowIntervalEvidence'));
         list.querySelectorAll('[data-workflow-member]').forEach(button=>button.addEventListener('click',e=>{const target=visibleMembers(node).get(button.dataset.workflowMember);if(target)show(target,true,e.detail===0,{open:false,includedOpen:true,scrollTop:surface.scrollTop,focus:'member:'+button.dataset.workflowMember,selection:null});},options));
         list.addEventListener('toggle',queuePlace,options);
@@ -6965,7 +6986,7 @@ function workflowFloatingView(root,viewport,wf,pref,ko){
       surface.querySelector('#workflowIntervalEvidence').addEventListener('toggle',queuePlace,options);
       anchor.classList.add('is-selected');anchor.setAttribute('aria-expanded','true');
       pref.selection={key:workflowAnchorKey(node),fingerprint:node.dataset.workflowFingerprint,keyboard:fromKeyboard,membersFingerprint:memberFingerprint(node),visibleMembersFingerprint:JSON.stringify(peers.map(i=>workflowIntervalKey(row,i)))};
-    }else{surface.innerHTML='<strong>'+esc(marker?workflowMarkerLabel(marker,ko):title)+'</strong>'+(rowID?'':workflowFloatingContent(row,interval,marker,ko,reviewRowPresentation(wf,row)));anchor.setAttribute('aria-describedby',surface.id);}
+    }else{surface.innerHTML='<strong>'+esc(marker?workflowMarkerLabel(marker,ko):title)+'</strong>'+(rowID?'':workflowFloatingContent(row,interval,marker,ko,reviewRowPresentation(wf,row),pref.round));anchor.setAttribute('aria-describedby',surface.id);}
     if(pin&&reading)surface.querySelector('#workflowIntervalEvidence').open=reading.open;
     surface.hidden=false;place();
     if(pin&&reading){

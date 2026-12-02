@@ -342,6 +342,10 @@ func Mark(project, handoffID, step, resultValue, evidence string, now time.Time)
 }
 
 func MarkAs(project, handoffID, step, resultValue, evidence, claimantAttemptID string, now time.Time) (MarkResult, error) {
+	return markAs(project, handoffID, step, resultValue, evidence, claimantAttemptID, now, nil)
+}
+
+func markAs(project, handoffID, step, resultValue, evidence, claimantAttemptID string, now time.Time, authorize func(Handoff) error) (MarkResult, error) {
 	handoffID = strings.TrimSpace(handoffID)
 	step = strings.ToLower(strings.TrimSpace(step))
 	resultValue = strings.ToLower(strings.TrimSpace(resultValue))
@@ -350,6 +354,13 @@ func MarkAs(project, handoffID, step, resultValue, evidence, claimantAttemptID s
 	}
 	if resultValue != "ok" && resultValue != "failed" && resultValue != "unknown" {
 		return MarkResult{}, errors.New("result must be one of: ok, failed, unknown")
+	}
+	if step == "dispatch" && authorize == nil {
+		if source, err := runtimeobs.StaffedCollectionSource(project); err != nil {
+			return MarkResult{}, err
+		} else if source != "" {
+			return MarkResult{}, errors.New("staffed dispatch requires exact sender and handoff authorization")
+		}
 	}
 	var result MarkResult
 	err := withLock(project, func() error {
@@ -369,6 +380,11 @@ func MarkAs(project, handoffID, step, resultValue, evidence, claimantAttemptID s
 		}
 		if claimantAttemptID != "" && row.ClaimedAttemptID != "" && row.ClaimedAttemptID != claimantAttemptID {
 			return errors.New("handoff mark denied: claimant attempt mismatch")
+		}
+		if authorize != nil {
+			if err := authorize(row); err != nil {
+				return err
+			}
 		}
 
   if row.Applied && step == "applied" && resultValue == "ok" { result.Duplicate=true; return nil }

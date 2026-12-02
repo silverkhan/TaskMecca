@@ -8,6 +8,7 @@ import (
 	"github.com/silverkhan/TaskMecca/internal/rolepolicy"
 	"github.com/silverkhan/TaskMecca/internal/runtimeobs"
 	"io"
+	"os"
 	"time"
 )
 
@@ -17,6 +18,7 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 	project := f.String("project", ".", "canonical project (Controller sole writer)")
 	collection := f.String("collection-project", "", "owned isolated evidence destination; host project remains read-only")
 	initialize := f.Bool("collection-init", false, "create a new isolated fixture for the actual authorized source Worker")
+	staffFile := f.String("collection-staff", "", "exact staff roster for an explicitly approved isolated lifecycle exercise")
 	thread := f.String("thread-id", "", "exact T3 thread ID")
 	session := f.String("session-id", "", "exact native CODEX_THREAD_ID")
 	agent := f.String("agent-id", "", "exact native runtime ID (Codex session ID)")
@@ -47,14 +49,26 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 		}
 		in := runtimeobs.RoleStart{CanonicalProject: *project, SourceWorktree: *source, TaskID: *task, AssignmentID: *assignment, Role: *role, AgentPath: *agentPath, ParentThreadID: *parent, Selector: sel}
 		if *initialize {
-			c, err := runtimeobs.CreateCollectionProject(*collection, in, time.Now().UTC())
+			var staff *runtimeobs.CollectionStaff
+			if *staffFile != "" {
+				raw, err := os.ReadFile(*staffFile)
+				if err != nil || len(raw) > 32*1024 || json.Unmarshal(raw, &staff) != nil || staff == nil {
+					fmt.Fprintln(stderr, "valid designated collection staff JSON required")
+					return 1
+				}
+			}
+			c, err := runtimeobs.CreateCollectionProject(*collection, in, time.Now().UTC(), staff)
 			if err != nil {
 				fmt.Fprintln(stderr, err)
 				return 1
 			}
 			return writeT3Result(out, *asJSON, map[string]any{"ok": true, "collection_project": c, "canonical_written": false})
 		}
-		actor, err := runtimeobs.CollectionActor(*project, *collection, time.Now().UTC())
+		if *staffFile != "" {
+			fmt.Fprintln(stderr, "--collection-staff requires fixture initialization")
+			return 2
+		}
+		actor, scope, err := runtimeobs.CollectionActorWithScope(*project, *collection, time.Now().UTC())
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
@@ -63,11 +77,28 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "isolated START differs from actual source actor")
 			return 1
 		}
-		if *task != "" {
+		bootstrap := scope.Staff != nil && *task != "" && *assignment == "" && (*role == "controller" || *role == "registrar")
+		if scope.Staff != nil && *task == scope.SourceTask {
+			fmt.Fprintln(stderr, "staffed fixture enrollment requires its own newly registered task")
+			return 1
+		}
+		if bootstrap && *role == "controller" {
+			if err := verifyFixtureApproval(*collection, *task, scope, actor); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+		}
+		if *task != "" && !bootstrap {
 			row, e := runtimeobs.FindAssignment(*collection, *assignment)
 			if e != nil || row.TaskID != *task || row.AgentPath != actor.AgentPath {
 				fmt.Fprintln(stderr, "exact fixture task/role assignment required")
 				return 1
+			}
+			if scope.Staff != nil && (*role == "reviewer" || *role == "worker") {
+				if err := verifyFixtureApproval(*collection, *task, scope, actor); err != nil {
+					fmt.Fprintln(stderr, err)
+					return 1
+				}
 			}
 		}
 		sel.CanonicalProject = *project
@@ -76,7 +107,20 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		if *task != "" {
+		if bootstrap {
+			if *role == "registrar" && !currentRegistrarRegistration(*collection, runtimeobs.OperationBoundary{Provider: r.Provider, ThreadID: r.ThreadID, NativeID: r.SessionID, AttemptID: a.AttemptID, Role: *role, TaskIDs: []string{*task}}) {
+				fmt.Fprintln(stderr, "Registrar binding requires an exact newly registered item from this episode")
+				return 1
+			}
+			// This scoped observation is only a recipient identity. The staff
+			// Controller must actually claim the fresh fixture handoff for work.
+			a, err = runtimeobs.BindAttempt(*collection, a.AttemptID, *task, actor.AgentPath, "explicit", "",
+				map[string]string{"origin": "isolated_staff_observation", "runtime_agent_id": *session}, time.Now().UTC())
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+		} else if *task != "" {
 			assignmentRow, e := runtimeobs.FindAssignment(*collection, *assignment)
 			if e != nil || assignmentRow.TaskID != *task || assignmentRow.AgentPath != actor.AgentPath {
 				fmt.Fprintln(stderr, "exact fixture task/role assignment required")
@@ -208,6 +252,72 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 		return 1
 	}
 	return writeT3Result(out, *asJSON, map[string]any{"verified": true, "written": true, "attempt": attempt, "receipt": receipt})
+}
+
+func verifyFixtureApproval(project, task string, scope runtimeobs.CollectionProject, actor runtimeobs.RoleStart) error {
+	d, err := projectContractDecision(project, task)
+	if err != nil {
+		return err
+	}
+	if !d.ExecutionAuthorized || d.RolePolicyError != "" || d.RolePolicy == nil {
+		return fmt.Errorf("fresh isolated task approval and structured role policy required")
+	}
+	matched := false
+	for _, e := range d.Events {
+		if e.EventID == d.ApprovalEventID && e.Kind == "execution_approved" && e.Evidence == scope.Staff.ApprovalRef {
+			matched = true
+		}
+	}
+	p := d.RolePolicy
+	if !matched || p.Operational.NativeID != scope.Staff.Controller.NativeID || p.Operational.AgentPath != scope.Staff.Controller.Path ||
+		p.Implementation.NativeID != scope.Owner.Selector.SessionID || p.Implementation.AgentPath != scope.Owner.AgentPath ||
+		(actor.Role == "reviewer" && (p.Reviewer.Role != "reviewer" || p.Reviewer.NativeID != actor.Selector.SessionID || p.Reviewer.AgentPath != actor.AgentPath)) {
+		return fmt.Errorf("isolated approval or exact role owners differ from designated fixture staff")
+	}
+	return nil
+}
+
+func verifyStaffControllerWrite(project, task, phase, path, requiredAttempt string, now time.Time) error {
+	source, err := runtimeobs.StaffedCollectionSource(project)
+	if err != nil || source == "" {
+		return err
+	}
+	actor, scope, err := runtimeobs.CollectionActorWithScope(source, project, now)
+	if err != nil {
+		return err
+	}
+	if actor.Role != "controller" || task == scope.SourceTask {
+		return fmt.Errorf("exact Controller for a new staffed-fixture task required")
+	}
+	switch phase {
+	case "assignment":
+		if path != scope.Owner.AgentPath && (scope.Staff.Reviewer == nil || path != scope.Staff.Reviewer.Path) {
+			return fmt.Errorf("staffed fixture may assign only its designated Worker or Reviewer")
+		}
+	case "closure":
+		if path != actor.AgentPath || requiredAttempt == "" {
+			return fmt.Errorf("isolated closure must attributed to the exact Controller attempt")
+		}
+	}
+	if err := verifyFixtureApproval(project, task, scope, actor); err != nil {
+		return err
+	}
+	live, err := runtimeobs.ReadT3Execution(actor.Selector, now)
+	if err != nil {
+		return err
+	}
+	ledger, err := runtimeobs.BuildLedger(project, 0, now)
+	if err != nil {
+		return err
+	}
+	for _, a := range ledger.Attempts {
+		if !a.Terminal && a.TaskID == task && a.AgentPath == actor.AgentPath && a.RuntimeAgentID == actor.Selector.SessionID && (requiredAttempt == "" || requiredAttempt == a.AttemptID) &&
+			a.BindingState == runtimeobs.BindingBound && runtimeobs.HasObservedExecution(a) && a.NativeReceipt != nil &&
+			live.State == runtimeobs.StateRunning && live.RunID == a.NativeReceipt.RunID && live.NativeAttemptID == a.NativeReceipt.NativeAttemptID {
+			return runtimeobs.RequireCollectionACK(project, task, a.RuntimeAgentID, a.AttemptID, actor.Role, now, phase)
+		}
+	}
+	return fmt.Errorf("current staffed-fixture Controller episode required")
 }
 func writeT3Result(out io.Writer, asJSON bool, v map[string]any) int {
 	if asJSON {

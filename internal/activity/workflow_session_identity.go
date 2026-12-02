@@ -249,6 +249,71 @@ func workflowControllerLifecycleFact(in WorkflowInput, a runtimeobs.Attempt, f W
 	return true
 }
 
+// Facts attributed through a journal retain their original point in time.
+// Their assignment or handoff identifies the reported action, which may differ
+// from the author's own binding evidence.
+func workflowCorroboratedSessionFact(in WorkflowInput, a runtimeobs.Attempt, f WorkflowRoleFact) bool {
+	r := a.NativeReceipt
+	if a.TaskID != in.TaskID || a.AttemptID == "" || f.AttemptID != a.AttemptID ||
+		a.StateEvidenceSource != runtimeobs.EvidenceT3 || r == nil || a.RuntimeAgentID != a.SessionID {
+		return false
+	}
+	start, valid := workflowTime(r.StartedAt)
+	if !valid || f.At.Before(start) || (!in.Now.IsZero() && f.At.After(in.Now)) {
+		return false
+	}
+	if r.CompletedAt != "" {
+		end, valid := workflowTime(r.CompletedAt)
+		if !valid || f.At.After(end) {
+			return false
+		}
+	}
+	switch {
+	case f.Source == "handoff_journal" && (f.Kind == "handoff_prepared" || f.Kind == "handoff_delivered"):
+		h, ok := in.Handoffs[f.HandoffID]
+		if !ok || !workflowExplicitSessionHandoff(in, a, f.HandoffID) ||
+			h.SourceAttemptID != a.AttemptID || h.SourceAgentPath != a.AgentPath {
+			return false
+		}
+		at := h.PreparedAt
+		if f.Kind == "handoff_delivered" {
+			dispatch := h.Steps["dispatch"]
+			if h.DeliveryStatus != "dispatch_ok" || dispatch.Result != "ok" {
+				return false
+			}
+			at = dispatch.ObservedAt
+		}
+		when, valid := workflowTime(at)
+		return valid && f.At.Equal(when)
+	case f.Source == "controller_report" && f.Kind == "assigned" && a.AgentPath == "/root/controller" && f.AssignmentID != "":
+		var assignedAt time.Time
+		count := 0
+		for _, assignment := range in.Assignments {
+			if assignment.AssignmentID != f.AssignmentID {
+				continue
+			}
+			count++
+			if role := workflowActorRole(assignment.AgentPath); assignment.TaskID == in.TaskID && (role == "worker" || role == "reviewer") {
+				assignedAt, _ = workflowTime(assignment.AssignedAt)
+			}
+		}
+		if count != 1 || assignedAt.Before(start) || assignedAt.After(f.At) {
+			return false
+		}
+		for _, h := range in.Handoffs {
+			if h.TaskID != in.TaskID || h.HandoffID == "" || f.HandoffID != "" && h.HandoffID != f.HandoffID {
+				continue
+			}
+			claimedAt, valid := workflowTime(h.ClaimedAt)
+			if valid && h.TransferCount == 0 && !claimedAt.After(assignedAt) &&
+				workflowExplicitSessionHandoff(in, a, h.HandoffID) && workflowSessionClaim(in, a, h.HandoffID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Display provenance only. This never makes an old claim current or authorizes
 // Activity/review. The folded journal exposes only its last previous claimant;
 // earlier transfers remain unknown rather than being inferred from native/name.
@@ -346,9 +411,9 @@ func workflowSessionRows(in WorkflowInput, rows map[string]*WorkflowRow) map[str
 		}
 	}
 	result := map[string]*WorkflowRow{}
-	resolve := func(row *WorkflowRow, attempt, assignment, handoff string, nativeFact bool, at time.Time) *WorkflowRow {
+	resolve := func(row *WorkflowRow, attempt, assignment, handoff string, nativeFact, corroboratedFact bool, at time.Time) *WorkflowRow {
 		a, ok := attempts[attempt]
-		ok = ok && row.Role == workflowActorRole(a.AgentPath) && workflowAttemptAlias(a, row.AgentID) && (workflowSessionAssociation(in, a, assignment, handoff) || nativeFact && workflowNativeSessionAssociation(in, a, assignment, handoff) || workflowPreviousClaim(in, a, assignment, handoff, at) != nil)
+		ok = ok && row.Role == workflowActorRole(a.AgentPath) && workflowAttemptAlias(a, row.AgentID) && (corroboratedFact || workflowSessionAssociation(in, a, assignment, handoff) || nativeFact && workflowNativeSessionAssociation(in, a, assignment, handoff) || workflowPreviousClaim(in, a, assignment, handoff, at) != nil)
 		key := row.ID
 		if ok {
 			key = fmt.Sprintf("%s|session:%s:%s", row.Role, a.Provider, a.SessionID)
@@ -403,10 +468,10 @@ func workflowSessionRows(in WorkflowInput, rows map[string]*WorkflowRow) map[str
 	}
 	for _, row := range rows {
 		if len(row.Intervals)+len(row.RoleFacts) == 0 {
-			resolve(row, "", "", "", false, time.Time{})
+			resolve(row, "", "", "", false, false, time.Time{})
 		}
 		for _, v := range row.Intervals {
-			out := resolve(row, v.AttemptID, v.AssignmentID, v.HandoffID, v.Kind == "native_observed" && !v.Measured && v.Evidence == string(runtimeobs.EvidenceT3), v.Start)
+			out := resolve(row, v.AttemptID, v.AssignmentID, v.HandoffID, v.Kind == "native_observed" && !v.Measured && v.Evidence == string(runtimeobs.EvidenceT3), false, v.Start)
 			v.Round = workflowRoundCopy(row.Round)
 			v.RoundStatus = row.RoundStatus
 			out.Intervals = append(out.Intervals, v)
@@ -419,7 +484,9 @@ func workflowSessionRows(in WorkflowInput, rows map[string]*WorkflowRow) map[str
 			}
 		}
 		for _, f := range row.RoleFacts {
-			out := resolve(row, f.AttemptID, f.AssignmentID, f.HandoffID, f.Kind == "observed_execution" && f.Source == string(runtimeobs.EvidenceT3) || workflowControllerLifecycleFact(in, attempts[f.AttemptID], f), f.At)
+			a := attempts[f.AttemptID]
+			nativeFact := f.Kind == "observed_execution" && f.Source == string(runtimeobs.EvidenceT3) || workflowControllerLifecycleFact(in, a, f)
+			out := resolve(row, f.AttemptID, f.AssignmentID, f.HandoffID, nativeFact, workflowCorroboratedSessionFact(in, a, f), f.At)
 			f.Round = workflowRoundCopy(row.Round)
 			f.RoundStatus = row.RoundStatus
 			out.RoleFacts = append(out.RoleFacts, f)

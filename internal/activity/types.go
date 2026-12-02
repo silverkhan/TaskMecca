@@ -106,6 +106,7 @@ type Event struct {
 	ParentActivityID    string       `json:"parent_activity_id,omitempty"`
 	Source              string       `json:"source,omitempty"`
 	PhaseEvent          string       `json:"phase_event,omitempty"`
+	TimingBasis         string       `json:"timing_basis,omitempty"`
 	RunEvidence         *RunEvidence `json:"run_evidence,omitempty"`
 	ReviewOutcome       string       `json:"review_outcome,omitempty"`
 	Round               int          `json:"round"` // zero: first execution; positive: rework round

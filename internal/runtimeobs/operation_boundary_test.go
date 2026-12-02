@@ -12,6 +12,37 @@ func boundaryFixture() OperationBoundary {
 	return OperationBoundary{Key: "start", OperationID: "registration-request", Provider: "codex", NativeID: "native", AttemptID: "attempt", Role: "registrar", Kind: "start", Source: "test_fixture", Evidence: "actual current boundary"}
 }
 
+func TestRecoverRegistrationLinkUsesOnlyDurableOriginal(t *testing.T) {
+	project := t.TempDir()
+	now := time.Now().UTC()
+	b := boundaryFixture()
+	b.Kind, b.Source, b.Key, b.RequestID = "task_link", "registration_apply", "canonical_tasks", "request"
+	b.TaskIDs = []string{"A-1"}
+	b.MeasurementScope = "registration_item"
+	b.RegistrationItems = []RegistrationItem{{Key: "item", TaskID: "A-1", EventID: "original-registration"}}
+	b, err := PrepareOperationBoundary(b, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unwritten := BoundaryCollectionReceipt(b, "pending", "", now)
+	if err := RecoverRegistrationLink(project, unwritten, now.Add(time.Second)); err == nil {
+		t.Fatal("unwritten intent recovered")
+	}
+	pending, err := RecordCollectionReceipt(project, unwritten)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := RecoverRegistrationLink(project, pending, now.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := ReadOperationBoundaries(project)
+	if err != nil || len(rows) != 1 || rows[0].ID != b.ID || !rows[0].ObservedAt.Equal(now) {
+		t.Fatalf("recovery created new or retimed boundary: %+v %v", rows, err)
+	}
+}
+
 func TestOperationBoundaryCurrentIdempotentAndConflict(t *testing.T) {
 	p := t.TempDir()
 	now := time.Now().UTC()

@@ -42,30 +42,42 @@ func (w *BoundaryWait) Evidenced() bool {
 }
 
 type OperationBoundary struct {
-	PreviousAttemptID    string        `json:"previous_attempt_id,omitempty"`
-	PreviousNativeStatus string        `json:"previous_native_status,omitempty"`
-	Explanation          string        `json:"explanation,omitempty"`
-	ExplanationLanguage  string        `json:"explanation_language,omitempty"`
-	ExplanationOrigin    string        `json:"explanation_origin,omitempty"`
-	RequestID            string        `json:"request_id,omitempty"`
-	ID                   string        `json:"id"`
-	Key                  string        `json:"key"`
-	OperationID          string        `json:"operation_id"`
-	Provider             string        `json:"provider"`
-	NativeID             string        `json:"native_id"`
-	AttemptID            string        `json:"attempt_id"`
-	ThreadID             string        `json:"thread_id,omitempty"`
-	Role                 string        `json:"role"`
-	Kind                 string        `json:"kind"`
-	Phase                string        `json:"phase,omitempty"`
-	RelatedID            string        `json:"related_id,omitempty"` // wait ID, handoff ID or failed boundary key
-	ObservedAt           time.Time     `json:"observed_at"`
-	SourceAt             *time.Time    `json:"source_at,omitempty"` // original evidence time; never the measured start
-	TaskIDs              []string      `json:"task_ids,omitempty"`
-	Source               string        `json:"source"`
-	Evidence             string        `json:"evidence"`
-	Wait                 *BoundaryWait `json:"wait,omitempty"`
-	Error                string        `json:"error,omitempty"`
+	ReviewSourceSHA256   string             `json:"review_source_sha256,omitempty"`
+	RecipientAttemptID   string             `json:"recipient_attempt_id,omitempty"`
+	DeliveryMessageID    string             `json:"delivery_message_id,omitempty"`
+	MeasurementScope     string             `json:"measurement_scope,omitempty"`
+	RegistrationItems    []RegistrationItem `json:"registration_items,omitempty"`
+	AssignmentID         string             `json:"assignment_id,omitempty"`
+	PreviousAttemptID    string             `json:"previous_attempt_id,omitempty"`
+	PreviousNativeStatus string             `json:"previous_native_status,omitempty"`
+	Explanation          string             `json:"explanation,omitempty"`
+	ExplanationLanguage  string             `json:"explanation_language,omitempty"`
+	ExplanationOrigin    string             `json:"explanation_origin,omitempty"`
+	RequestID            string             `json:"request_id,omitempty"`
+	ID                   string             `json:"id"`
+	Key                  string             `json:"key"`
+	OperationID          string             `json:"operation_id"`
+	Provider             string             `json:"provider"`
+	NativeID             string             `json:"native_id"`
+	AttemptID            string             `json:"attempt_id"`
+	ThreadID             string             `json:"thread_id,omitempty"`
+	Role                 string             `json:"role"`
+	Kind                 string             `json:"kind"`
+	Phase                string             `json:"phase,omitempty"`
+	RelatedID            string             `json:"related_id,omitempty"` // wait ID, handoff ID or failed boundary key
+	ObservedAt           time.Time          `json:"observed_at"`
+	SourceAt             *time.Time         `json:"source_at,omitempty"` // original evidence time; never the measured start
+	TaskIDs              []string           `json:"task_ids,omitempty"`
+	Source               string             `json:"source"`
+	Evidence             string             `json:"evidence"`
+	Wait                 *BoundaryWait      `json:"wait,omitempty"`
+	Error                string             `json:"error,omitempty"`
+}
+
+type RegistrationItem struct {
+	Key     string `json:"key"`
+	TaskID  string `json:"task_id"`
+	EventID string `json:"event_id"`
 }
 
 func boundaryID(b OperationBoundary) string {
@@ -114,8 +126,31 @@ func validateBoundary(b OperationBoundary) error {
 	if b.Kind == "task_link" && len(b.TaskIDs) == 0 {
 		return errors.New("canonical tasks required for association")
 	}
+	switch b.MeasurementScope {
+	case "":
+	case "task":
+		if (b.Kind != "start" && b.Kind != "end") || b.Source != "current_native_boundary" || len(b.TaskIDs) != 1 {
+			return errors.New("task measurement requires one task and a current native START or END")
+		}
+	case "registration_item", "registration_batch":
+		if b.Kind != "task_link" || b.Source != "registration_apply" || b.Role != "registrar" || b.RequestID == "" || len(b.RegistrationItems) != len(b.TaskIDs) || (b.MeasurementScope == "registration_item" && len(b.TaskIDs) != 1) {
+			return errors.New("registration measurement requires exact Registrar request, item and task evidence")
+		}
+		for i, item := range b.RegistrationItems {
+			if item.Key == "" || item.EventID == "" || item.TaskID != b.TaskIDs[i] {
+				return errors.New("invalid registration item measurement link")
+			}
+		}
+	default:
+		return errors.New("unsupported operation measurement scope")
+	}
 	if b.Kind == "collection_failure" && b.Error == "" {
 		return errors.New("original collection error required")
+	}
+	if (b.RecipientAttemptID != "" || b.DeliveryMessageID != "") &&
+		(b.Role != "controller" || b.Phase != "handoff_delivery" || b.RecipientAttemptID == "" ||
+			(b.Kind != "start" && b.Kind != "end") || (b.Kind == "end") != (b.DeliveryMessageID != "")) {
+		return errors.New("delivery requires exact recipient attempt and observed END message")
 	}
 	if b.Wait != nil && b.Kind != "wait" {
 		return errors.New("wait metadata only belongs to a wait boundary")
@@ -288,6 +323,57 @@ func AppendOperationBoundary(project string, b OperationBoundary, now time.Time)
 	return b, recorded, nil
 }
 
+// RecoverRegistrationLink acknowledges a previously recorded task-link intent
+// with its original timestamp. It never creates a START or END or reconstructs
+// an intent that did not reach durable storage.
+func RecoverRegistrationLink(project string, intent CollectionReceipt, now time.Time) error {
+	if intent.Status != "pending" || intent.Boundary == nil {
+		return errors.New("durable registration link intent required")
+	}
+	b := *intent.Boundary
+	if b.Kind != "task_link" || b.Source != "registration_apply" ||
+		(b.MeasurementScope != "registration_item" && b.MeasurementScope != "registration_batch") ||
+		b.ObservedAt.After(intent.At) || intent.At.After(now) || intent.Key != "boundary:"+b.ID {
+		return errors.New("invalid registration link intent")
+	}
+	prepared, err := PrepareOperationBoundary(b, b.ObservedAt)
+	if err != nil || !reflect.DeepEqual(prepared, b) {
+		return errors.New("invalid original registration boundary")
+	}
+	release, err := projectguard.AcquireStateLock(project, "execution-boundaries")
+	if err != nil {
+		return err
+	}
+	defer release()
+	rows, err := ReadCollectionReceipts(project)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, row := range rows {
+		if row.Key != intent.Key {
+			continue
+		}
+		if row.Status == "pending" {
+			if !reflect.DeepEqual(row.Boundary, intent.Boundary) {
+				return errors.New("ambiguous original registration link intent")
+			}
+			found = found || row.ID == intent.ID
+		}
+		if row.Status == "ack" && reflect.DeepEqual(row.Boundary, intent.Boundary) {
+			return nil
+		}
+	}
+	if !found {
+		return errors.New("registration link intent is absent from outbox")
+	}
+	if _, _, err := appendPreparedBoundary(project, b); err != nil {
+		return err
+	}
+	_, err = RecordCollectionReceipt(project, BoundaryCollectionReceipt(b, "ack", "", now))
+	return err
+}
+
 // PrepareOperationBoundary performs the same validation used by the writer,
 // without creating a journal/lock or backdating any measured boundary.
 func PrepareOperationBoundary(b OperationBoundary, now time.Time) (OperationBoundary, error) {
@@ -299,6 +385,8 @@ func PrepareOperationBoundary(b OperationBoundary, now time.Time) (OperationBoun
 	b.TaskIDs = append([]string(nil), b.TaskIDs...)
 	sort.Strings(b.TaskIDs)
 	b.TaskIDs = compactTasks(b.TaskIDs)
+	b.RegistrationItems = append([]RegistrationItem(nil), b.RegistrationItems...)
+	sort.Slice(b.RegistrationItems, func(i, j int) bool { return b.RegistrationItems[i].TaskID < b.RegistrationItems[j].TaskID })
 	if err := validateBoundary(b); err != nil {
 		return b, err
 	}

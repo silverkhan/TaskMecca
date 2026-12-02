@@ -43,19 +43,27 @@ type MeasuredMetric struct {
 	SegmentCount int    `json:"segment_count"`
 }
 type Measurement struct {
-	RawAgentTimeMillis int64          `json:"raw_agent_time_ms"`
-	OutsideTaskMillis  int64          `json:"outside_task_activity_ms"`
-	Status             string         `json:"status"`
-	Activity           MeasuredMetric `json:"activity"`
-	Worker             MeasuredMetric `json:"worker"`
-	Controller         MeasuredMetric `json:"controller"`
-	Registrar          MeasuredMetric `json:"registrar"`
-	Review             MeasuredMetric `json:"review"`
-	Tests              MeasuredMetric `json:"tests"`
-	ObservedWallMillis int64          `json:"observed_wall_ms"`
-	AgentTimeMillis    int64          `json:"agent_time_ms"`
-	UnmeasuredMillis   *int64         `json:"unmeasured_ms,omitempty"`
-	CoveragePercent    *float64       `json:"coverage_percent,omitempty"`
+	TestTimingByRole   map[string]MeasuredMetric `json:"test_timing_by_role,omitempty"`
+	TestTimingByRound  []WorkflowRoundTestTiming `json:"test_timing_by_round,omitempty"`
+	RawAgentTimeMillis int64                     `json:"raw_agent_time_ms"`
+	OutsideTaskMillis  int64                     `json:"outside_task_activity_ms"`
+	Status             string                    `json:"status"`
+	Activity           MeasuredMetric            `json:"activity"`
+	Worker             MeasuredMetric            `json:"worker"`
+	Controller         MeasuredMetric            `json:"controller"`
+	Registrar          MeasuredMetric            `json:"registrar"`
+	Review             MeasuredMetric            `json:"review"`
+	Tests              MeasuredMetric            `json:"tests"`
+	ObservedWallMillis int64                     `json:"observed_wall_ms"`
+	AgentTimeMillis    int64                     `json:"agent_time_ms"`
+	UnmeasuredMillis   *int64                    `json:"unmeasured_ms,omitempty"`
+	CoveragePercent    *float64                  `json:"coverage_percent,omitempty"`
+}
+
+type WorkflowRoundTestTiming struct {
+	Round *int                      `json:"round"`
+	Total MeasuredMetric            `json:"total"`
+	Roles map[string]MeasuredMetric `json:"roles"`
 }
 type WorkflowCurrent struct {
 	ReportedWait       *WorkflowReportedWait `json:"reported_wait,omitempty"`
@@ -99,22 +107,28 @@ type WorkflowRoundScope struct {
 	Status string `json:"status"`
 }
 type WorkflowRow struct {
-	Rounds                 []WorkflowRoundScope       `json:"rounds,omitempty"`
-	Participation          *WorkflowParticipation     `json:"participation,omitempty"`
-	SessionDisplay         *ReviewerPresentationEntry `json:"session_display,omitempty"`
-	SessionIdentity        *WorkflowSessionIdentity   `json:"session_identity,omitempty"`
-	RoleFacts              []WorkflowRoleFact         `json:"role_facts"`
-	Gaps                   []WorkflowGap              `json:"gaps"`
-	NameEvidence           []WorkflowNameEvidence     `json:"name_evidence,omitempty"`
-	DisplayName            string                     `json:"display_name,omitempty"`
-	DisplayNameSource      string                     `json:"display_name_source,omitempty"`
-	ObservedActivityMillis *int64                     `json:"observed_activity_ms,omitempty"`
-	ID                     string                     `json:"id"`
-	Role                   string                     `json:"role"`
-	AgentID                string                     `json:"agent_id"`
-	Round                  *int                       `json:"round,omitempty"`
-	RoundStatus            string                     `json:"round_status"`
-	Intervals              []WorkflowInterval         `json:"intervals"`
+	ActivityMeasurement    *WorkflowActivityMeasurement `json:"activity_measurement,omitempty"`
+	Rounds                 []WorkflowRoundScope         `json:"rounds,omitempty"`
+	Participation          *WorkflowParticipation       `json:"participation,omitempty"`
+	SessionDisplay         *ReviewerPresentationEntry   `json:"session_display,omitempty"`
+	SessionIdentity        *WorkflowSessionIdentity     `json:"session_identity,omitempty"`
+	RoleFacts              []WorkflowRoleFact           `json:"role_facts"`
+	Gaps                   []WorkflowGap                `json:"gaps"`
+	NameEvidence           []WorkflowNameEvidence       `json:"name_evidence,omitempty"`
+	DisplayName            string                       `json:"display_name,omitempty"`
+	DisplayNameSource      string                       `json:"display_name_source,omitempty"`
+	ObservedActivityMillis *int64                       `json:"observed_activity_ms,omitempty"`
+	ID                     string                       `json:"id"`
+	Role                   string                       `json:"role"`
+	AgentID                string                       `json:"agent_id"`
+	Round                  *int                         `json:"round,omitempty"`
+	RoundStatus            string                       `json:"round_status"`
+	Intervals              []WorkflowInterval           `json:"intervals"`
+}
+
+type WorkflowActivityMeasurement struct {
+	Status  string   `json:"status"`
+	Reasons []string `json:"reasons"`
 }
 type WorkflowTerminalEvidence struct {
 	SourceAt   *time.Time                `json:"source_at,omitempty"`
@@ -123,6 +137,8 @@ type WorkflowTerminalEvidence struct {
 }
 
 type WorkflowInterval struct {
+	MeasurementIssue    string                    `json:"measurement_issue,omitempty"`
+	MeasurementScope    string                    `json:"measurement_scope,omitempty"`
 	Round               *int                      `json:"round"`
 	RoundStatus         string                    `json:"round_status,omitempty"`
 	ExplanationOrigin   string                    `json:"explanation_origin,omitempty"`
@@ -153,7 +169,19 @@ type WorkflowInterval struct {
 	ExplanationLanguage string                    `json:"explanation_language,omitempty"`
 	Outcome             string                    `json:"outcome,omitempty"`
 	Lane                int                       `json:"lane"`
+
+	RoundSpans []WorkflowIntervalRoundSpan `json:"round_spans,omitempty"`
 }
+
+// WorkflowIntervalRoundSpan is a round's share of an observation. The
+// enclosing interval retains the complete source endpoints and duration.
+type WorkflowIntervalRoundSpan struct {
+	Start          time.Time `json:"start"`
+	End            time.Time `json:"end"`
+	Round          *int      `json:"round"`
+	DurationMillis int64     `json:"duration_ms"`
+}
+
 type WorkflowGap struct {
 	Start    time.Time             `json:"start"`
 	End      time.Time             `json:"end"`
@@ -180,6 +208,7 @@ type ReportingFinding struct {
 	RequiredPhase string `json:"required_phase,omitempty"`
 }
 type WorkflowInput struct {
+	Assignments                 []runtimeobs.Assignment // read-only corroboration for Controller assignment facts
 	CollectionFailures          []WorkflowCollectionFailure
 	ExecutionObservations       []runtimeobs.Attempt
 	TaskID                      string
@@ -302,7 +331,7 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 	}
 	m := Measurement{Activity: metric(events, in.Summary.Segments, func(Role, Type) bool { return true }), Worker: metric(events, in.Summary.Segments, func(r Role, _ Type) bool { return r == RoleWorker }), Controller: metric(events, in.Summary.Segments, func(r Role, _ Type) bool { return r == RoleController || r == RoleSubController }), Registrar: metric(events, in.Summary.Segments, func(r Role, _ Type) bool { return r == RoleRegistrar }), Review: metric(events, in.Summary.Segments, func(r Role, t Type) bool {
 		return r == RoleReviewer || t == ControllerReview || t == ControllerReReview
-	}), Tests: metric(events, in.Summary.Segments, func(_ Role, t Type) bool { return t == TargetedTest || t == FullRegression || t == BuildCheck }), AgentTimeMillis: in.Summary.AgentTimeMillis}
+	}), Tests: metric(events, in.Summary.Segments, workflowTestType), AgentTimeMillis: in.Summary.AgentTimeMillis}
 	m.Status = m.Activity.Status
 	measured := []timingInterval{}
 	if w.Axis.ElapsedMillis != nil {
@@ -440,6 +469,17 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 			v.Outcome = outcome
 		}
 		add(string(s.Role), s.AgentID, n, v)
+	}
+	for _, s := range in.Summary.Participation {
+		n := roundNumber(s.StartedAt, boundaries, known)
+		end := s.EndedAt
+		add(string(s.Role), s.AgentID, n, WorkflowInterval{
+			ID:   "participation|" + s.AttemptID + "|" + s.StartedAt.Format(time.RFC3339Nano),
+			Kind: "execution_report", Type: string(s.Type), Start: s.StartedAt, End: &end,
+			AttemptID: s.AttemptID, Scope: PhaseParticipation,
+			Evidence:    "Typed phase reports establish participation boundaries",
+			Explanation: s.Explanation, ExplanationLanguage: s.ExplanationLanguage,
+		})
 	}
 	lookupTerminal := workflowTerminalBoundaryLookup(in)
 	terminalFor := workflowTerminalLookup(in)

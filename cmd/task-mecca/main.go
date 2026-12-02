@@ -840,6 +840,9 @@ func run(args []string) int {
 			if len(positional)>6 { event.EvidenceRef=positional[6] }
 			if len(positional)>7 { event.AssignmentID=positional[7] }
 			if len(positional)>8 { event.AttemptID=positional[8] }
+			if event.Kind=="completed" {
+				if mutationErr:=verifyStaffControllerWrite(root,event.TaskID,"closure",event.Actor,event.AttemptID,time.Now()); mutationErr!=nil { fmt.Fprintln(os.Stderr,mutationErr); return 1 }
+			}
 			var recorded backlog.LifecycleTransition
 			recorded,err=backlog.RecordLifecycleTransition(root,event,time.Now())
 			if err==nil {
@@ -931,6 +934,7 @@ func run(args []string) int {
             }
 		case "assign":
 			if len(positional)<3 || len(positional)>4 { fmt.Fprintln(os.Stderr,"runtime assign requires: <task-id> <agent-path> [assignment-id]"); return 2 }
+			if mutationErr:=verifyStaffControllerWrite(runtimeProject,positional[1],"assignment",positional[2],"",time.Now()); mutationErr!=nil { fmt.Fprintln(os.Stderr,mutationErr); return 1 }
 			assignmentID:=""
 			if len(positional)==4 { assignmentID=positional[3] }
 			var assignment runtimeobs.Assignment

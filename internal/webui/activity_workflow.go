@@ -30,8 +30,10 @@ import (
 // This exact payload constructor is shared by the ordinary product Activity
 // endpoint and the source-proven isolated read-only endpoint. Neither route
 // invents a fixture workflow or substitutes a custom timeline renderer.
-func activityReadPayload(project, task string, events []activity.Event, summary activity.Summary, facts []activity.LifecycleFact, findings int) map[string]any {
-	return map[string]any{"task_id": task, "events": events, "summary": summary, "test_report": activity.SummarizeTests(summary.Segments), "review_report": activity.SummarizeReviews(events, summary.Segments), "lifecycle_coverage": activity.SummarizeLifecycle(task, facts, summary.Segments), "lifecycle_findings": findings, "workflow": readActivityWorkflow(project, task, events, summary, facts)}
+func activityReadPayload(project, task string, events []activity.Event, facts []activity.LifecycleFact, findings int) map[string]any {
+	boundaries, boundaryErr := runtimeobs.ReadOperationBoundaries(project)
+	summary := activity.SummarizeWithOperationSources(task, events, boundaries)
+	return map[string]any{"task_id": task, "events": events, "summary": summary, "test_report": activity.SummarizeTests(summary.Segments), "review_report": activity.SummarizeReviews(events, summary.Segments), "lifecycle_coverage": activity.SummarizeLifecycle(task, facts, summary.Segments), "lifecycle_findings": findings, "workflow": readActivityWorkflowFrom(project, task, events, summary, facts, boundaries, boundaryErr)}
 }
 
 func collectionReadRequest(project, backlogPath string, r *http.Request) bool {
@@ -140,7 +142,7 @@ func collectionReadHandler(project, root, version string) (http.Handler, error) 
 				write(w, map[string]any{"error": err.Error()}, 500)
 				return
 			}
-			write(w, activityReadPayload(project, task, events, activity.Summarize(task, events), facts, findings), 200)
+			write(w, activityReadPayload(project, task, events, facts, findings), 200)
 		case "/api/backlog/tasks":
 			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 			size, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
@@ -209,11 +211,12 @@ var workflowResponseCache = struct {
 }{items: map[string]workflowResponseEntry{}}
 
 type workflowHandoffCacheEntry struct {
-	at        time.Time
-	checkedAt time.Time
-	ledger    handoffjournal.Ledger
-	records   []handoffjournal.Record
-	err       error
+	assignments []runtimeobs.Assignment
+	at          time.Time
+	checkedAt   time.Time
+	ledger      handoffjournal.Ledger
+	records     []handoffjournal.Record
+	err         error
 }
 
 func readWorkflowClaimRecords(project string) []handoffjournal.Record {
@@ -275,7 +278,11 @@ func loadWorkflowHandoffs(project string, now time.Time) workflowHandoffCacheEnt
 	workflowHandoffCache.flights[project] = done
 	workflowHandoffCache.Unlock()
 	ledger, err := handoffjournal.BuildLedger(project, now)
-	next := workflowHandoffCacheEntry{at: now, checkedAt: now, ledger: ledger, records: readWorkflowClaimRecords(project), err: err}
+	assignments, assignmentErr := runtimeobs.ListAssignments(project)
+	if assignmentErr != nil {
+		assignments = nil
+	}
+	next := workflowHandoffCacheEntry{at: now, checkedAt: now, ledger: ledger, records: readWorkflowClaimRecords(project), assignments: assignments, err: err}
 	if err != nil && ok {
 		next.ledger = cached.ledger
 		next.at = cached.at
@@ -341,7 +348,12 @@ func readWorkflowNativeProjectProof(project, task, operationalNative string, obs
 	return out
 }
 
-func readActivityWorkflow(project, task string, events []activity.Event, summary activity.Summary, facts []activity.LifecycleFact) activity.Workflow {
+func readActivityWorkflow(project, task string, events []activity.Event, _ activity.Summary, facts []activity.LifecycleFact) activity.Workflow {
+	boundaries, err := runtimeobs.ReadOperationBoundaries(project)
+	return readActivityWorkflowFrom(project, task, events, activity.SummarizeWithOperationSources(task, events, boundaries), facts, boundaries, err)
+}
+
+func readActivityWorkflowFrom(project, task string, events []activity.Event, summary activity.Summary, facts []activity.LifecycleFact, boundaries []runtimeobs.OperationBoundary, boundaryErr error) activity.Workflow {
 	now := time.Now().UTC()
 	cached := loadWorkflowHandoffs(project, now)
 	control, _ := backlog.ReadLifecycleProjection(project, "", task)
@@ -373,13 +385,13 @@ func readActivityWorkflow(project, task string, events []activity.Event, summary
 		lastFact = facts[len(facts)-1].EventID
 	}
 	snapshot, _ := control["snapshot"].(map[string]any)
-	revision := fmt.Sprintf("%d:%s|%d:%s|%s|%v|%v|%v", len(events), lastEvent, len(facts), lastFact, cached.checkedAt.Format(time.RFC3339Nano), snapshot["version"], snapshot["trust"], snapshot["source_revision"]) + "|" + string(observationRevision) + fmt.Sprint(observationErr)
-	input := activity.WorkflowInput{ExecutionObservations: observations, TaskID: task, Events: events, Summary: summary, Facts: facts, Handoffs: cached.ledger.Handoffs, Control: control, Now: now}
+	revision := fmt.Sprintf("%d:%s|%d:%s|%s|%v|%v|%v", len(events), lastEvent, len(facts), lastFact, cached.checkedAt.Format(time.RFC3339Nano), snapshot["version"], snapshot["trust"], snapshot["source_revision"]) + "|" + string(observationRevision) + fmt.Sprint(observationErr) + fmt.Sprintf("|participation:%d", len(summary.Participation))
+	input := activity.WorkflowInput{ExecutionObservations: observations, TaskID: task, Events: events, Summary: summary, Facts: facts, Handoffs: cached.ledger.Handoffs, Assignments: cached.assignments, Control: control, Now: now}
 	workflowResponseCache.Lock()
 	prior, found := workflowResponseCache.items[key]
 	workflowResponseCache.Unlock()
 	if found && prior.revision == revision && now.Sub(prior.at) < 2*time.Second {
-		return attachReviewerPresentation(project, task, activity.AttachExecutionCoverage(project, task, prior.value, input))
+		return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(project, task, prior.value, input, boundaries, boundaryErr))
 	}
 	hostProject := project
 	if canonical := os.Getenv("TASK_MECCA_COLLECTION_SOURCE_PROJECT"); canonical != "" {
@@ -423,7 +435,7 @@ func readActivityWorkflow(project, task string, events []activity.Event, summary
 	}
 	workflowResponseCache.items[key] = workflowResponseEntry{at: now, revision: revision, value: out}
 	workflowResponseCache.Unlock()
-	return attachReviewerPresentation(project, task, activity.AttachExecutionCoverage(project, task, out, input))
+	return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(project, task, out, input, boundaries, boundaryErr))
 }
 
 func attachReviewerPresentation(project, task string, w activity.Workflow) activity.Workflow {

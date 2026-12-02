@@ -5,12 +5,390 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/silverkhan/TaskMecca/internal/handoffjournal"
 	"github.com/silverkhan/TaskMecca/internal/runtimeobs"
 )
+
+func TestMeasuredOperationRequiresAnExactPair(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	start := runtimeobs.OperationBoundary{
+		ID: "start", Kind: "start", OperationID: "work", Provider: "codex",
+		NativeID: "native", AttemptID: "attempt", ThreadID: "thread", Role: "worker",
+		TaskIDs: []string{"A-1"}, ObservedAt: now, Source: "current_native_boundary",
+		MeasurementScope: "task", AssignmentID: "assignment",
+	}
+	end := start
+	end.ID, end.Kind, end.ObservedAt = "end", "end", now.Add(3*time.Second)
+	other := end
+	other.AttemptID = "retry-attempt"
+	wait := start
+	wait.ID, wait.Kind, wait.ObservedAt = "wait", "wait", now.Add(time.Second)
+	foreign := end
+	foreign.TaskIDs = []string{"A-2"}
+	for name, tc := range map[string]struct {
+		rows []runtimeobs.OperationBoundary
+		want string
+	}{
+		"pair and retransmission": {[]runtimeobs.OperationBoundary{start, start, end, end}, "task"},
+		"missing END":             {[]runtimeobs.OperationBoundary{start}, ""},
+		"retry END":               {[]runtimeobs.OperationBoundary{start, other}, ""},
+		"other task END":          {[]runtimeobs.OperationBoundary{start, foreign}, ""},
+		"explicit wait":           {[]runtimeobs.OperationBoundary{start, wait, end}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			detail := BuildExecutionCoverage("A-1", tc.rows, Workflow{}, nil)
+			if got := detail.Items[0].MeasurementScope; got != tc.want {
+				t.Fatalf("measurement scope: %q, want %q (%+v)", got, tc.want, detail.Items)
+			}
+			if tc.want != "" && (len(detail.Items) != 2 || *detail.Items[0].DurationMillis != 3000 || detail.Items[0].EndBoundaryID != "end") {
+				t.Fatalf("incorrect closed pair or retry allocation: %+v", detail.Items)
+			}
+		})
+	}
+}
+
+func TestOperationRoundRequiresCorroboratedAttemptAndTime(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	at := func(sec int) time.Time { return now.Add(time.Duration(sec) * time.Second) }
+	initial, rework := 0, 1
+	rounds := []WorkRound{{Number: 0, StartedAt: at(1)}, {Number: 1, StartedAt: at(10)}}
+	b := runtimeobs.OperationBoundary{Role: "worker", Provider: "codex", NativeID: "native",
+		AttemptID: "attempt", ThreadID: "thread", AssignmentID: "assignment"}
+	attempt := WorkflowSessionAttempt{AttemptID: b.AttemptID, ThreadID: b.ThreadID, RuntimeAgentID: b.NativeID,
+		AssignmentID: b.AssignmentID, Rounds: []WorkflowRoundScope{{Round: &initial}}}
+	for _, tc := range []struct {
+		name       string
+		start, end int
+		attempts   []WorkflowSessionAttempt
+		change     func(*runtimeobs.OperationBoundary)
+		want       *int
+	}{
+		{"initial", 0, 10, []WorkflowSessionAttempt{attempt}, nil, &initial},
+		{"spans rounds", 5, 11, []WorkflowSessionAttempt{attempt}, nil, nil},
+		{"missing attempt", 1, 3, nil, nil, nil},
+		{"duplicate attempt", 1, 3, []WorkflowSessionAttempt{attempt, attempt}, nil, nil},
+		{"different assignment", 1, 3, []WorkflowSessionAttempt{attempt}, func(b *runtimeobs.OperationBoundary) { b.AssignmentID = "other" }, nil},
+		{"different thread", 1, 3, []WorkflowSessionAttempt{attempt}, func(b *runtimeobs.OperationBoundary) { b.ThreadID = "other" }, nil},
+		{"time cannot assign another round", 10, 11, []WorkflowSessionAttempt{attempt}, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := b
+			b.ObservedAt = at(tc.start)
+			if tc.change != nil {
+				tc.change(&b)
+			}
+			row := WorkflowRow{Role: "worker", SessionIdentity: &WorkflowSessionIdentity{
+				Status: "verified", Provider: "codex", NativeID: "native", Attempts: tc.attempts}}
+			if got := workflowOperationRound(rounds, row, b, at(tc.end)); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got round %v, want %v", got, tc.want)
+			}
+		})
+	}
+	b.ObservedAt = at(11)
+	attempt.Rounds = append(attempt.Rounds, WorkflowRoundScope{Round: &rework})
+	row := WorkflowRow{Role: "worker", SessionIdentity: &WorkflowSessionIdentity{
+		Status: "verified", Provider: "codex", NativeID: "native", Attempts: []WorkflowSessionAttempt{attempt}}}
+	if got := workflowOperationRound(rounds, row, b, at(12)); got == nil || *got != rework {
+		t.Fatal("operation within a corroborated rework round was not classified")
+	}
+}
+
+func TestMeasuredOperationDoesNotAllocateConcurrentOtherTask(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	rows := []runtimeobs.OperationBoundary{
+		{ID: "a1", Kind: "start", OperationID: "a", TaskIDs: []string{"A-1"}, ObservedAt: now},
+		{ID: "a2", Kind: "end", OperationID: "a", TaskIDs: []string{"A-1"}, ObservedAt: now.Add(5 * time.Second)},
+		{ID: "b1", Kind: "start", OperationID: "b", TaskIDs: []string{"A-2"}, ObservedAt: now.Add(time.Second)},
+		{ID: "b2", Kind: "end", OperationID: "b", TaskIDs: []string{"A-2"}, ObservedAt: now.Add(2 * time.Second)},
+	}
+	for i := range rows {
+		b := &rows[i]
+		b.Role, b.Provider, b.NativeID, b.ThreadID, b.AttemptID = "registrar", "codex", "native", "thread", "attempt"
+		b.MeasurementScope, b.Source = "task", "current_native_boundary"
+	}
+	for _, task := range []string{"A-1", "A-2"} {
+		out := BuildExecutionCoverage(task, rows, Workflow{}, nil)
+		if len(out.Items) != 2 || out.Items[0].MeasurementScope != "" || out.Items[0].MeasurementIssue != "cross_task_overlap" {
+			t.Fatalf("task %s: cross-task overlapping work must stay unattributed: %+v", task, out.Items)
+		}
+	}
+}
+
+func TestMeasuredOperationWithUnboundedOtherTask(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	start := runtimeobs.OperationBoundary{ID: "start", Kind: "start", OperationID: "closed", TaskIDs: []string{"A-1"},
+		ObservedAt: now, Role: "registrar", Provider: "codex", NativeID: "native", ThreadID: "thread",
+		AttemptID: "attempt", Source: "current_native_boundary", MeasurementScope: "task"}
+	end := start
+	end.ID, end.Kind, end.ObservedAt = "end", "end", now.Add(5*time.Second)
+	for _, tc := range []struct {
+		name, task, attempt string
+		offset              time.Duration
+		ambiguous           bool
+	}{
+		{"other task starts inside", "A-2", "attempt", time.Second, true},
+		{"earlier other task still open", "A-2", "attempt", -time.Second, true},
+		{"other task starts at endpoint", "A-2", "attempt", 5 * time.Second, false},
+		{"other task starts after endpoint", "A-2", "attempt", 6 * time.Second, false},
+		{"nested operation on same task", "A-1", "attempt", time.Second, false},
+		{"different episode", "A-2", "different", time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			open := start
+			open.ID, open.OperationID, open.TaskIDs, open.AttemptID = "open", "open", []string{tc.task}, tc.attempt
+			open.ObservedAt = now.Add(tc.offset)
+			rows := []runtimeobs.OperationBoundary{start, end, open}
+			got := BuildExecutionCoverage("A-1", rows, Workflow{}, nil)
+			found := false
+			for _, item := range got.Items {
+				if item.ID != start.ID {
+					continue
+				}
+				found = true
+				if item.End == nil || !item.End.Equal(end.ObservedAt) ||
+					(item.MeasurementScope == "task") == tc.ambiguous || (item.MeasurementIssue == "cross_task_overlap") != tc.ambiguous {
+					t.Fatalf("closed interval endpoint or attribution changed: %+v", item)
+				}
+			}
+			if !found {
+				t.Fatal("closed interval disappeared")
+			}
+			other := BuildExecutionCoverage(tc.task, rows, Workflow{}, nil)
+			for _, item := range other.Items {
+				if item.ID == open.ID && (item.End != nil || item.Category != "open_start" || item.MeasurementScope != "") {
+					t.Fatalf("open endpoint must remain unmeasured: %+v", item)
+				}
+			}
+		})
+	}
+}
+
+func TestMeasuredOperationCollisionPreservesEachTaskStart(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	boundary := func(operation, key, kind, task string, sec int) runtimeobs.OperationBoundary {
+		b, err := runtimeobs.PrepareOperationBoundary(runtimeobs.OperationBoundary{
+			OperationID: operation, Key: key, Kind: kind, TaskIDs: []string{task}, Provider: "codex",
+			NativeID: "registrar", ThreadID: "thread", AttemptID: "attempt", Role: "registrar",
+			Source: "current_native_boundary", MeasurementScope: "task", Evidence: "operation fixture",
+		}, now.Add(time.Duration(sec)*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	first := boundary("collision", "start-first", "start", "A-1", 0)
+	later := boundary("collision", "start-later", "start", "A-2", 4)
+	before := boundary("before", "start", "start", "A-1", 1)
+	beforeEnd := boundary("before", "end", "end", "A-1", 4)
+	after := boundary("after", "start", "start", "A-1", 5)
+	afterEnd := boundary("after", "end", "end", "A-1", 7)
+	other := boundary("other", "start", "start", "A-2", 0)
+	otherEnd := boundary("other", "end", "end", "A-2", 1)
+	for _, tc := range []struct {
+		name string
+		ends []runtimeobs.OperationBoundary
+	}{
+		{name: "missing END"},
+		{name: "mismatched END", ends: []runtimeobs.OperationBoundary{boundary("collision", "end", "end", "A-3", 6)}},
+		{name: "one matching END", ends: []runtimeobs.OperationBoundary{boundary("collision", "end", "end", "A-2", 6)}},
+		{name: "multiple ENDs", ends: []runtimeobs.OperationBoundary{
+			boundary("collision", "end-first", "end", "A-1", 6),
+			boundary("collision", "end-later", "end", "A-2", 8),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := append([]runtimeobs.OperationBoundary{first, later, later, before, beforeEnd, after, afterEnd, other, otherEnd}, tc.ends...)
+			for _, reverse := range []bool{false, true} {
+				if reverse {
+					slices.Reverse(rows)
+				}
+				for _, want := range []struct {
+					start, end runtimeobs.OperationBoundary
+					conflict   bool
+				}{{before, beforeEnd, false}, {after, afterEnd, true}, {other, otherEnd, true}} {
+					detail := BuildExecutionCoverage(want.start.TaskIDs[0], rows, Workflow{}, nil)
+					var got *ExecutionCoverageItem
+					for i := range detail.Items {
+						if detail.Items[i].ID == want.start.ID {
+							got = &detail.Items[i]
+							break
+						}
+					}
+					if got == nil || !got.Start.Equal(want.start.ObservedAt) || got.End == nil || !got.End.Equal(want.end.ObservedAt) ||
+						(got.MeasurementScope == "task") == want.conflict || (got.MeasurementIssue == "cross_task_overlap") != want.conflict {
+						t.Fatalf("reverse=%t %s: incorrect bounds or attribution: %+v", reverse, want.start.OperationID, got)
+					}
+				}
+				detail := BuildExecutionCoverage("A-2", rows, Workflow{}, nil)
+				count := 0
+				for _, item := range detail.Items {
+					if item.ID == later.ID {
+						count++
+						if item.Boundary == nil || !reflect.DeepEqual(*item.Boundary, later) || item.End != nil || item.MeasurementScope != "" {
+							t.Fatalf("colliding raw START was changed or measured: %+v", item)
+						}
+					}
+				}
+				if count != 1 {
+					t.Fatalf("colliding raw START counted %d times", count)
+				}
+			}
+		})
+	}
+}
+
+func TestRegistrationClaimsParticipateInCrossTaskOverlap(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, scope, task string
+		end               int
+		linked, sameActor bool
+		conflict          bool
+	}{
+		{"linked other item", "registration_item", "B-2", 5, true, true, true},
+		{"shared batch", "registration_batch", "B-1", 5, true, true, true},
+		{"open linked item", "registration_item", "B-2", -1, true, true, true},
+		{"open shared batch", "registration_batch", "B-2", -1, true, true, true},
+		{"same task", "registration_item", "B-1", 5, true, true, false},
+		{"other actor", "registration_item", "B-2", 5, true, false, false},
+		{"no verified task link", "registration_item", "B-2", 5, false, true, false},
+		{"end meets start", "registration_item", "B-2", 1, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			project := t.TempDir()
+			appendBoundary := func(b runtimeobs.OperationBoundary, seconds int) {
+				b.Provider, b.Role, b.AttemptID, b.Evidence = "codex", "registrar", "attempt", "fixture evidence"
+				if _, _, err := runtimeobs.AppendOperationBoundary(project, b, now.Add(time.Duration(seconds)*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			work := runtimeobs.OperationBoundary{OperationID: "work", Key: "start", Kind: "start", NativeID: "native", ThreadID: "thread",
+				Source: "current_native_boundary", MeasurementScope: "task", TaskIDs: []string{"B-1"}}
+			appendBoundary(work, 1)
+			work.Key, work.Kind = "end", "end"
+			appendBoundary(work, 8)
+			reg := runtimeobs.OperationBoundary{OperationID: "apply", Key: "start", Kind: "start", NativeID: "native", ThreadID: "thread",
+				Source: "registration_apply", RequestID: "request"}
+			if !tc.sameActor {
+				reg.NativeID, reg.ThreadID = "other", "other-thread"
+			}
+			appendBoundary(reg, 0)
+			if tc.linked {
+				link := reg
+				link.Kind, link.Key, link.MeasurementScope = "task_link", "link", tc.scope
+				link.TaskIDs = []string{tc.task}
+				if tc.scope == "registration_batch" {
+					link.TaskIDs = append(link.TaskIDs, "B-3")
+				}
+				for _, taskID := range link.TaskIDs {
+					link.RegistrationItems = append(link.RegistrationItems, runtimeobs.RegistrationItem{TaskID: taskID, Key: taskID, EventID: "event-" + taskID})
+				}
+				appendBoundary(link, 1)
+			}
+			if tc.end >= 0 {
+				reg.Key, reg.Kind = "end", "end"
+				appendBoundary(reg, tc.end)
+			}
+
+			detail := ReadExecutionCoverage(project, "", Workflow{})
+			check := func(operation, scope string, conflict bool, end int) {
+				t.Helper()
+				for _, item := range detail.Items {
+					if item.OperationID != operation || item.Boundary == nil || item.Boundary.Kind != "start" {
+						continue
+					}
+					if item.MeasurementScope != scope || (item.MeasurementIssue == "cross_task_overlap") != conflict ||
+						(end < 0) != (item.End == nil) || end >= 0 && !item.End.Equal(now.Add(time.Duration(end)*time.Second)) {
+						t.Fatalf("wrong projected %s evidence: %+v", operation, item)
+					}
+					return
+				}
+				t.Fatalf("missing %s START", operation)
+			}
+			workScope := "task"
+			if tc.conflict {
+				workScope = ""
+			}
+			check("work", workScope, tc.conflict, 8)
+			regScope := tc.scope
+			itemConflict := tc.scope == "registration_item" && tc.end >= 0 && tc.conflict
+			if !tc.linked || tc.end < 0 || itemConflict {
+				regScope = ""
+			}
+			check("apply", regScope, itemConflict, tc.end)
+			end := now.Add(9 * time.Second)
+			elapsed := end.Sub(now).Milliseconds()
+			for _, task := range []string{"B-1", tc.task} {
+				w := AttachExecutionCoverage(project, task, Workflow{TaskID: task,
+					Axis: WorkflowAxis{Start: &now, End: &end, ElapsedMillis: &elapsed}}, WorkflowInput{TaskID: task})
+				if tc.conflict && w.Measurement.ObservedWallMillis != 0 {
+					t.Fatalf("conflicting or shared time became exclusive on %s: %d", task, w.Measurement.ObservedWallMillis)
+				}
+				if !tc.conflict && task == "B-1" && w.Measurement.ObservedWallMillis < 7000 {
+					t.Fatalf("verified time lost on %s: %d", task, w.Measurement.ObservedWallMillis)
+				}
+			}
+		})
+	}
+}
+
+func TestPhaseReportsKeepParticipationWithoutReplacingLegacyTiming(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	start := Event{TaskID: "A-1", EventID: "a", Role: RoleWorker, Type: Implementation, Action: Start, AgentID: "native",
+		RuntimeAttemptID: "attempt", Confidence: Inferred, PhaseEvent: "implementation_started", OccurredAt: now}
+	end := start
+	end.EventID, end.Action, end.PhaseEvent, end.OccurredAt = "b", Stop, "worker_completed", now.Add(10*time.Second)
+	rows := []Event{start, end}
+	if s := SummarizeWithOperationSources("A-1", rows, nil); s.ObservedWallMillis != 10000 || len(s.Participation) != 0 {
+		t.Fatalf("legacy duration changed: %+v", s)
+	}
+	boundary := runtimeobs.OperationBoundary{Kind: "start", Role: "worker", NativeID: "native", AttemptID: "attempt",
+		TaskIDs: []string{"A-1"}, MeasurementScope: "task"}
+	if s := SummarizeWithOperationSources("A-1", rows, []runtimeobs.OperationBoundary{boundary}); s.ObservedWallMillis != 0 || len(s.Participation) != 1 || s.Participation[0].DurationMillis != 10000 {
+		t.Fatalf("legacy reports in exact instrumented attempt must be participation: %+v", s)
+	}
+	boundary.AttemptID = "foreign"
+	if s := SummarizeWithOperationSources("A-1", rows, []runtimeobs.OperationBoundary{boundary}); s.ObservedWallMillis != 10000 {
+		t.Fatal("a different episode cannot change legacy timing")
+	}
+	rows[1].TimingBasis = PhaseParticipation
+	if s := Summarize("A-1", rows); s.ObservedWallMillis != 0 || len(s.Participation) != 1 {
+		t.Fatalf("new typed participation must be unmeasured even without explicit operation: %+v", s)
+	}
+}
+
+func TestMeasuredRoleWorkCombinesSourcesWithoutOverlap(t *testing.T) {
+	start := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	at := func(sec int) time.Time { return start.Add(time.Duration(sec) * time.Second) }
+	end, operationEnd, registrationEnd := at(10), at(7), at(2)
+	elapsed := int64(10000)
+	axis := WorkflowAxis{Start: &start, End: &end, ElapsedMillis: &elapsed}
+	w := Workflow{Axis: axis, Rows: []WorkflowRow{
+		{Role: "worker", AgentID: "worker", Intervals: []WorkflowInterval{
+			{Start: at(4), End: &operationEnd, Measured: true, MeasurementScope: "task", SessionID: "worker"},
+			{Start: at(1), End: &operationEnd, Measured: true},
+		}},
+		{Role: "registrar", AgentID: "registrar", Intervals: []WorkflowInterval{
+			{Start: at(-1), End: &registrationEnd, Measured: true, MeasurementScope: "registration_item", SessionID: "registrar"},
+			{Start: at(-2), End: &registrationEnd, MeasurementScope: "registration_batch"},
+		}},
+	}}
+	workflowIncludeMeasuredOperations(&w)
+	workflowDiagnoseCoverage(&w)
+	if m := w.Measurement; m.ObservedWallMillis != 7000 || m.AgentTimeMillis != 8000 || m.OutsideTaskMillis != 1000 {
+		t.Fatalf("incorrect wall, agent or outside-task totals: %+v", m)
+	}
+	if got := *w.Rows[0].ObservedActivityMillis; got != 6000 {
+		t.Fatalf("overlapping Worker evidence counted twice: %d", got)
+	}
+	if got := *w.Rows[1].ObservedActivityMillis; got != 3000 {
+		t.Fatalf("shared batch charged to Registrar row or pre-registration time lost: %d", got)
+	}
+}
 
 func TestA98CoverageRetainsRecoveredFailureAndSeparatesPostTask(t *testing.T) {
 	p := t.TempDir()

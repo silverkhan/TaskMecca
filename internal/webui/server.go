@@ -1785,13 +1785,12 @@ func handler(project, root, version, instanceID, controlToken string, restartCh 
 		w.Header().Set("Cache-Control", "no-store")
 		readMS := time.Since(readStarted).Seconds() * 1000
 		summaryStarted := time.Now()
-		summary := activity.Summarize(taskID, rows)
 		lifecycle, findings, lifeErr := readActivityLifecycle(project, taskID)
 		if lifeErr != nil {
 			writeJSON(w, map[string]any{"error": lifeErr.Error()}, http.StatusInternalServerError)
 			return
 		}
-		report := activityReadPayload(project, taskID, rows, summary, lifecycle, findings)
+		report := activityReadPayload(project, taskID, rows, lifecycle, findings)
 		// Runtime evidence scans are opt-in; normal Activity reads retain their
 		// lightweight ledger-only path. A failure never replaces valid data.
 		if r.URL.Query().Get("runtime_diagnostic") == "1" {

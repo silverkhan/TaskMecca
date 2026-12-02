@@ -66,6 +66,8 @@ func sourceWorkerCurrent(task, path, native, workspace string, p *rolepolicy.Pol
 	return false
 }
 
+var errCollectionSourceUnbound = errors.New("actual source-task role binding or exact current operational Controller claim required")
+
 func collectionSourcePath(c CollectionProject, native string, r T3Receipt, ledger Ledger, now time.Time) (string, error) {
 	path := ""
 	for _, a := range ledger.Attempts {
@@ -97,7 +99,7 @@ func collectionSourcePath(c CollectionProject, native string, r T3Receipt, ledge
 		}
 	}
 	if path == "" {
-		return "", errors.New("actual source-task role binding or exact current operational Controller claim required")
+		return "", errCollectionSourceUnbound
 	}
 	if rolepolicy.Role(path) == "worker" {
 		raw, err := rolepolicy.TaskMarkdown(c.Canonical, c.SourceTask)
@@ -124,12 +126,57 @@ func collectionSourcePath(c CollectionProject, native string, r T3Receipt, ledge
 // Its marker is only a reference: the actual source owner and host scope are
 // revalidated against the canonical ledger and live T3 on every use.
 type CollectionProject struct {
-	Canonical        string    `json:"canonical_project"`
-	Destination      string    `json:"destination"`
-	SourceTask       string    `json:"source_task"`
-	Owner            RoleStart `json:"owner"`
-	DeliveryDisabled bool      `json:"delivery_disabled"`
-	MonitorDisabled  bool      `json:"monitor_disabled"`
+	Staff            *CollectionStaff `json:"staff,omitempty"`
+	Canonical        string           `json:"canonical_project"`
+	Destination      string           `json:"destination"`
+	SourceTask       string           `json:"source_task"`
+	Owner            RoleStart        `json:"owner"`
+	DeliveryDisabled bool             `json:"delivery_disabled"`
+	MonitorDisabled  bool             `json:"monitor_disabled"`
+}
+
+type CollectionStaff struct {
+	ApprovalRef string               `json:"approval_ref"`
+	Controller  CollectionActorSpec  `json:"controller"`
+	Registrar   CollectionActorSpec  `json:"registrar"`
+	Reviewer    *CollectionActorSpec `json:"reviewer,omitempty"`
+}
+
+type CollectionActorSpec struct {
+	ThreadID string `json:"thread_id"`
+	NativeID string `json:"native_id"`
+	Path     string `json:"agent_path"`
+}
+
+func (s *CollectionStaff) actor(thread string) (string, CollectionActorSpec) {
+	switch {
+	case thread != "" && thread == s.Controller.ThreadID:
+		return "controller", s.Controller
+	case thread != "" && thread == s.Registrar.ThreadID:
+		return "registrar", s.Registrar
+	case s.Reviewer != nil && thread != "" && thread == s.Reviewer.ThreadID:
+		return "reviewer", *s.Reviewer
+	}
+	return "", CollectionActorSpec{}
+}
+
+func (s *CollectionStaff) validate(owner RoleStart) error {
+	if strings.TrimSpace(s.ApprovalRef) == "" || s.Controller.ThreadID != owner.ParentThreadID || s.Controller.Path != "/root/controller" ||
+		s.Registrar.Path != "/root/registrar" || (s.Reviewer != nil && !rolepolicy.ReviewerPath(s.Reviewer.Path)) {
+		return errors.New("fixture staff must be designated managed Controller, Registrar and optional independent Reviewer")
+	}
+	threads := map[string]bool{owner.Selector.ThreadID: true}
+	natives := map[string]bool{owner.Selector.SessionID: true}
+	for _, spec := range []*CollectionActorSpec{&s.Controller, &s.Registrar, s.Reviewer} {
+		if spec == nil {
+			continue
+		}
+		if spec.ThreadID == "" || spec.NativeID == "" || threads[spec.ThreadID] || natives[spec.NativeID] {
+			return errors.New("fixture staff identities must be exact and pairwise distinct")
+		}
+		threads[spec.ThreadID], natives[spec.NativeID] = true, true
+	}
+	return nil
 }
 
 func (c CollectionProject) grantPath() string {
@@ -157,6 +204,11 @@ func collectionPath(path string) error {
 }
 
 func (c CollectionProject) verifyOwner(now time.Time) error {
+	if c.Staff != nil {
+		if err := c.Staff.validate(c.Owner); err != nil {
+			return err
+		}
+	}
 	if !c.DeliveryDisabled || !c.MonitorDisabled || c.SourceTask == "" || c.Owner.TaskID != c.SourceTask || c.Canonical != c.Owner.CanonicalProject {
 		return errors.New("isolated collection policy missing")
 	}
@@ -204,8 +256,11 @@ func (c CollectionProject) verifyOwner(now time.Time) error {
 	return nil
 }
 
-func CreateCollectionProject(destination string, owner RoleStart, now time.Time) (CollectionProject, error) {
+func CreateCollectionProject(destination string, owner RoleStart, now time.Time, staff ...*CollectionStaff) (CollectionProject, error) {
 	c := CollectionProject{Canonical: owner.CanonicalProject, Destination: destination, SourceTask: owner.TaskID, Owner: owner, DeliveryDisabled: true, MonitorDisabled: true}
+	if len(staff) != 0 {
+		c.Staff = staff[0]
+	}
 	if owner.Role != "worker" || owner.Selector.SessionID != os.Getenv("CODEX_THREAD_ID") || owner.Selector.ThreadID != os.Getenv("T3CODE_THREAD_ID") {
 		return c, errors.New("only the current authorized source Worker can initialize its isolated fixture")
 	}
@@ -309,6 +364,37 @@ func ReadCollectionProject(canonical, destination string, now time.Time) (Collec
 	return c, c.verifyOwner(now)
 }
 
+// StaffedCollectionSource detects direct write routes into a staffed
+// destination. The marker alone never admits an actor.
+func StaffedCollectionSource(destination string) (string, error) {
+	marker := filepath.Join(destination, ".collection-project.json")
+	info, err := os.Lstat(marker)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 32768 {
+		return "", errors.New("unsafe collection destination marker")
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		return "", err
+	}
+	var c CollectionProject
+	if err := json.Unmarshal(data, &c); err != nil {
+		return "", err
+	}
+	if c.Staff == nil {
+		return "", nil
+	}
+	if c.Canonical == "" || c.Destination != destination {
+		return "", errors.New("staffed collection destination identity mismatch")
+	}
+	return c.Canonical, nil
+}
+
 // VerifyCollectionActor performs no writes. A fixture marker cannot supply
 // actor authority: own native, live host parent/project/source and formal native
 // role metadata must all agree before destination ledgers are touched.
@@ -317,6 +403,11 @@ func VerifyCollectionActor(canonical, destination string, in RoleStart, now time
 	if err != nil {
 		return c, err
 	}
+	return c.verifyActor(in, now)
+}
+
+func (c CollectionProject) verifyActor(in RoleStart, now time.Time) (CollectionProject, error) {
+	canonical := c.Canonical
 	if in.CanonicalProject != canonical || in.Selector.SessionID != os.Getenv("CODEX_THREAD_ID") || in.Selector.ThreadID != os.Getenv("T3CODE_THREAD_ID") {
 		return c, errors.New("exact own collection actor required")
 	}
@@ -334,7 +425,7 @@ func VerifyCollectionActor(canonical, destination string, in RoleStart, now time
 	if r.State != StateRunning {
 		return c, errors.New("current running collection actor required")
 	}
-	patterns := map[string]string{"worker": "Worker_[A-Za-z0-9]+_G[1-9][0-9]*", "controller": "Controller", "registrar": "Registrar"}
+	patterns := map[string]string{"worker": "Worker_[A-Za-z0-9]+_G[1-9][0-9]*", "controller": "Controller", "registrar": "Registrar", "reviewer": "Reviewer_[A-Za-z0-9]+_G[1-9][0-9]*"}
 	pattern, ok := patterns[in.Role]
 	if !ok || !(rolepolicy.Role(in.AgentPath) == in.Role || in.Role == "registrar" && in.AgentPath == "/root/registrar") {
 		return c, errors.New("collection role/path mismatch")
@@ -351,11 +442,39 @@ func VerifyCollectionActor(canonical, destination string, in RoleStart, now time
 	if in.Role == "worker" && in.Selector.SessionID != c.Owner.Selector.SessionID {
 		return c, errors.New("fixture Worker must be its authorized source owner")
 	}
+	if c.Staff != nil && in.Role != "worker" {
+		role, spec := c.Staff.actor(in.Selector.ThreadID)
+		if role != in.Role || spec.NativeID != in.Selector.SessionID || spec.Path != in.AgentPath {
+			return c, errors.New("fixture actor is not the designated live staff member")
+		}
+		switch role {
+		case "registrar":
+			if err := store.verifyRegistrarParent(in.ParentThreadID); err != nil {
+				return c, err
+			}
+			if err := store.verifyStaffLineage(c.Staff.Controller.ThreadID, in.ParentThreadID); err != nil {
+				return c, err
+			}
+		case "reviewer":
+			if in.ParentThreadID != c.Staff.Controller.ThreadID || !strings.Contains(m.Name, "_Reviewer_"+filepath.Base(in.AgentPath)+"_G") {
+				return c, errors.New("fixture Reviewer path, name or Controller parent mismatch")
+			}
+		}
+		return c, nil
+	}
 	ledger, err := BuildLedger(canonical, 0, now)
 	if err != nil {
 		return c, err
 	}
 	actualPath, err := collectionSourcePath(c, in.Selector.SessionID, r, ledger, now)
+	if in.Role == "registrar" {
+		if parentErr := store.verifyRegistrarParent(in.ParentThreadID); parentErr != nil {
+			return c, parentErr
+		}
+		if errors.Is(err, errCollectionSourceUnbound) {
+			actualPath, err = "/root/registrar", nil
+		}
+	}
 	if err != nil {
 		return c, err
 	}
@@ -382,48 +501,73 @@ func VerifyCollectionActor(canonical, destination string, in RoleStart, now time
 // role from the existing canonical source-task binding, never from a marker
 // actor list or a caller's claimed role.
 func CollectionActor(canonical, destination string, now time.Time) (RoleStart, error) {
+	in, _, err := CollectionActorWithScope(canonical, destination, now)
+	return in, err
+}
+
+// CollectionActorWithScope returns the verified fixture alongside the actor so
+// callers can enforce lifecycle-specific rules without reading the grant again.
+func CollectionActorWithScope(canonical, destination string, now time.Time) (RoleStart, CollectionProject, error) {
 	in := RoleStart{CanonicalProject: canonical, Selector: T3Selector{CanonicalProject: canonical, ThreadID: os.Getenv("T3CODE_THREAD_ID"), SessionID: os.Getenv("CODEX_THREAD_ID"), RuntimeAgentID: os.Getenv("CODEX_THREAD_ID")}}
 	c, err := ReadCollectionProject(canonical, destination, now)
 	if err != nil {
-		return in, err
+		return in, c, err
 	}
 	in.SourceWorktree, err = os.Getwd()
 	if err != nil {
-		return in, err
+		return in, c, err
 	}
 	store, err := localT3Store()
 	if err != nil {
-		return in, err
+		return in, c, err
 	}
 	raw, err := store.query(`SELECT json_extract(payload_json,'$.lineage.parentThreadId') AS parent FROM orchestration_v2_projection_threads WHERE thread_id=` + sqlLiteral(in.Selector.ThreadID) + `;`)
 	if err != nil {
-		return in, err
+		return in, c, err
 	}
 	var parents []struct {
 		Parent string `json:"parent"`
 	}
 	if err = json.Unmarshal(raw, &parents); err != nil || len(parents) != 1 {
-		return in, errors.New("actual collection parent unavailable")
+		return in, c, errors.New("actual collection parent unavailable")
 	}
 	in.ParentThreadID = parents[0].Parent
+	if c.Staff != nil && in.Selector.SessionID != c.Owner.Selector.SessionID {
+		role, spec := c.Staff.actor(in.Selector.ThreadID)
+		in.Role = role
+		if in.Role == "" {
+			return in, c, errors.New("unlisted collection actor")
+		}
+		in.AgentPath = spec.Path
+		_, err = c.verifyActor(in, now)
+		return in, c, err
+	}
+	if in.Selector.SessionID == c.Owner.Selector.SessionID && in.Selector.ThreadID == c.Owner.Selector.ThreadID {
+		in.AgentPath, in.Role = c.Owner.AgentPath, c.Owner.Role
+		_, err = c.verifyActor(in, now)
+		return in, c, err
+	}
 	ledger, err := BuildLedger(canonical, 0, now)
 	if err != nil {
-		return in, err
+		return in, c, err
 	}
 	r, err := ReadT3Execution(in.Selector, now)
 	if err != nil {
-		return in, err
+		return in, c, err
 	}
 	in.AgentPath, err = collectionSourcePath(c, in.Selector.SessionID, r, ledger, now)
+	if errors.Is(err, errCollectionSourceUnbound) {
+		in.AgentPath, err = "/root/registrar", nil
+	}
 	if err != nil {
-		return in, err
+		return in, c, err
 	}
 	in.Role = rolepolicy.Role(in.AgentPath)
 	if in.AgentPath == "/root/registrar" {
 		in.Role = "registrar"
 	}
-	_, err = VerifyCollectionActor(canonical, destination, in, now)
-	return in, err
+	_, err = c.verifyActor(in, now)
+	return in, c, err
 }
 
 // RoleStart is an explicit formal collection request, not creation, delivery,
@@ -466,15 +610,8 @@ func observeRegistrarPreparation(in RoleStart, now time.Time) (WorkerStartResult
 	}
 	// The dedicated Registrar is a Root child, not a renamed implementation
 	// child of the Controller. Native display names alone are insufficient.
-	raw, err := store.query(`SELECT json_extract(payload_json,'$.lineage.parentThreadId') AS parent FROM orchestration_v2_projection_threads WHERE thread_id=` + sqlLiteral(in.ParentThreadID) + `;`)
-	if err != nil {
+	if err := store.verifyRegistrarParent(in.ParentThreadID); err != nil {
 		return fail(err)
-	}
-	var parents []struct {
-		Parent *string `json:"parent"`
-	}
-	if err = json.Unmarshal(raw, &parents); err != nil || len(parents) != 1 || (parents[0].Parent != nil && *parents[0].Parent != "") {
-		return fail(errors.New("dedicated Registrar requires its actual Root parent"))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -514,6 +651,33 @@ func observeRegistrarPreparation(in RoleStart, now time.Time) (WorkerStartResult
 	}
 	out.Stage = "current_phase_required"
 	return out, nil
+}
+
+func (s t3Store) verifyRegistrarParent(parentThreadID string) error {
+	raw, err := s.query(`SELECT json_extract(payload_json,'$.lineage.parentThreadId') AS parent FROM orchestration_v2_projection_threads WHERE thread_id=` + sqlLiteral(parentThreadID) + `;`)
+	if err != nil {
+		return err
+	}
+	var parents []struct {
+		Parent *string `json:"parent"`
+	}
+	if err = json.Unmarshal(raw, &parents); err != nil || len(parents) != 1 || (parents[0].Parent != nil && *parents[0].Parent != "") {
+		return errors.New("dedicated Registrar requires its actual Root parent")
+	}
+	return nil
+}
+
+func (s t3Store) verifyStaffLineage(thread, parent string) error {
+	raw, err := s.query(`SELECT thread_id AS id FROM orchestration_v2_projection_threads WHERE thread_id=` + sqlLiteral(thread) +
+		` AND deleted_at IS NULL AND archived_at IS NULL AND json_extract(payload_json,'$.lineage.parentThreadId')=` + sqlLiteral(parent) + `;`)
+	if err != nil {
+		return err
+	}
+	var found []struct{ ID string }
+	if json.Unmarshal(raw, &found) != nil || len(found) != 1 || found[0].ID != thread {
+		return errors.New("fixture Registrar and Controller require same actual Root")
+	}
+	return nil
 }
 
 func observeRoleCollection(in RoleStart, now time.Time, scope func(RoleStart) error, observe func(string, T3Selector, time.Time) (Attempt, T3Receipt, error)) (WorkerStartResult, error) {

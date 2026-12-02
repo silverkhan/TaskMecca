@@ -131,9 +131,20 @@ func runContractBatchCLI(action string, args []string, out, stderr io.Writer) (e
 		return 2
 	}
 	hostProject := abs
+	if action == "apply" && *collectionProject == "" {
+		if source, e := runtimeobs.StaffedCollectionSource(abs); e != nil || source != "" {
+			fmt.Fprintln(stderr, "staffed fixture registration requires canonical host and --collection-project")
+			return 1
+		}
+	}
 	if *collectionProject != "" {
-		if _, e := runtimeobs.CollectionActor(hostProject, *collectionProject, time.Now().UTC()); e != nil {
+		actor, scope, e := runtimeobs.CollectionActorWithScope(hostProject, *collectionProject, time.Now().UTC())
+		if e != nil {
 			fmt.Fprintln(stderr, e)
+			return 1
+		}
+		if action == "apply" && scope.Staff != nil && actor.Role != "registrar" {
+			fmt.Fprintln(stderr, "only the designated Registrar may register staffed-fixture tasks")
 			return 1
 		}
 		abs = *collectionProject
@@ -273,8 +284,8 @@ func runContractBatchCLI(action string, args []string, out, stderr io.Writer) (e
 		return 3
 	}
 	collection.phase("registration_apply")
-	var admitted *registrationBoundary
-	if *requireCollection || *collectionProject != "" {
+	collection.bestEffort = !*requireCollection && *collectionProject == ""
+	if !collection.bestEffort {
 		if !collection.started || collection.disabled || collection.identityLost || collection.firstError != nil {
 			if *asJSON {
 				_ = json.NewEncoder(out).Encode(map[string]any{"ok": false, "business_started": false, "execution_collection": collection.status(), "next_action": "Collector owner: reconcile registration_apply phase ACK and retry this exact request; no business registration was performed."})
@@ -282,16 +293,9 @@ func runContractBatchCLI(action string, args []string, out, stderr io.Writer) (e
 			fmt.Fprintln(stderr, "managed registration held: registration_apply phase ACK failed before business work")
 			return 1
 		}
-		admitted = collection
 	}
-	result := applyContractBatch(plan, manifest, admitted)
-	ids := []string{}
-	for _, item := range result.Tasks {
-		if item.Registered {
-			ids = append(ids, item.ID)
-		}
-	}
-	collection.link(ids)
+	result := applyContractBatch(plan, manifest, collection)
+	collection.linkRegisteredItems(plan, result)
 	resultCode := 0
 	if result.Status != "success" {
 		resultCode = 3
@@ -538,17 +542,18 @@ func applyContractBatch(plan batchPlan, m contractManifest, admitted ...*registr
 	}
 	if collector != nil {
 		if !collector.started || collector.disabled || collector.identityLost || collector.firstError != nil {
-			r.Status = "failed"
-			r.Written = false
-			r.Error = "managed registration_apply ACK unresolved; preserve original collector error and retry exact request"
-			return r
-		}
-		if err := collector.verifyCurrent(); err != nil {
+			if !collector.bestEffort {
+				r.Status, r.Written, r.Error = "failed", false, "managed registration_apply ACK unresolved; preserve original collector error and retry exact request"
+				return r
+			}
+			collector = nil
+		} else if err := collector.verifyCurrent(); err != nil {
 			collector.collectError("registration_apply", err)
-			r.Status = "failed"
-			r.Written = false
-			r.Error = "managed registration actor changed before business: " + err.Error()
-			return r
+			if !collector.bestEffort {
+				r.Status, r.Written, r.Error = "failed", false, "managed registration actor changed before business: "+err.Error()
+				return r
+			}
+			collector = nil
 		}
 	}
 	if len(plan.Tasks) != len(m.Tasks) {
@@ -588,6 +593,9 @@ func applyContractBatch(plan batchPlan, m contractManifest, admitted ...*registr
 				r.NextAction = batchReconcileAction
 			}
 			return r
+		}
+		if collector != nil {
+			collector.registeredItems = append(collector.registeredItems, runtimeobs.RegistrationItem{Key: item.Key, TaskID: item.ID, EventID: item.EventID})
 		}
 		r.Written = true
 	}

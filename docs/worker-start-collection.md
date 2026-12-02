@@ -73,6 +73,71 @@ control or global install suites against an operating project.
 
 ## Managed collection and isolated verification
 
+For active work on one task, add `--measure-task --tasks TASK` to the current
+native `runtime boundary run` command. Supply `--evidence` and `--explanation`
+for the work the command actually performs. For work that spans several
+commands, record START and END with the same operation ID, task, role, session
+and attempt. Use distinct boundary keys. Measure separate operations around
+waits and resumes. Keep the typed `activity report` for the actual role phase
+and use `activity run` when a test or build result needs to be recorded.
+
+- Registrar uses `contract apply --require-collection` for registration. The
+  registration request exists before any task ID. The command links only the
+  newly published item keys to their verified tasks and registration events.
+  A single-item request can measure attributable registration work. A batch
+  keeps one shared duration under its operation ID. An exact replay creates
+  no additional task allocation. In the same attempt, the recorded item can
+  also ground task-specific checks and handoff preparation.
+- Controller measures actual assignment, handoff and closure work after the
+  supported task binding and role checks. Record delivery and claim using the
+  handoff journal and measure only the work performed by the current actor.
+- Worker measures current implementation and verification work after binding
+  the actual task and assignment, and reports `worker_completed` at completion.
+- Reviewer measures active examination with their own verified task-bound
+  attempt and uses the existing independent review policy and result path.
+
+The Activity API exposes the closed operation's `measurement_scope` and end
+boundary evidence, with row-level `activity_measurement` reasons when only
+some work has an attributable duration. Legacy execution ranges, event-only
+rows, missing ENDs and shared batches retain their source evidence. The role
+row counts overlapping observed work once. Task wall coverage is limited to
+the task lifecycle axis. A single registration item can also show its
+observed pre-registration portion in the role row.
+
+Typed phase reports retain their exact timestamps as participation evidence.
+Use explicit task-bound operation boundaries or the managed test/build
+recorder for measured work. Historically stored phases without a timing
+classification retain their original interpretation unless the same task,
+role, native session and attempt has explicit task measurement evidence.
+Overlapping task measurements for the same actor across different tasks
+stay visible with a `cross_task_overlap` reason and no task allocation.
+
+A source Worker can initialize an approved isolated lifecycle exercise with
+`--collection-staff FILE`. The immutable roster names an approval reference
+and exact native IDs, managed thread IDs and role paths. The Controller must
+be the owner's actual managed parent, the Registrar must share the
+Controller's actual Root, and any formal Reviewer must be a different native
+child of that Controller. Fixture decisions, task assignments and role
+claims are made against the newly registered fixture task.
+
+For a real Registrar dispatch in this exercise, prepare the handoff to the
+current Controller attempt. While both roles are current, send the actual
+managed T3 message with a standalone `TASK_MECCA_HANDOFF TASK HANDOFF_ID`
+line. Record dispatch using `handoff mark --step dispatch --result ok
+--delivery-message-id MESSAGE_ID` with the sender's observed operation. The
+receiver claims the delivered handoff in its own current attempt. Measure
+Controller assignment, Worker START handling and closure against this
+claim. For an onward Controller delivery, use `--phase handoff_delivery
+--recipient-attempt ATTEMPT` and supply the actual message ID at END. This
+verifies presentation to the designated recipient run. It does not start an
+external transport or a new agent. An independent Reviewer uses the exact
+task assignment and readonly source policy with `--phase independent_review`.
+
+On a registration retry, an unacknowledged task link can be recovered from
+its original durable outbox intent if the request, item, task, lifecycle
+event and actor agree. An absent link intent or missing original START/END
+stays unmeasured.
+
 Use an explicit operation boundary START and confirm its durable ACK before
 business entry. `runtime boundary run ... -- PROGRAM ARGS` executes a program
 only after the current actor START is acknowledged; it records the real result
