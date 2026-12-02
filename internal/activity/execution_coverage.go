@@ -261,49 +261,75 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 // Concurrent claims on the same actor's time cannot be exclusively attributed
 // to either task. Keep the original operation evidence visible in both views.
 func overlappingTaskOperations(rows []runtimeobs.OperationBoundary, task string) map[operationIdentity]bool {
-	type endpoints struct {
+	type span struct {
 		start, end *runtimeobs.OperationBoundary
-		ambiguous  bool
+	}
+	type operation struct {
+		starts []*runtimeobs.OperationBoundary
+		end    *runtimeobs.OperationBoundary
+		ends   int
+	}
+	type boundaryIdentity struct {
+		operationIdentity
+		id string
 	}
 	type actor struct{ provider, native, attempt string }
-	pairs := map[operationIdentity]endpoints{}
+	operations := map[operationIdentity]*operation{}
+	for _, b := range rows {
+		if b.Kind == "start" && b.MeasurementScope == "task" {
+			operations[operationKey(b)] = nil
+		}
+	}
+	if len(operations) == 0 {
+		return nil
+	}
+	seen := map[boundaryIdentity]bool{}
 	for i := range rows {
 		b := &rows[i]
-		if b.MeasurementScope != "task" || len(b.TaskIDs) != 1 {
+		if b.Kind != "start" && b.Kind != "end" {
 			continue
 		}
 		key := operationKey(*b)
-		pair := pairs[key]
-		var prior *runtimeobs.OperationBoundary
-		switch b.Kind {
-		case "start":
-			prior = pair.start
-			if prior == nil || b.ObservedAt.Before(prior.ObservedAt) {
-				pair.start = b
-			}
-		case "end":
-			prior, pair.end = pair.end, b
-		default:
+		op, relevant := operations[key]
+		if !relevant {
 			continue
 		}
-		pair.ambiguous = pair.ambiguous || (prior != nil && prior.ID != b.ID)
-		pairs[key] = pair
+		id := boundaryIdentity{key, b.ID}
+		if b.ID != "" && seen[id] {
+			continue
+		}
+		seen[id] = true
+		if op == nil {
+			op = &operation{}
+			operations[key] = op
+		}
+		if b.Kind == "start" {
+			op.starts = append(op.starts, b)
+		} else {
+			op.end = b
+			op.ends++
+		}
 	}
-	grouped := map[actor][]endpoints{}
-	for k, pair := range pairs {
-		if pair.start == nil || pair.start.Source != "current_native_boundary" || pair.start.ThreadID == "" {
-			continue
+	grouped := map[actor][]span{}
+	for k, op := range operations {
+		for _, start := range op.starts {
+			if start.MeasurementScope != "task" || len(start.TaskIDs) != 1 ||
+				start.Source != "current_native_boundary" || start.ThreadID == "" {
+				continue
+			}
+			// A collision leaves each eligible START open from its own
+			// timestamp. An END cannot disambiguate multiple starts.
+			var end *runtimeobs.OperationBoundary
+			if len(op.starts) == 1 && op.ends == 1 && !op.end.ObservedAt.Before(start.ObservedAt) &&
+				operationMeasurement(*start, *op.end, runtimeobs.OperationBoundary{}, start.TaskIDs) == "task" {
+				if op.end.ObservedAt.Equal(start.ObservedAt) {
+					continue
+				}
+				end = op.end
+			}
+			a := actor{k.provider, k.native, k.attempt}
+			grouped[a] = append(grouped[a], span{start, end})
 		}
-		// A missing or unverified END supplies no bound on possible overlap.
-		// It never contributes measured time or changes the displayed endpoint.
-		if pair.ambiguous || pair.end == nil || pair.end.ObservedAt.Before(pair.start.ObservedAt) ||
-			operationMeasurement(*pair.start, *pair.end, runtimeobs.OperationBoundary{}, pair.start.TaskIDs) != "task" {
-			pair.end = nil
-		} else if pair.end.ObservedAt.Equal(pair.start.ObservedAt) {
-			continue
-		}
-		a := actor{k.provider, k.native, k.attempt}
-		grouped[a] = append(grouped[a], pair)
 	}
 	out := map[operationIdentity]bool{}
 	for _, spans := range grouped {

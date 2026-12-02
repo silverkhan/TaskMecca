@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -114,6 +115,80 @@ func TestMeasuredOperationWithUnboundedOtherTask(t *testing.T) {
 			for _, item := range other.Items {
 				if item.ID == open.ID && (item.End != nil || item.Category != "open_start" || item.MeasurementScope != "") {
 					t.Fatalf("open endpoint must remain unmeasured: %+v", item)
+				}
+			}
+		})
+	}
+}
+
+func TestMeasuredOperationCollisionPreservesEachTaskStart(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	boundary := func(operation, key, kind, task string, sec int) runtimeobs.OperationBoundary {
+		b, err := runtimeobs.PrepareOperationBoundary(runtimeobs.OperationBoundary{
+			OperationID: operation, Key: key, Kind: kind, TaskIDs: []string{task}, Provider: "codex",
+			NativeID: "registrar", ThreadID: "thread", AttemptID: "attempt", Role: "registrar",
+			Source: "current_native_boundary", MeasurementScope: "task", Evidence: "operation fixture",
+		}, now.Add(time.Duration(sec)*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	first := boundary("collision", "start-first", "start", "A-1", 0)
+	later := boundary("collision", "start-later", "start", "A-2", 4)
+	before := boundary("before", "start", "start", "A-1", 1)
+	beforeEnd := boundary("before", "end", "end", "A-1", 4)
+	after := boundary("after", "start", "start", "A-1", 5)
+	afterEnd := boundary("after", "end", "end", "A-1", 7)
+	other := boundary("other", "start", "start", "A-2", 0)
+	otherEnd := boundary("other", "end", "end", "A-2", 1)
+	for _, tc := range []struct {
+		name string
+		ends []runtimeobs.OperationBoundary
+	}{
+		{name: "missing END"},
+		{name: "mismatched END", ends: []runtimeobs.OperationBoundary{boundary("collision", "end", "end", "A-3", 6)}},
+		{name: "one matching END", ends: []runtimeobs.OperationBoundary{boundary("collision", "end", "end", "A-2", 6)}},
+		{name: "multiple ENDs", ends: []runtimeobs.OperationBoundary{
+			boundary("collision", "end-first", "end", "A-1", 6),
+			boundary("collision", "end-later", "end", "A-2", 8),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := append([]runtimeobs.OperationBoundary{first, later, later, before, beforeEnd, after, afterEnd, other, otherEnd}, tc.ends...)
+			for _, reverse := range []bool{false, true} {
+				if reverse {
+					slices.Reverse(rows)
+				}
+				for _, want := range []struct {
+					start, end runtimeobs.OperationBoundary
+					conflict   bool
+				}{{before, beforeEnd, false}, {after, afterEnd, true}, {other, otherEnd, true}} {
+					detail := BuildExecutionCoverage(want.start.TaskIDs[0], rows, Workflow{}, nil)
+					var got *ExecutionCoverageItem
+					for i := range detail.Items {
+						if detail.Items[i].ID == want.start.ID {
+							got = &detail.Items[i]
+							break
+						}
+					}
+					if got == nil || !got.Start.Equal(want.start.ObservedAt) || got.End == nil || !got.End.Equal(want.end.ObservedAt) ||
+						(got.MeasurementScope == "task") == want.conflict || (got.MeasurementIssue == "cross_task_overlap") != want.conflict {
+						t.Fatalf("reverse=%t %s: incorrect bounds or attribution: %+v", reverse, want.start.OperationID, got)
+					}
+				}
+				detail := BuildExecutionCoverage("A-2", rows, Workflow{}, nil)
+				count := 0
+				for _, item := range detail.Items {
+					if item.ID == later.ID {
+						count++
+						if item.Boundary == nil || !reflect.DeepEqual(*item.Boundary, later) || item.End != nil || item.MeasurementScope != "" {
+							t.Fatalf("colliding raw START was changed or measured: %+v", item)
+						}
+					}
+				}
+				if count != 1 {
+					t.Fatalf("colliding raw START counted %d times", count)
 				}
 			}
 		})
