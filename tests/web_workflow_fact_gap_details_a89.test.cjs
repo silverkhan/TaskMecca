@@ -14,7 +14,7 @@ test('facts and global/row gaps use common accessible selectable anchors, never 
  assert.match(html,/<button[^>]*class="workflow-fact-point"[^>]*data-workflow-marker=/);
  assert.match(html,/<button[^>]*class="workflow-gap-paint[^>]*data-workflow-marker=/);
  assert.doesNotMatch(html,/class="workflow-(?:fact-point|gap-paint)[^>]*role="img"/);
- assert.match(html,/data-workflow-marker-options="global"/);assert.match(html,/data-workflow-marker-options="controller"/);
+ assert.match(html,/data-workflow-marker-options="global"/);assert.doesNotMatch(html,/data-workflow-marker-options="controller"/);
  assert.match(html,lang==='ko'?/표식 선택/:/Select marker/);assert.match(html,/future&lt;fact&gt;/);assert.doesNotMatch(html,/<script>fixture/);
  assert.equal(JSON.stringify(p),before,'rendering leaves original events, periods, and durations unchanged');
  }

@@ -4,7 +4,7 @@ const source=fs.readFileSync(path.join(__dirname,'../goassets/template/_task_mec
 const fixture=require('./fixtures/workflow/gap-description-a100.json');
 function load(language='ko'){
  const c=vm.createContext({URLSearchParams,AbortController,fetch(){throw Error('network forbidden')},location:{search:''},navigator:{language},history:{pushState(){}},queueMicrotask,setTimeout:()=>1,clearTimeout,document:{querySelector:()=>null,addEventListener(){}},localStorage:{getItem:()=>null,setItem(){},removeItem(){}}});
- vm.runInContext(cut+'\nglobalThis.a100={state,activityMetricsBody,workflowActivityLayout,workflowFloatingContent,workflowExplanationOrigin,workflowBrief,workflowRowSummary,workflowIntervalType,workflowFactLaneLayout:typeof workflowFactLaneLayout==="function"?workflowFactLaneLayout:null,workflowPackFactRail:typeof workflowPackFactRail==="function"?workflowPackFactRail:null};',c);c.a100.state.language=language;return c.a100;
+ vm.runInContext(cut+'\nglobalThis.a100={state,activityMetricsBody,workflowActivityLayout,workflowFloatingContent,workflowExplanationOrigin,workflowBrief,workflowRowSummary,workflowIntervalType,workflowPointGroups};',c);c.a100.state.language=language;return c.a100;
 }
 test('A100 actual renderer includes open, execution-only, operation and unreported intervals in KO/EN',()=>{
  for(const language of ['ko','en']){const a=load(language),p=structuredClone(fixture),before=JSON.stringify(p),r=p.workflow.rows[0],layout=a.workflowActivityLayout(r,p.workflow.axis.end,true);assert.equal(layout.entries.length,5);assert.ok(layout.lanes>=2);
@@ -30,7 +30,7 @@ test('A100 own interval explanation, exact marker reason, origins and session su
   assert.match(a.workflowExplanationOrigin({explanation:'old'},ko),ko?/출처 미확인/:/origin unknown/);
   assert.match(a.workflowExplanationOrigin({explanation:'구현',explanation_origin:'written'},ko),ko?/작성된/:/Written/);
   const row=a.workflowFloatingContent(r,null,null,ko);assert.match(row,ko?/이 세션의 기록 현황/:/This session’s recorded scope/);assert.match(row,/등록 operation 확인/);
-  const empty=a.workflowRowSummary({...r,intervals:[]},ko);assert.match(empty,ko?/관측 사건/:/Observed facts/);assert.doesNotMatch(empty,/Work description not recorded|모든 작업설명/);
+  const empty=a.workflowRowSummary({...r,intervals:[]},ko);assert.match(empty,ko?/관측 사건/:/observed facts/);assert.doesNotMatch(empty,/Work description not recorded|모든 작업설명/);
   const marker=a.workflowFloatingContent(r,null,{kind:'gap',value:{status:'collection_failed',reason:'exact write denied',start:r.intervals[0].start,end:r.intervals[0].end,evidence:[]}},ko);assert.match(marker,/exact write denied/);assert.doesNotMatch(marker,/실제 구현 설명/);
  }
 });
@@ -207,19 +207,21 @@ test('A100 overlapping sources stay reachable from row evidence with one paint',
  assert.match(html,/data-workflow-fact=/);
  assert.equal(JSON.stringify(p),before);
 });
-test('A100 coincident fact centers preserve exact time and select their own fact in separate vertical lanes',()=>{
+test('A100 coincident fact centers retain their source time and share one hit target',()=>{
  for(const language of ['ko','en']){
-  const a=load(language),p=structuredClone(fixture),before=JSON.stringify(p),html=a.activityMetricsBody(p,'A100-FACT-PACK');let checked=0;
-  for(const rail of html.matchAll(/class="workflow-fact-rail"[^>]*style="top:([0-9.]+)px;height:([0-9.]+)px"[^>]*>([\s\S]*?)<\/div>/g)){
-   const boxes=[...rail[3].matchAll(/data-workflow-fact="([^"]+)"[^>]*style="left:([-0-9.]+)%;?([^"]*)"/g)].map(m=>({id:m[1],left:Number(m[2]),top:Number(m[3].match(/top:([-0-9.]+)px/)?.[1]??10)}));
-   for(const b of boxes){const own=boxes.filter(v=>Math.abs(v.left-b.left)*1.6<13.5&&Math.abs(v.top-b.top)<13.5);assert.deepEqual(own.map(v=>v.id),[b.id],'actual renderer same-time fact centers must not share a hit area');checked++;}
-   if(boxes.length===1)assert.equal(Number(rail[2]),28,'no collision keeps baseline rail');
-   if(boxes.length===2){assert.equal(boxes[0].left,boxes[1].left,'horizontal timestamp is never offset');assert.equal(Number(rail[2]),56);}
-  }
-  assert.equal(checked,5);assert.equal(JSON.stringify(p),before);
-  const points=[{x:100},{x:100},{x:112},{x:200}],raw=JSON.stringify(points),layout=a.workflowFactLaneLayout(points);assert.deepEqual(Array.from(layout.lanes),[0,1,2,0]);assert.equal(layout.count,3);assert.equal(JSON.stringify(points),raw);
-  const nodes=points.map((p,i)=>({style:{left:i+'%'},dataset:{},getAttribute:()=>null,getBoundingClientRect:()=>({x:p.x-3.5,width:7})})),track={style:{}},rail={style:{top:'0px',height:'28px'},querySelectorAll:()=>nodes,closest:()=>track};
-  a.workflowPackFactRail(rail);assert.deepEqual(nodes.map(n=>n.style.top),['10px','38px','66px','10px']);assert.equal(rail.style.height,'84px');assert.equal(track.style.height,'84px');assert.deepEqual(nodes.map(n=>n.style.left),['0%','1%','2%','3%']);
-  points.forEach((p,i)=>p.x=i*40);a.workflowPackFactRail(rail);assert.equal(rail.style.height,'28px','resize/zoom can return to baseline');assert.equal(track.style.height,'28px');
+  const a=load(language),p=structuredClone(fixture),before=JSON.stringify(p),html=a.activityMetricsBody(p,'A100-FACT-PACK');
+  const pins=[...html.matchAll(/data-workflow-fact="([^"]+)"[^>]*data-workflow-point-time="([^"]+)"/g)];
+  assert.equal(pins.length,5);
+  assert.ok(new Set(pins.map(pin=>pin[2])).size<pins.length,'the fixture contains coincident raw times');
+  assert.doesNotMatch(html,/data-workflow-fact-lane/);
+  assert.equal(JSON.stringify(p),before);
+  const points=[{time:100},{time:100},{time:112},{time:200}],raw=JSON.stringify(points);
+  const sizes=(left,span,width)=>Array.from(a.workflowPointGroups(points,left,span,width,28),group=>group.length);
+  assert.deepEqual(sizes(0,300,300),[3,1]);
+  assert.deepEqual(sizes(0,300,699),[3,1]);
+  assert.deepEqual(sizes(0,300,700),[2,1,1]);
+  assert.deepEqual(sizes(110,100,300),[1,1]);
+  assert.deepEqual(sizes(0,300,1000),[2,1,1]);
+  assert.equal(JSON.stringify(points),raw);
  }
 });

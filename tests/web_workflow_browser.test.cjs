@@ -103,3 +103,215 @@ test('workflow real browser preserves full periods, grouped intervals, role mean
   report.passed=true;
  }finally{if(ctx)await ctx.close();await browser.close();await server.close();report.cleanup={browserClosed:true,fixtureClosed:true};if(out)fs.writeFileSync(path.join(out,'browser-contract.json'),JSON.stringify(report,null,2)+'\n');}
 });
+
+test('compact event pins preserve native input and evidence across widths, filters and refresh',{skip:!modulePath,timeout:120000},async()=>{
+ const {chromium}=require(modulePath),server=await fixture.start(path.resolve(process.env.WORKFLOW_WEB_ROOT||'goassets/template/_task_mecca/framework/web'));
+ let browser;
+ try{
+  browser=await chromium.launch({headless:true,executablePath:process.env.CHROME_EXECUTABLE});
+  const evidenceDir=process.env.WORKFLOW_EVIDENCE_DIR;
+  const origin=Date.parse('2026-11-05T00:00:00Z'),at=ms=>new Date(origin+ms).toISOString();
+  const fact=(id,ms,round=0)=>({id,kind:'handoff_prepared',source:'fixture',at:at(ms),round,reason:'Exact '+id});
+  const data=fixture.payload(),wf=data.workflow,base=wf.rows[0];
+  const bar=(id,ms,length)=>({id,kind:'activity',type:'implementation',round:0,start:at(ms),end:at(ms+length),duration_ms:length,measured:true});
+  const facts=[fact('left',0),fact('same-a',2000),fact('same-b',2000),fact('near',3100),fact('bar-pin',5000),fact('correction',6200,1),fact('right',10000)];
+  const main={...base,id:'pins',rounds:[{round:0},{round:1}],intervals:[bar('short',5000,1),bar('nearby-short',5240,1),bar('zero',8200,0)],role_facts:[...facts,facts[1]],gaps:[],observed_activity_ms:2};
+  const empty={...base,id:'empty',intervals:[],role_facts:[],gaps:[],observed_activity_ms:null};
+  const dense={...empty,id:'dense',role_facts:Array.from({length:480},(_,i)=>fact('dense-'+i,20*i))};
+  Object.assign(wf,{axis:{...wf.axis,start:at(0),end:at(10000),elapsed_ms:10000,open:false},rows:[main,empty,dense],rounds:[{round:0},{round:1}]});
+  const original=JSON.stringify(wf);
+  const errors=[];
+  for(const language of ['ko','en'])for(const theme of ['light','dark']){
+   const ctx=await browser.newContext({viewport:{width:390,height:844},hasTouch:true,deviceScaleFactor:1});
+   try{
+    await ctx.route('**/*',route=>route.request().url().startsWith(server.origin+'/')?route.continue():route.abort());
+    await ctx.addInitScript(({language,theme})=>{
+     window.EventSource=class{addEventListener(){}close(){}};
+     window.setInterval=()=>0;
+     localStorage.setItem('task-mecca-language',language);
+     localStorage.setItem('task-mecca-theme',theme);
+    },{language,theme});
+    const page=await ctx.newPage();
+    page.on('pageerror',error=>errors.push(error.message));
+    await page.goto(server.origin+'/?project='+encodeURIComponent(fixture.project));
+    await page.waitForFunction(()=>typeof workflowMetricsBody==='function'&&typeof render==='function');
+    const mount=async(payload,archived=null)=>{
+     server.state.data=payload;
+     const task=fixture.task(payload);
+     if(archived)Object.assign(task,{id:archived.id,location:archived.location,state:archived.state,archive_month:archived.archive_month});
+     await page.evaluate(({data,task,project,backlog,language,theme})=>{
+      Object.assign(state,{project,backlog,view:'backlog',detail:task.id,detailTask:task,raw:false,loadError:'',language,sidebarMode:'expanded',
+       snapshot:{all_items:{[task.id]:task},counts:{all:1,done:1},access:{status:'full'},workload:{agents:[]},attention:[]},
+       listData:{items:[task],counts:{all:1,done:1}},hub:{projects:[]}});
+      activityDetailViews.clear();activityDetailCache.set(activityDetailKey(task.id,project),data);
+      applyPalette('mecca');applyTheme(theme);render();
+     },{data:payload,task,project:fixture.project,backlog:fixture.backlog,language,theme});
+     await page.locator('#workflowTimelineViewport').scrollIntoViewIfNeeded();
+    };
+    const viewport=page.locator('#workflowTimelineViewport'),dialog=page.locator('.workflow-floating.is-pinned');
+    const row=page.locator('[data-workflow-row="pins"]'),pins=row.locator('.workflow-fact-point:visible');
+    const cluster=row.locator('.workflow-fact-cluster').first();
+    const selectedEvidence=async()=>{
+     const evidence=dialog.locator('#workflowIntervalEvidence pre');
+     assert.equal(await evidence.count(),1,JSON.stringify({errors,selection:await page.evaluate(()=>activityDetailPrefs(state.detail,state.project).selection)}));
+     return JSON.parse(await evidence.textContent());
+    };
+    const heights=()=>viewport.locator('.workflow-agent-row').evaluateAll(rows=>rows.map(row=>row.getBoundingClientRect().height));
+    const scrollChart=()=>viewport.evaluate(el=>scrollTo(0,el.getBoundingClientRect().top+scrollY-150));
+    const tapAtCenter=async locator=>{
+     const box=await locator.boundingBox();assert.ok(box);
+     await page.touchscreen.tap(box.x+box.width/2,box.y+box.height/2);
+    };
+    await mount(data);
+    await scrollChart();
+    assert.deepEqual(await heights(),[49,49,49]);
+    assert.equal(await viewport.locator('[data-workflow-marker-options]').count(),0);
+    assert.equal(await row.locator('[data-workflow-fact="same-a"]').count(),1,'one pin source per piece of evidence');
+    assert.equal(await cluster.textContent(),'3');
+    assert.equal(await viewport.locator('[data-workflow-row="dense"] .workflow-fact-cluster').textContent(),'480');
+    const pointGeometry=await pins.evaluateAll(nodes=>nodes.map(node=>{
+     const rect=node.getBoundingClientRect(),plot=node.closest('.workflow-agent-plot').getBoundingClientRect();
+     return {left:Math.round(rect.left+rect.width/2-plot.left),width:Math.round(plot.width),hit:rect.width,height:rect.height};
+    }));
+    assert.ok(pointGeometry.some(p=>p.left===0));
+    assert.ok(pointGeometry.some(p=>p.left===p.width));
+    assert.ok(pointGeometry.every(p=>p.hit===28&&p.height===26));
+    await tapAtCenter(cluster);
+    await dialog.waitFor();
+    assert.equal(await dialog.locator('[data-workflow-event-button]').count(),3);
+    assert.deepEqual(await dialog.locator('time').allTextContents(),[at(2000),at(2000),at(3100)]);
+    await dialog.locator('[data-workflow-event-button]').nth(1).tap();
+    assert.deepEqual((await selectedEvidence()).fact,facts[2]);
+    if(evidenceDir){
+     fs.mkdirSync(evidenceDir,{recursive:true});
+     await page.screenshot({path:path.join(evidenceDir,'compact-pins-'+language+'-'+theme+'-390-detail.png')});
+    }
+    const refresh=page.waitForResponse(response=>response.url().includes('/api/activity'));
+    await page.locator('#activityDetailRefresh').click();
+    await refresh;
+    await page.waitForFunction(()=>!activityDetailPending.size);
+    await scrollChart();
+    assert.deepEqual((await selectedEvidence()).fact,facts[2]);
+    await page.keyboard.press('Escape');
+    assert.equal(await cluster.evaluate(node=>node===document.activeElement),true);
+    if(evidenceDir)await page.screenshot({path:path.join(evidenceDir,'compact-pins-'+language+'-'+theme+'-390.png')});
+    await page.setViewportSize({width:1440,height:1000});
+    await page.waitForFunction(()=>document.querySelector('[data-workflow-row="pins"] .workflow-fact-cluster')?.textContent==='2');
+    assert.equal(await row.locator('[data-workflow-fact="near"]').isVisible(),true);
+    await cluster.focus();
+    await page.keyboard.press('Enter');
+    const member=dialog.locator('[data-workflow-event-button]').nth(1);
+    await member.focus();
+    await page.keyboard.press('Enter');
+    assert.deepEqual((await selectedEvidence()).fact,facts[2]);
+    await page.setViewportSize({width:390,height:844});
+    await page.waitForFunction(()=>document.querySelector('[data-workflow-row="pins"] .workflow-fact-cluster')?.textContent==='3');
+    assert.deepEqual((await selectedEvidence()).fact,facts[2]);
+    await page.keyboard.press('Escape');
+    assert.equal(await cluster.evaluate(node=>node===document.activeElement),true);
+    await scrollChart();
+    const short=row.locator('[data-workflow-interval]').filter({has:page.locator('span')}).first();
+    const shortBox=await short.boundingBox();
+    assert.equal(shortBox.width,3);
+    await tapAtCenter(short);
+    await dialog.locator('.workflow-touch-choices').waitFor();
+    const choices=dialog.locator('.workflow-touch-choices button');
+    assert.ok(await choices.count()>=2);
+    await choices.filter({hasText:at(5000)}).tap();
+    assert.deepEqual((await selectedEvidence()).interval,main.intervals[0]);
+    await page.keyboard.press('Escape');
+    await row.locator('.workflow-row-label').focus();
+    await page.keyboard.press('Enter');
+    const records=dialog.locator('[data-workflow-record]');
+    assert.equal(await records.count(),10);
+    assert.equal(await records.filter({has:page.locator('summary time')}).count(),10);
+    assert.equal(await records.locator('summary > time:first-of-type').count(),10);
+    assert.deepEqual(await records.locator('summary > time:first-of-type').allTextContents(),
+     [...facts.map(f=>f.at),...main.intervals.map(i=>i.start)].sort());
+    await page.keyboard.press('Escape');
+    const barPin=row.locator('.workflow-fact-cluster').last();
+    await barPin.focus();
+    await page.keyboard.press('Enter');
+    await dialog.locator('[data-workflow-event-button]').first().focus();
+    await page.keyboard.press('Enter');
+    assert.deepEqual((await selectedEvidence()).fact,facts[4]);
+    const zoom=page.locator('#workflowZoomIn');
+    await zoom.focus();
+    await page.keyboard.press('Space');
+    assert.equal(await row.locator('[data-workflow-fact="left"]').isVisible(),false);
+    assert.equal(await row.locator('[data-workflow-fact="right"]').isVisible(),false);
+    assert.equal(await row.locator('[data-workflow-fact="bar-pin"]').isVisible(),true);
+    assert.deepEqual((await selectedEvidence()).fact,facts[4]);
+    assert.deepEqual(await heights(),[49,49,49]);
+    const pan=page.locator('[data-workflow-pan="left"]');
+    await pan.focus();
+    await page.keyboard.press('Space');
+    assert.equal(await page.locator('.workflow-timeline-canvas').getAttribute('data-view-start'),String(origin));
+    assert.deepEqual((await selectedEvidence()).fact,facts[4]);
+    await page.keyboard.press('Escape');
+    assert.equal(await row.locator('[data-workflow-fact="bar-pin"]').evaluate(node=>node===document.activeElement),true);
+    await page.locator('#workflowFit').click();
+    const round=page.locator('#activityDetailRound');
+    await round.evaluate(select=>{select.value='1';select.dispatchEvent(new Event('change',{bubbles:true}));});
+    assert.equal(await row.locator('.workflow-fact-point:visible').count(),1);
+    assert.equal(await row.locator('[data-workflow-fact="correction"]').isVisible(),true);
+    assert.equal(await page.evaluate(()=>JSON.stringify(activityDetailCache.get(activityDetailKey(state.detail,state.project)).workflow)),original);
+    await page.setViewportSize({width:1440,height:1000});
+    await mount(data);
+    if(evidenceDir)await page.screenshot({path:path.join(evidenceDir,'compact-pins-'+language+'-'+theme+'-desktop.png')});
+    const replayDir=process.env.WORKFLOW_A107_REPLAY_DIR;
+    if(replayDir&&language==='en'&&theme==='light'){
+     const load=id=>JSON.parse(fs.readFileSync(path.join(replayDir,id+'.activity.json'),'utf8'));
+     const a105=load('A-105'),source=a105.workflow.rows.find(row=>row.role==='registrar'&&row.role_facts?.length===3);
+     assert.equal(source.gaps.length,2);
+     await mount(a105);
+     const registrarLabel=page.locator('[data-workflow-row-select='+JSON.stringify(source.id)+']');
+     await registrarLabel.scrollIntoViewIfNeeded();
+     await registrarLabel.focus();
+     await page.keyboard.press('Enter');
+     assert.equal(await dialog.locator('[data-workflow-record-kind="fact"]').count(),3,JSON.stringify({errors,active:await page.evaluate(()=>document.activeElement.outerHTML.slice(0,220)),selection:await page.evaluate(()=>activityDetailPrefs(state.detail,state.project).selection?.key)}));
+     assert.equal(await dialog.locator('[data-workflow-record-kind="gap"]').count(),2);
+     assert.equal(await dialog.locator('[data-workflow-record-kind="interval"]').count(),0);
+     assert.deepEqual(await dialog.locator('[data-workflow-record-kind="fact"] time').allTextContents(),source.role_facts.map(fact=>fact.at));
+     if(evidenceDir)await page.screenshot({path:path.join(evidenceDir,'compact-pins-a105-registrar.png')});
+     await page.keyboard.press('Escape');
+     const firstFact=page.locator('[data-workflow-row='+JSON.stringify(source.id)+'] .workflow-fact-point:visible').first();
+     await firstFact.focus();
+     await page.keyboard.press('Enter');
+     const firstEvent=dialog.locator('[data-workflow-event-button]').first();
+     if(await firstEvent.count()){await firstEvent.focus();await page.keyboard.press('Enter');}
+     assert.deepEqual((await selectedEvidence()).fact,source.role_facts[0]);
+     await page.keyboard.press('Escape');
+     for(const task of ['B-4','B-6']){
+      const replay=load(task),archived=JSON.parse(fs.readFileSync(path.join(replayDir,task+'.task.json'),'utf8'));
+      assert.equal(archived.location,'archive');
+      assert.equal(replay.workflow.axis.open,false);
+      await mount(replay,archived);
+      const recorded=replay.workflow.rows.find(row=>row.role==='registrar'&&row.role_facts?.length);
+      const rowLabel=page.locator('[data-workflow-row-select='+JSON.stringify(recorded.id)+']');
+      await rowLabel.focus();
+      await page.keyboard.press('Enter');
+      assert.deepEqual(await dialog.locator('[data-workflow-record-kind="fact"] time').allTextContents(),recorded.role_facts.map(fact=>fact.at));
+      if(evidenceDir&&task==='B-4')await page.screenshot({path:path.join(evidenceDir,'compact-pins-b4-archive.png')});
+      await page.keyboard.press('Escape');
+      if(task==='B-6'){
+       const worker=replay.workflow.rows.find(row=>row.intervals?.some(i=>i.measured&&i.duration_ms===61597));
+       const interval=worker.intervals.find(interval=>interval.measured&&interval.duration_ms===61597);
+       const measured=page.locator('[data-workflow-interval]').filter({hasText:/Requirements/}).first();
+       await measured.focus();
+       await page.keyboard.press('Enter');
+       assert.deepEqual((await selectedEvidence()).interval,interval);
+       if(evidenceDir){
+        const exact=dialog.locator('#workflowIntervalEvidence > summary');
+        await exact.focus();await page.keyboard.press('Enter');
+        await page.screenshot({path:path.join(evidenceDir,'compact-pins-b6-61597ms.png')});
+       }
+       await page.keyboard.press('Escape');
+      }
+     }
+    }
+   }finally{await ctx.close();}
+  }
+  assert.deepEqual(errors,[]);
+ }finally{if(browser)await browser.close();await server.close();}
+});

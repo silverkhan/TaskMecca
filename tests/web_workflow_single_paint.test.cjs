@@ -8,7 +8,9 @@ const {performance}=require('node:perf_hooks');
 const appPath='goassets/template/_task_mecca/framework/web/app.js';
 function loadPaint(source){
  const time=source.slice(source.indexOf('function workflowTimeNS('),source.indexOf('function workflowIntervalBounds('));
- const paint=source.slice(source.indexOf('function workflowSinglePaint('),source.indexOf('function workflowFactLaneLayout('));
+ const start=source.indexOf('function workflowSinglePaint(');
+ const end=source.indexOf('\nfunction ',start+1);
+ const paint=source.slice(start,end);
  return vm.runInNewContext(time+paint+'\n({workflowTimeNS,workflowSinglePaint})');
 }
 const {workflowTimeNS,workflowSinglePaint}=loadPaint(fs.readFileSync(appPath,'utf8'));
