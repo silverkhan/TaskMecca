@@ -6857,7 +6857,11 @@ function workflowFloatingView(root,viewport,wf,pref,ko){
       if(marker)surface.querySelector('#workflowIntervalEvidence pre').textContent=JSON.stringify({role:row?.role||null,agent_id:row?.agent_id||null,display_name:row?.display_name||null,round:row?.round??null,[marker.kind]:marker.value},null,2);
       if(peers.length>1){
         const list=document.createElement('details');list.className='workflow-included-events';list.open=reading?.includedOpen??Boolean(interval&&node.getBoundingClientRect().width<7);
-        list.innerHTML='<summary>'+esc(workflowText(ko,'포함 이벤트','Included events'))+' ('+peers.length+')</summary><div class="workflow-member-list">'+peers.map(i=>'<button type="button" class="workflow-member" data-workflow-member="'+esc(workflowIntervalKey(row,i))+'" aria-pressed="'+(i===interval)+'">'+esc(workflowIntervalType(i,ko)+' · '+(i.measured?activityDisplayDuration(i.duration_ms,ko):workflowText(ko,'미측정','Unmeasured')))+'<small>'+esc(activityEventTime(i.start,ko))+'</small></button>').join('')+'</div>';
+        const memberButtons=peers.map(i=>{
+          const key=workflowIntervalKey(row,i),selected=key===node.dataset.workflowEntry;
+          return '<button type="button" class="workflow-member" data-workflow-member="'+esc(key)+'" aria-pressed="'+selected+'">'+esc(workflowIntervalType(i,ko)+' · '+(i.measured?activityDisplayDuration(i.duration_ms,ko):workflowText(ko,'미측정','Unmeasured')))+'<small>'+esc(activityEventTime(i.start,ko))+'</small></button>';
+        }).join('');
+        list.innerHTML='<summary>'+esc(workflowText(ko,'포함 이벤트','Included events'))+' ('+peers.length+')</summary><div class="workflow-member-list">'+memberButtons+'</div>';
         surface.insertBefore(list,surface.querySelector('#workflowIntervalEvidence'));
         list.querySelectorAll('[data-workflow-member]').forEach(button=>button.addEventListener('click',e=>{const target=visibleMembers(node).get(button.dataset.workflowMember);if(target)show(target,true,e.detail===0,{open:false,includedOpen:true,scrollTop:surface.scrollTop,focus:'member:'+button.dataset.workflowMember,selection:null});},options));
         list.addEventListener('toggle',queuePlace,options);

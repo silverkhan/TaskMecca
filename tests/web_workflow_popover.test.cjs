@@ -186,3 +186,65 @@ test('four scoped A61 review corrections retain identical-source reading state a
   assert.deepEqual(report.errors,[]);report.passed=true;
  }finally{if(browser)await browser.close();await server.close();const portRefused=await new Promise(resolve=>{const s=net.connect(Number(new URL(server.origin).port),'127.0.0.1');s.once('connect',()=>{s.destroy();resolve(false)});s.once('error',e=>resolve(e.code==='ECONNREFUSED'))});report.cleanup={browserClosed:!!browser&&!browser.isConnected(),fixtureClosed:true,portRefused};fs.writeFileSync(path.join(out,'correction02-contract.json'),JSON.stringify(report,null,2)+'\n');}
 });
+
+test('included events retain one pressed member across projected intervals and refresh',{skip:!runtime,timeout:30000},async()=>{
+ const data=fixture.payload(),wf=data.workflow,row=wf.rows[0];
+ const at=ms=>new Date(Date.parse(wf.axis.start)+ms).toISOString();
+ wf.axis.end=at(12000);
+ row.rounds=[{round:0},{round:null}];
+ const original=row.intervals[0];
+ row.intervals=[
+  {...original,id:'split-build',type:'build_check',round:0,round_status:'multiple',start:at(1000),end:at(5000),duration_ms:4000,round_spans:[
+   {start:at(1000),end:at(4000),round:0,duration_ms:3000},
+   {start:at(4000),end:at(5000),round:null,duration_ms:1000}
+  ]},
+  {...original,id:'targeted-test',type:'targeted_test',round:null,round_status:'unclassified',start:at(4000),end:at(8023),duration_ms:4023}
+ ];
+ const server=await fixture.start(path.resolve('goassets/template/_task_mecca/framework/web'));
+ let browser;
+ try{
+  browser=await require(runtime).chromium.launch({headless:true,executablePath:process.env.CHROME_EXECUTABLE});
+  server.state.data=data;
+  const page=await browser.newPage({viewport:{width:1440,height:1000}});
+  await page.route('**/*',r=>r.request().url().startsWith(server.origin+'/')?r.continue():r.abort());
+  await page.goto(server.origin+'/?project='+encodeURIComponent(fixture.project));
+  await page.evaluate(({data,task,project,backlog})=>{
+   Object.assign(state,{project,backlog,view:'backlog',detail:task.id,detailTask:task,raw:false,loadError:'',language:'en',
+    snapshot:{all_items:{[task.id]:task},counts:{all:1,done:1},access:{status:'full'},workload:{agents:[]},attention:[]},
+    listData:{items:[task],counts:{all:1,done:1}},hub:{projects:[]}});
+   activityDetailViews.clear();
+   activityDetailPrefs(task.id,project).round='unknown';
+   activityDetailCache.set(activityDetailKey(task.id,project),data);
+   render();
+  },{data,task:fixture.task(data),project:fixture.project,backlog:fixture.backlog});
+  const build=page.locator('[data-workflow-entry*="split-build"]').first();
+  const popup=page.locator('.workflow-floating.is-pinned');
+  const member=id=>popup.locator('[data-workflow-member*="'+id+'"]');
+  const verify=async(id,duration)=>{
+   const selected=popup.locator('.workflow-member[aria-pressed="true"]');
+   assert.equal(await selected.count(),1);
+   const key=await member(id).getAttribute('data-workflow-member');
+   assert.equal(await selected.getAttribute('data-workflow-member'),key);
+   assert.equal(await page.locator('[data-workflow-entry].is-selected').getAttribute('data-workflow-entry'),key);
+   assert.notEqual(await selected.evaluate(el=>getComputedStyle(el).backgroundColor),'rgba(0, 0, 0, 0)');
+   const raw=JSON.parse(await popup.locator('#workflowIntervalEvidence pre').textContent()).interval;
+   assert.equal(raw.id,id);
+   assert.equal(raw.duration_ms,duration);
+  };
+  await build.click();
+  await popup.locator('.workflow-included-events').evaluate(el=>{el.open=true;});
+  await verify('split-build',1000);
+  await member('targeted-test').press('Enter');
+  await verify('targeted-test',4023);
+  assert.equal(await member('targeted-test').evaluate(el=>el===document.activeElement),true);
+  await member('split-build').press('Enter');
+  await verify('split-build',1000);
+  await page.evaluate(()=>loadTaskActivity('FLOW-1',state.project,{force:true}));
+  await verify('split-build',1000);
+  await page.keyboard.press('Escape');
+  assert.equal(await build.evaluate(el=>el===document.activeElement),true);
+ }finally{
+  await browser?.close();
+  await server.close();
+ }
+});
