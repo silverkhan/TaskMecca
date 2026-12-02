@@ -5,6 +5,8 @@ import (
     "time"
 )
 
+const PhaseParticipation = "phase_participation"
+
 // Segment is an observed wall-clock interval attributed to one actor.
 // Open activity intervals are not projected to now: that would manufacture time.
 type Segment struct {
@@ -30,6 +32,7 @@ type Dimension struct {
 type Summary struct {
     TaskID string `json:"task_id"`
     Segments []Segment `json:"segments"`
+    Participation []Segment `json:"participation_segments,omitempty"`
     ByDimension map[Dimension]int64 `json:"-"`
     ByType map[Type]int64 `json:"by_type_ms"`
     AgentTimeMillis int64 `json:"agent_time_ms"`
@@ -101,14 +104,18 @@ func Summarize(task string, events []Event) Summary {
                 if segment.RunEvidence==nil {copyRun:=*e.RunEvidence;segment.RunEvidence=&copyRun
                 }else{copyRun:=*segment.RunEvidence;copyRun.Result=e.RunEvidence.Result;segment.RunEvidence=&copyRun}
             }
-            out.Segments=append(out.Segments,segment)
-            out.ByType[segment.Type]+=duration
-            out.ByDimension[Dimension{Role:segment.Role,Type:segment.Type,Round:segment.Round}]+=duration
-            out.AgentTimeMillis+=duration
-            if segment.Role==RoleWorker && segment.Round==0 {out.InitialWorkerMillis+=duration}
-            if segment.Role==RoleWorker && segment.Round>0 {out.ReworkWorkerMillis+=duration}
-            if (segment.Role==RoleController||segment.Role==RoleSubController) && segment.Type==ControllerReview {out.ControllerFirstReviewMillis+=duration}
-            if (segment.Role==RoleController||segment.Role==RoleSubController) && segment.Type==ControllerReReview {out.ControllerRereviewMillis+=duration}
+            if current.event.TimingBasis == PhaseParticipation || e.TimingBasis == PhaseParticipation {
+                out.Participation = append(out.Participation, segment)
+            } else {
+                out.Segments=append(out.Segments,segment)
+                out.ByType[segment.Type]+=duration
+                out.ByDimension[Dimension{Role:segment.Role,Type:segment.Type,Round:segment.Round}]+=duration
+                out.AgentTimeMillis+=duration
+                if segment.Role==RoleWorker && segment.Round==0 {out.InitialWorkerMillis+=duration}
+                if segment.Role==RoleWorker && segment.Round>0 {out.ReworkWorkerMillis+=duration}
+                if (segment.Role==RoleController||segment.Role==RoleSubController) && segment.Type==ControllerReview {out.ControllerFirstReviewMillis+=duration}
+                if (segment.Role==RoleController||segment.Role==RoleSubController) && segment.Type==ControllerReReview {out.ControllerRereviewMillis+=duration}
+            }
             if e.Action==Stop {delete(active,k)}else{active[k]=activeSegment{event:e}}
         }
     }

@@ -129,6 +129,7 @@ type WorkflowTerminalEvidence struct {
 }
 
 type WorkflowInterval struct {
+	MeasurementIssue    string                    `json:"measurement_issue,omitempty"`
 	MeasurementScope    string                    `json:"measurement_scope,omitempty"`
 	Round               *int                      `json:"round"`
 	RoundStatus         string                    `json:"round_status,omitempty"`
@@ -447,6 +448,17 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 			v.Outcome = outcome
 		}
 		add(string(s.Role), s.AgentID, n, v)
+	}
+	for _, s := range in.Summary.Participation {
+		n := roundNumber(s.StartedAt, boundaries, known)
+		end := s.EndedAt
+		add(string(s.Role), s.AgentID, n, WorkflowInterval{
+			ID:   "participation|" + s.AttemptID + "|" + s.StartedAt.Format(time.RFC3339Nano),
+			Kind: "execution_report", Type: string(s.Type), Start: s.StartedAt, End: &end,
+			AttemptID: s.AttemptID, Scope: PhaseParticipation,
+			Evidence:    "Typed phase reports establish participation boundaries",
+			Explanation: s.Explanation, ExplanationLanguage: s.ExplanationLanguage,
+		})
 	}
 	lookupTerminal := workflowTerminalBoundaryLookup(in)
 	terminalFor := workflowTerminalLookup(in)

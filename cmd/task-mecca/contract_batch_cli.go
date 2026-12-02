@@ -131,9 +131,20 @@ func runContractBatchCLI(action string, args []string, out, stderr io.Writer) (e
 		return 2
 	}
 	hostProject := abs
+	if action == "apply" && *collectionProject == "" {
+		if source, e := runtimeobs.StaffedCollectionSource(abs); e != nil || source != "" {
+			fmt.Fprintln(stderr, "staffed fixture registration requires canonical host and --collection-project")
+			return 1
+		}
+	}
 	if *collectionProject != "" {
-		if _, e := runtimeobs.CollectionActor(hostProject, *collectionProject, time.Now().UTC()); e != nil {
+		actor, scope, e := runtimeobs.CollectionActorWithScope(hostProject, *collectionProject, time.Now().UTC())
+		if e != nil {
 			fmt.Fprintln(stderr, e)
+			return 1
+		}
+		if action == "apply" && scope.Staff != nil && actor.Role != "registrar" {
+			fmt.Fprintln(stderr, "only the designated Registrar may register staffed-fixture tasks")
 			return 1
 		}
 		abs = *collectionProject

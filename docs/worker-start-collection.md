@@ -104,6 +104,40 @@ row counts overlapping observed work once. Task wall coverage is limited to
 the task lifecycle axis. A single registration item can also show its
 observed pre-registration portion in the role row.
 
+Typed phase reports retain their exact timestamps as participation evidence.
+Use explicit task-bound operation boundaries or the managed test/build
+recorder for measured work. Historically stored phases without a timing
+classification retain their original interpretation unless the same task,
+role, native session and attempt has explicit task measurement evidence.
+Overlapping task measurements for the same actor across different tasks
+stay visible with a `cross_task_overlap` reason and no task allocation.
+
+A source Worker can initialize an approved isolated lifecycle exercise with
+`--collection-staff FILE`. The immutable roster names an approval reference
+and exact native IDs, managed thread IDs and role paths. The Controller must
+be the owner's actual managed parent, the Registrar must share the
+Controller's actual Root, and any formal Reviewer must be a different native
+child of that Controller. Fixture decisions, task assignments and role
+claims are made against the newly registered fixture task.
+
+For a real Registrar dispatch in this exercise, prepare the handoff to the
+current Controller attempt. While both roles are current, send the actual
+managed T3 message with a standalone `TASK_MECCA_HANDOFF TASK HANDOFF_ID`
+line. Record dispatch using `handoff mark --step dispatch --result ok
+--delivery-message-id MESSAGE_ID` with the sender's observed operation. The
+receiver claims the delivered handoff in its own current attempt. Measure
+Controller assignment, Worker START handling and closure against this
+claim. For an onward Controller delivery, use `--phase handoff_delivery
+--recipient-attempt ATTEMPT` and supply the actual message ID at END. This
+verifies presentation to the designated recipient run. It does not start an
+external transport or a new agent. An independent Reviewer uses the exact
+task assignment and readonly source policy with `--phase independent_review`.
+
+On a registration retry, an unacknowledged task link can be recovered from
+its original durable outbox intent if the request, item, task, lifecycle
+event and actor agree. An absent link intent or missing original START/END
+stays unmeasured.
+
 Use an explicit operation boundary START and confirm its durable ACK before
 business entry. `runtime boundary run ... -- PROGRAM ARGS` executes a program
 only after the current actor START is acknowledged; it records the real result

@@ -16,6 +16,7 @@ import (
 	"github.com/silverkhan/TaskMecca/internal/backlog"
  "github.com/silverkhan/TaskMecca/internal/contractscope"
  "github.com/silverkhan/TaskMecca/internal/rolepolicy"
+	"github.com/silverkhan/TaskMecca/internal/runtimeobs"
 	"github.com/silverkhan/TaskMecca/internal/projectguard"
 )
 
@@ -124,7 +125,15 @@ func runContractDecisionCLI(args []string,out,stderr io.Writer)int{
   if parseErr!=nil{fmt.Fprintln(stderr,"WORKER_METADATA_INVALID:",parseErr);return 2}
   workerMetadata,_=json.Marshal(policy);text=""
  }
- release,err:=projectguard.AcquireWrite(abs)
+	if source,fixtureErr:=runtimeobs.StaffedCollectionSource(abs);fixtureErr!=nil || source!=""{
+		if fixtureErr!=nil{fmt.Fprintln(stderr,fixtureErr);return 1}
+		actual,scope,verifyErr:=runtimeobs.CollectionActorWithScope(source,abs,time.Now().UTC())
+		if verifyErr!=nil || actual.Role!="controller" || *actor!=actual.AgentPath || strings.EqualFold(*taskID,scope.SourceTask) ||
+			(*kind=="execution_approved" && *evidence!=scope.Staff.ApprovalRef){
+			fmt.Fprintln(stderr,"staffed fixture decisions require the exact Controller and scoped approval evidence");return 1
+		}
+	}
+	release,err:=projectguard.AcquireWrite(abs)
 	if err!=nil{fmt.Fprintln(stderr,err);return 1}
 	defer release()
 	// Serialize per-project decision projection and create against the same baseline.

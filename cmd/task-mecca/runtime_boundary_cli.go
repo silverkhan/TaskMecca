@@ -10,12 +10,14 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/silverkhan/TaskMecca/internal/activity"
 	"github.com/silverkhan/TaskMecca/internal/backlog"
+	"github.com/silverkhan/TaskMecca/internal/handoff"
 	"github.com/silverkhan/TaskMecca/internal/handoffjournal"
 	"github.com/silverkhan/TaskMecca/internal/rolepolicy"
 	"github.com/silverkhan/TaskMecca/internal/runtimeobs"
@@ -48,6 +50,8 @@ func runRuntimeBoundaryCLI(args []string, out, stderr io.Writer) int {
 	task := f.String("task", "", "list task filter")
 	tasks := f.String("tasks", "", "comma-separated canonical task associations")
 	measureTask := f.Bool("measure-task", false, "observe active work for one exactly bound task (START/END only)")
+	recipientAttempt := f.String("recipient-attempt", "", "exact fixture handoff recipient attempt")
+	deliveryMessage := f.String("delivery-message-id", "", "actual native message receipt on Controller delivery END")
 	evidence := f.String("evidence", "", "actual boundary evidence")
 	explanation := f.String("explanation", "", "one concrete sentence about the actual operation; original evidence stays separate")
 	language := f.String("language", "", "explicit explanation language: ko|en")
@@ -75,12 +79,15 @@ func runRuntimeBoundaryCLI(args []string, out, stderr io.Writer) int {
 	}
 	now := time.Now().UTC()
 	hostProject := *project
+	var fixture runtimeobs.CollectionProject
+	var fixtureActor runtimeobs.RoleStart
 	if *collection != "" {
-		a, e := runtimeobs.CollectionActor(hostProject, *collection, now)
+		a, scope, e := runtimeobs.CollectionActorWithScope(hostProject, *collection, now)
 		if e != nil || a.Role != *role || a.Selector.SessionID != *native || a.Selector.ThreadID != *thread {
 			fmt.Fprintf(stderr, "isolated boundary actor rejected: %v\n", e)
 			return 1
 		}
+		fixtureActor, fixture = a, scope
 		*project = *collection
 	}
 	if action == "list" {
@@ -97,6 +104,17 @@ func runRuntimeBoundaryCLI(args []string, out, stderr io.Writer) int {
 	if action != "record" && action != "preview" {
 		fmt.Fprintln(stderr, "unsupported boundary action")
 		return 2
+	}
+	if *collection == "" {
+		abs, err := filepath.Abs(*project)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if source, err := runtimeobs.StaffedCollectionSource(abs); err != nil || source != "" {
+			fmt.Fprintln(stderr, "staffed fixture boundary requires canonical host and --collection-project")
+			return 1
+		}
 	}
 	if *native == "" || *native != os.Getenv("CODEX_THREAD_ID") || *thread == "" || (os.Getenv("T3CODE_THREAD_ID") != "" && *thread != os.Getenv("T3CODE_THREAD_ID")) {
 		fmt.Fprintln(stderr, "exact own current Codex/T3 identity required; unsupported hosts remain unmeasured")
@@ -198,8 +216,20 @@ func runRuntimeBoundaryCLI(args []string, out, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "measured work requires current observed task and role binding")
 			return 1
 		}
+		if fixture.Staff != nil {
+			b.RecipientAttemptID = *recipientAttempt
+			b.DeliveryMessageID = *deliveryMessage
+			if err := verifyStaffMeasurement(*project, fixture, fixtureActor, *matched, &b, now); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+		}
 		b.MeasurementScope = "task"
 		b.AssignmentID = matched.BindingEvidence["assignment_id"]
+	}
+	if (*recipientAttempt != "" || *deliveryMessage != "") && (b.MeasurementScope != "task" || fixture.Staff == nil) {
+		fmt.Fprintln(stderr, "message evidence requires an exact staffed task measurement")
+		return 1
 	}
 	b, err = runtimeobs.PrepareOperationBoundary(b, now)
 	if err != nil {
@@ -228,6 +258,109 @@ func runRuntimeBoundaryCLI(args []string, out, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func verifyStaffMeasurement(project string, scope runtimeobs.CollectionProject, actor runtimeobs.RoleStart, attempt runtimeobs.Attempt, b *runtimeobs.OperationBoundary, now time.Time) error {
+	task := b.TaskIDs[0]
+	if task == scope.SourceTask {
+		return errors.New("staffed fixture operations require the newly registered fixture task")
+	}
+	if err := verifyFixtureApproval(project, task, scope, actor); err != nil {
+		return err
+	}
+	if b.Role == "worker" {
+		return nil
+	}
+	if b.Role == "reviewer" {
+		if b.Phase != "independent_review" {
+			return errors.New("Reviewer fixture may measure independent review only")
+		}
+		d, err := projectContractDecision(project, task)
+		if err != nil {
+			return err
+		}
+		assessment, err := handoff.AssessReviewerPolicy(project, task, attempt.AttemptID, d.RolePolicy.Workspace, now)
+		if err != nil || !assessment.Allowed || assessment.Implementation != "reviewer_readonly" || assessment.Source == nil {
+			return fmt.Errorf("verified independent readonly review required: %v", err)
+		}
+		b.ReviewSourceSHA256 = assessment.Source.Digest()
+		return nil
+	}
+	if b.Role == "registrar" && b.Phase != "handoff_delivery" {
+		return nil
+	}
+	ledger, err := handoffjournal.BuildLedger(project, now)
+	if err != nil {
+		return err
+	}
+	h, ok := ledger.Handoffs[b.RelatedID]
+	if !ok || h.TaskID != task {
+		return errors.New("exact fixture handoff for the measured task required")
+	}
+	if b.Role == "registrar" {
+		if h.SourceAttemptID == attempt.AttemptID && h.SourceAgentPath == actor.AgentPath && !h.Applied &&
+			(b.Kind == "start" && h.ClaimedAt == "" || b.Kind == "end" && h.DeliveryStatus == "dispatch_ok" && strings.HasPrefix(h.Steps["dispatch"].Evidence, "t3_message:")) {
+			return nil
+		}
+		return errors.New("Registrar delivery requires actual source and verified native dispatch")
+	}
+	target := h.Target.AttemptID == attempt.AttemptID && h.Target.RuntimeAgentID == actor.Selector.SessionID && h.Target.AgentPath == actor.AgentPath
+	claimed := target && h.ClaimedAttemptID == attempt.AttemptID && h.ClaimedBy == actor.AgentPath && h.ClaimedAt != ""
+	if b.Phase == "handoff_claim" {
+		if target && !h.Applied && h.DeliveryStatus == "dispatch_ok" && strings.HasPrefix(h.Steps["dispatch"].Evidence, "t3_message:") &&
+			(b.Kind == "start" && h.ClaimedAt == "" || b.Kind == "end" && claimed) {
+			return nil
+		}
+		return errors.New("fresh verified delivery and exact current Controller claim required")
+	}
+	if claimed && (!h.Applied || b.Phase == "closure" && b.Kind == "end") {
+		switch b.Phase {
+		case "handoff_delivery":
+			return verifyControllerFixtureDelivery(project, scope, attempt, *b, now)
+		case "assignment", "worker_start", "handoff_prepare", "closure":
+			return nil
+		}
+	}
+	return errors.New("fresh fixture claim for exact role, current episode and lifecycle stage required")
+}
+
+func verifyControllerFixtureDelivery(project string, scope runtimeobs.CollectionProject, attempt runtimeobs.Attempt, b runtimeobs.OperationBoundary, now time.Time) error {
+	ledger, err := runtimeobs.BuildLedger(project, 0, now)
+	if err != nil {
+		return err
+	}
+	var target *runtimeobs.Attempt
+	for i := range ledger.Attempts {
+		a := &ledger.Attempts[i]
+		if a.AttemptID != b.RecipientAttemptID || a.TaskID != b.TaskIDs[0] || a.BindingState != runtimeobs.BindingBound || a.Terminal || a.NativeReceipt == nil || !runtimeobs.HasObservedExecution(*a) {
+			continue
+		}
+		worker := a.AgentPath == scope.Owner.AgentPath && a.SessionID == scope.Owner.Selector.SessionID
+		reviewer := scope.Staff.Reviewer != nil && a.AgentPath == scope.Staff.Reviewer.Path && a.SessionID == scope.Staff.Reviewer.NativeID
+		if worker || reviewer {
+			target = a
+		}
+	}
+	if target == nil {
+		return errors.New("exact current assigned Worker or independent Reviewer recipient required")
+	}
+	if err := runtimeobs.VerifyT3Attempt(*target, now); err != nil {
+		return err
+	}
+	if b.Kind == "start" {
+		return nil
+	}
+	rows, err := runtimeobs.ReadOperationBoundaries(project)
+	if err != nil {
+		return err
+	}
+	for _, start := range rows {
+		if start.Kind == "start" && start.OperationID == b.OperationID && start.AttemptID == b.AttemptID && start.NativeID == b.NativeID &&
+			start.RecipientAttemptID == target.AttemptID && start.RelatedID == b.RelatedID && start.Phase == b.Phase && len(start.TaskIDs) == 1 && start.TaskIDs[0] == b.TaskIDs[0] {
+			return runtimeobs.VerifyT3HandoffDelivery(scope.Canonical, b.DeliveryMessageID, b.TaskIDs[0], b.RelatedID, *attempt.NativeReceipt, *target.NativeReceipt, start.ObservedAt, now)
+		}
+	}
+	return errors.New("verified delivery START for current actor, task and recipient is missing")
 }
 
 func taskBoundaryMatches(a runtimeobs.Attempt, b runtimeobs.OperationBoundary) bool {
@@ -551,6 +684,66 @@ func (c *registrationBoundary) linkRegisteredItems(plan batchPlan, result batchR
 		c.registrationScope = "registration_item"
 	}
 	c.link(ids)
+	if result.Status == "success" && c.started && c.firstError == nil {
+		if err := c.recoverRegistrationLinks(plan); err != nil {
+			c.collectError("registration_link_recovery", err)
+		}
+	}
+}
+
+func (c *registrationBoundary) recoverRegistrationLinks(plan batchPlan) error {
+	receipts, err := runtimeobs.ReadCollectionReceipts(c.project)
+	if err != nil {
+		return err
+	}
+	resolved := map[string]bool{}
+	for _, r := range receipts {
+		if r.Status == "ack" {
+			resolved[r.Key] = true
+		}
+	}
+	items := make(map[string]batchTask, len(plan.Tasks))
+	for _, item := range plan.Tasks {
+		items[item.ID] = item
+	}
+	for _, r := range receipts {
+		b := r.Boundary
+		if r.Status != "pending" || resolved[r.Key] || b == nil || b.Kind != "task_link" ||
+			b.RequestID != plan.RequestID || b.OperationID == c.base.OperationID || b.Source != "registration_apply" ||
+			b.Role != "registrar" || b.Provider != c.base.Provider || b.NativeID != c.base.NativeID || b.ThreadID != c.base.ThreadID || len(b.RegistrationItems) == 0 {
+			continue
+		}
+		scan, err := backlog.ReadLifecycleTransitions(c.project)
+		if err != nil {
+			return err
+		}
+		for _, link := range b.RegistrationItems {
+			item, ok := items[link.TaskID]
+			if !ok || link.Key != item.Key || link.EventID != item.EventID {
+				return errors.New("original registration link differs from approved batch item")
+			}
+			confirmed := false
+			for _, event := range scan.Events {
+				at, _ := time.Parse(time.RFC3339Nano, event.OccurredAt)
+				if matchesBatchEvent(event, plan.RequestID, item) && event.Actor == "/root/registrar" &&
+					event.AttemptID == b.AttemptID && !at.IsZero() && !at.After(b.ObservedAt) {
+					confirmed = true
+					break
+				}
+			}
+			if !confirmed {
+				return errors.New("original task link lacks exact registration fact")
+			}
+		}
+		if err := c.verifyCurrent(); err != nil {
+			return err
+		}
+		if err := runtimeobs.RecoverRegistrationLink(c.project, r, time.Now().UTC()); err != nil {
+			return err
+		}
+		resolved[r.Key] = true
+	}
+	return nil
 }
 func (c *registrationBoundary) finish(code int, originalError string) {
 	if c == nil {

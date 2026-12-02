@@ -81,6 +81,12 @@ func runActivityCLI(args []string, out, errOut io.Writer) int {
 		return 2
 	}
 	hostProject := root
+	if *collection == "" && (action == "start" || action == "switch" || action == "stop" || action == "report" || action == "correct") {
+		if source, e := runtimeobs.StaffedCollectionSource(root); e != nil || source != "" {
+			fmt.Fprintln(errOut, "staffed fixture Activity requires canonical host and --collection-project")
+			return 1
+		}
+	}
 	if *collection != "" {
 		actor, e := runtimeobs.CollectionActor(hostProject, *collection, time.Now().UTC())
 		if e != nil || actor.Role != *role || actor.Selector.SessionID != *agent {
@@ -356,9 +362,13 @@ func runActivityCLI(args []string, out, errOut io.Writer) int {
 		Role: activity.Role(*role), AgentID: *agent, RuntimeAttemptID: *attempt, AssignmentID: *assignment, HandoffID: *handoffID,
 		Round: *round, Type: activity.Type(*kind), Confidence: activity.Inferred, Source: "agent_report", PhaseEvent: phaseEvent,
 		Evidence: *evidence, Explanation: *explain, ExplanationLanguage: selectedLanguage, ExplanationOrigin: explanationOrigin, ProposedType: *proposed, ReviewOutcome: *reviewOutcome, RunEvidence: runEvidence, SupersedesID: *supersedesID, OccurredAt: eventOccurred, RecordedAt: now}
+	if phaseEvent != "" && runEvidence == nil {
+		e.TimingBasis = activity.PhaseParticipation
+	}
 	if correctionTarget != nil {
 		e.Source = "agent_correction"
 		e.PhaseEvent = correctionTarget.PhaseEvent
+		e.TimingBasis = correctionTarget.TimingBasis
 		e.Provider = correctionTarget.Provider
 		e.SessionID = correctionTarget.SessionID
 		e.ContractSHA256 = correctionTarget.ContractSHA256

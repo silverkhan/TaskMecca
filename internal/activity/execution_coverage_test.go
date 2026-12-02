@@ -50,6 +50,52 @@ func TestMeasuredOperationRequiresAnExactPair(t *testing.T) {
 	}
 }
 
+func TestMeasuredOperationDoesNotAllocateConcurrentOtherTask(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	rows := []runtimeobs.OperationBoundary{
+		{ID: "a1", Kind: "start", OperationID: "a", TaskIDs: []string{"A-1"}, ObservedAt: now},
+		{ID: "a2", Kind: "end", OperationID: "a", TaskIDs: []string{"A-1"}, ObservedAt: now.Add(5 * time.Second)},
+		{ID: "b1", Kind: "start", OperationID: "b", TaskIDs: []string{"A-2"}, ObservedAt: now.Add(time.Second)},
+		{ID: "b2", Kind: "end", OperationID: "b", TaskIDs: []string{"A-2"}, ObservedAt: now.Add(2 * time.Second)},
+	}
+	for i := range rows {
+		b := &rows[i]
+		b.Role, b.Provider, b.NativeID, b.ThreadID, b.AttemptID = "registrar", "codex", "native", "thread", "attempt"
+		b.MeasurementScope, b.Source = "task", "current_native_boundary"
+	}
+	for _, task := range []string{"A-1", "A-2"} {
+		out := BuildExecutionCoverage(task, rows, Workflow{}, nil)
+		if len(out.Items) != 2 || out.Items[0].MeasurementScope != "" || out.Items[0].MeasurementIssue != "cross_task_overlap" {
+			t.Fatalf("task %s: cross-task overlapping work must stay unattributed: %+v", task, out.Items)
+		}
+	}
+}
+
+func TestPhaseReportsKeepParticipationWithoutReplacingLegacyTiming(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	start := Event{TaskID: "A-1", EventID: "a", Role: RoleWorker, Type: Implementation, Action: Start, AgentID: "native",
+		RuntimeAttemptID: "attempt", Confidence: Inferred, PhaseEvent: "implementation_started", OccurredAt: now}
+	end := start
+	end.EventID, end.Action, end.PhaseEvent, end.OccurredAt = "b", Stop, "worker_completed", now.Add(10*time.Second)
+	rows := []Event{start, end}
+	if s := SummarizeWithOperationSources("A-1", rows, nil); s.ObservedWallMillis != 10000 || len(s.Participation) != 0 {
+		t.Fatalf("legacy duration changed: %+v", s)
+	}
+	boundary := runtimeobs.OperationBoundary{Kind: "start", Role: "worker", NativeID: "native", AttemptID: "attempt",
+		TaskIDs: []string{"A-1"}, MeasurementScope: "task"}
+	if s := SummarizeWithOperationSources("A-1", rows, []runtimeobs.OperationBoundary{boundary}); s.ObservedWallMillis != 0 || len(s.Participation) != 1 || s.Participation[0].DurationMillis != 10000 {
+		t.Fatalf("legacy reports in exact instrumented attempt must be participation: %+v", s)
+	}
+	boundary.AttemptID = "foreign"
+	if s := SummarizeWithOperationSources("A-1", rows, []runtimeobs.OperationBoundary{boundary}); s.ObservedWallMillis != 10000 {
+		t.Fatal("a different episode cannot change legacy timing")
+	}
+	rows[1].TimingBasis = PhaseParticipation
+	if s := Summarize("A-1", rows); s.ObservedWallMillis != 0 || len(s.Participation) != 1 {
+		t.Fatalf("new typed participation must be unmeasured even without explicit operation: %+v", s)
+	}
+}
+
 func TestMeasuredRoleWorkCombinesSourcesWithoutOverlap(t *testing.T) {
 	start := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	at := func(sec int) time.Time { return start.Add(time.Duration(sec) * time.Second) }

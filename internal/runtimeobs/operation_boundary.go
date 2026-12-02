@@ -42,6 +42,9 @@ func (w *BoundaryWait) Evidenced() bool {
 }
 
 type OperationBoundary struct {
+	ReviewSourceSHA256   string             `json:"review_source_sha256,omitempty"`
+	RecipientAttemptID   string             `json:"recipient_attempt_id,omitempty"`
+	DeliveryMessageID    string             `json:"delivery_message_id,omitempty"`
 	MeasurementScope     string             `json:"measurement_scope,omitempty"`
 	RegistrationItems    []RegistrationItem `json:"registration_items,omitempty"`
 	AssignmentID         string             `json:"assignment_id,omitempty"`
@@ -143,6 +146,11 @@ func validateBoundary(b OperationBoundary) error {
 	}
 	if b.Kind == "collection_failure" && b.Error == "" {
 		return errors.New("original collection error required")
+	}
+	if (b.RecipientAttemptID != "" || b.DeliveryMessageID != "") &&
+		(b.Role != "controller" || b.Phase != "handoff_delivery" || b.RecipientAttemptID == "" ||
+			(b.Kind != "start" && b.Kind != "end") || (b.Kind == "end") != (b.DeliveryMessageID != "")) {
+		return errors.New("delivery requires exact recipient attempt and observed END message")
 	}
 	if b.Wait != nil && b.Kind != "wait" {
 		return errors.New("wait metadata only belongs to a wait boundary")
@@ -313,6 +321,57 @@ func AppendOperationBoundary(project string, b OperationBoundary, now time.Time)
 		return b, recorded, fmt.Errorf("boundary appended; ACK uncertain, reconcile same key before retry: %w", ackErr)
 	}
 	return b, recorded, nil
+}
+
+// RecoverRegistrationLink acknowledges a previously recorded task-link intent
+// with its original timestamp. It never creates a START or END or reconstructs
+// an intent that did not reach durable storage.
+func RecoverRegistrationLink(project string, intent CollectionReceipt, now time.Time) error {
+	if intent.Status != "pending" || intent.Boundary == nil {
+		return errors.New("durable registration link intent required")
+	}
+	b := *intent.Boundary
+	if b.Kind != "task_link" || b.Source != "registration_apply" ||
+		(b.MeasurementScope != "registration_item" && b.MeasurementScope != "registration_batch") ||
+		b.ObservedAt.After(intent.At) || intent.At.After(now) || intent.Key != "boundary:"+b.ID {
+		return errors.New("invalid registration link intent")
+	}
+	prepared, err := PrepareOperationBoundary(b, b.ObservedAt)
+	if err != nil || !reflect.DeepEqual(prepared, b) {
+		return errors.New("invalid original registration boundary")
+	}
+	release, err := projectguard.AcquireStateLock(project, "execution-boundaries")
+	if err != nil {
+		return err
+	}
+	defer release()
+	rows, err := ReadCollectionReceipts(project)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, row := range rows {
+		if row.Key != intent.Key {
+			continue
+		}
+		if row.Status == "pending" {
+			if !reflect.DeepEqual(row.Boundary, intent.Boundary) {
+				return errors.New("ambiguous original registration link intent")
+			}
+			found = found || row.ID == intent.ID
+		}
+		if row.Status == "ack" && reflect.DeepEqual(row.Boundary, intent.Boundary) {
+			return nil
+		}
+	}
+	if !found {
+		return errors.New("registration link intent is absent from outbox")
+	}
+	if _, _, err := appendPreparedBoundary(project, b); err != nil {
+		return err
+	}
+	_, err = RecordCollectionReceipt(project, BoundaryCollectionReceipt(b, "ack", "", now))
+	return err
 }
 
 // PrepareOperationBoundary performs the same validation used by the writer,

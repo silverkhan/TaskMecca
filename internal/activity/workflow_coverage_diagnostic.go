@@ -275,8 +275,12 @@ func workflowRowMeasurement(row *WorkflowRow, axis WorkflowAxis) {
 			verifiedSession = true
 		case v.Kind == "operation_unreported" || v.Kind == "activity_unreported" || (v.End == nil && (v.Kind == "operation_execution" || v.Kind == "activity_open")):
 			reasons["missing_end"] = true
+		case v.MeasurementIssue != "":
+			reasons[v.MeasurementIssue] = true
 		case v.Kind == "operation_execution":
 			reasons["operation_unattributed"] = true
+		case v.Scope == PhaseParticipation:
+			reasons["phase_participation_only"] = true
 		case v.Kind == "native_observed":
 			reasons["native_observation_only"] = true
 		}

@@ -48,7 +48,7 @@ func CollectionOutboxPath(project string) string {
 // the exact actor episode's currently open, task-linked operation and durable
 // append ACK. A point, old episode, pending append or source-only marker is
 // insufficient. Historical failed receipts are never removed by admission.
-func RequireCollectionACK(project, task, native, attempt, role string, now time.Time) error {
+func RequireCollectionACK(project, task, native, attempt, role string, now time.Time, phase ...string) error {
 	ledger, err := BuildLedger(project, 0, now)
 	if err != nil {
 		return err
@@ -118,6 +118,9 @@ func RequireCollectionACK(project, task, native, attempt, role string, now time.
 	}
 	for _, op := range ops {
 		if op.open && op.linked && !op.failed && acks["boundary:"+op.last.ID] == "ack" {
+			if len(phase) != 0 && (op.last.MeasurementScope != "task" || op.last.Phase != phase[0]) {
+				continue
+			}
 			return nil
 		}
 	}
@@ -130,6 +133,9 @@ func workflowRolePath(path string) string {
 	}
 	if path == "/root/registrar" {
 		return "registrar"
+	}
+	if strings.HasPrefix(path, "/root/controller/reviewer/") {
+		return "reviewer"
 	}
 	if strings.HasPrefix(path, "/root/controller/") {
 		return "worker"

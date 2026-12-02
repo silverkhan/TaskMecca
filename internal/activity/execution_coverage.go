@@ -18,30 +18,60 @@ type ExecutionCoverage struct {
 	Allocation       string                  `json:"allocation"`
 }
 type ExecutionCoverageItem struct {
-	EndBoundaryID     string                        `json:"end_boundary_id,omitempty"`
-	RegistrationItems []runtimeobs.RegistrationItem `json:"registration_items,omitempty"`
-	MeasurementScope  string                        `json:"measurement_scope,omitempty"`
-	ACKStatus         string                        `json:"ack_status,omitempty"`
-	CollectionReceipt *runtimeobs.CollectionReceipt `json:"collection_receipt,omitempty"`
-	ActorID           string                        `json:"actor_id,omitempty"`
-	HandoffID         string                        `json:"handoff_id,omitempty"`
-	ID                string                        `json:"id"`
-	Category          string                        `json:"category"`
-	Role              string                        `json:"role"`
-	NativeID          string                        `json:"native_id,omitempty"`
-	AttemptID         string                        `json:"attempt_id,omitempty"`
-	OperationID       string                        `json:"operation_id,omitempty"`
-	TaskIDs           []string                      `json:"task_ids,omitempty"`
-	Scope             string                        `json:"scope,omitempty"`
-	Start             time.Time                     `json:"start"`
-	End               *time.Time                    `json:"end,omitempty"`
-	DurationMillis    *int64                        `json:"duration_ms,omitempty"`
-	Reason            string                        `json:"reason"`
-	Boundary          *runtimeobs.OperationBoundary `json:"boundary,omitempty"`
+	RegistrationLinkID string                        `json:"registration_link_id,omitempty"`
+	MeasurementIssue   string                        `json:"measurement_issue,omitempty"`
+	EndBoundaryID      string                        `json:"end_boundary_id,omitempty"`
+	RegistrationItems  []runtimeobs.RegistrationItem `json:"registration_items,omitempty"`
+	MeasurementScope   string                        `json:"measurement_scope,omitempty"`
+	ACKStatus          string                        `json:"ack_status,omitempty"`
+	CollectionReceipt  *runtimeobs.CollectionReceipt `json:"collection_receipt,omitempty"`
+	ActorID            string                        `json:"actor_id,omitempty"`
+	HandoffID          string                        `json:"handoff_id,omitempty"`
+	ID                 string                        `json:"id"`
+	Category           string                        `json:"category"`
+	Role               string                        `json:"role"`
+	NativeID           string                        `json:"native_id,omitempty"`
+	AttemptID          string                        `json:"attempt_id,omitempty"`
+	OperationID        string                        `json:"operation_id,omitempty"`
+	TaskIDs            []string                      `json:"task_ids,omitempty"`
+	Scope              string                        `json:"scope,omitempty"`
+	Start              time.Time                     `json:"start"`
+	End                *time.Time                    `json:"end,omitempty"`
+	DurationMillis     *int64                        `json:"duration_ms,omitempty"`
+	Reason             string                        `json:"reason"`
+	Boundary           *runtimeobs.OperationBoundary `json:"boundary,omitempty"`
 }
 
-func operationKey(b runtimeobs.OperationBoundary) string {
-	return strings.Join([]string{b.Provider, b.NativeID, b.AttemptID, b.OperationID}, "\x00")
+type operationIdentity struct{ provider, native, attempt, operation string }
+
+func operationKey(b runtimeobs.OperationBoundary) operationIdentity {
+	return operationIdentity{b.Provider, b.NativeID, b.AttemptID, b.OperationID}
+}
+
+// SummarizeWithOperationSources keeps legacy timings for episodes recorded
+// before explicit task measurement. A typed report within an explicitly
+// instrumented episode describes participation, even if the report predates
+// the persisted timing_basis field.
+func SummarizeWithOperationSources(task string, events []Event, boundaries []runtimeobs.OperationBoundary) Summary {
+	type actor struct{ role, native, attempt string }
+	explicit := map[actor]bool{}
+	for _, b := range boundaries {
+		if b.MeasurementScope == "task" && b.Kind == "start" && len(b.TaskIDs) == 1 && b.TaskIDs[0] == task {
+			explicit[actor{b.Role, b.NativeID, b.AttemptID}] = true
+		}
+	}
+	if len(explicit) == 0 {
+		return Summarize(task, events)
+	}
+	classified := append([]Event(nil), events...)
+	for i := range classified {
+		e := &classified[i]
+		if e.TaskID == task && e.Confidence == Inferred && e.PhaseEvent != "" && e.RunEvidence == nil &&
+			explicit[actor{string(e.Role), e.AgentID, e.RuntimeAttemptID}] {
+			e.TimingBasis = PhaseParticipation
+		}
+	}
+	return Summarize(task, classified)
 }
 
 func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w Workflow, readErr error) ExecutionCoverage {
@@ -49,20 +79,40 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 	if readErr != nil {
 		out.CollectionErrors = append(out.CollectionErrors, readErr.Error())
 	}
-	links := map[string]map[string]bool{}
-	roles := map[string]string{}
-	registrationLinks := map[string]runtimeobs.OperationBoundary{}
-	interrupted := map[string]bool{}
-	startCount := map[string]int{}
-	endCount := map[string]int{}
-	seen := map[string]bool{}
+	relevant := map[operationIdentity]bool{}
+	conflicts := overlappingTaskOperations(rows, task)
+	if task != "" {
+		for _, b := range rows {
+			for _, id := range b.TaskIDs {
+				if id == task {
+					relevant[operationKey(b)] = true
+				}
+			}
+		}
+	}
+	type boundaryIdentity struct {
+		operationIdentity
+		id string
+	}
+	links := map[operationIdentity]map[string]bool{}
+	roles := map[operationIdentity]string{}
+	registrationLinks := map[operationIdentity]runtimeobs.OperationBoundary{}
+	interrupted := map[operationIdentity]bool{}
+	startCount := map[operationIdentity]int{}
+	endCount := map[operationIdentity]int{}
+	seen := map[boundaryIdentity]bool{}
+	sorted := make([]runtimeobs.OperationBoundary, 0)
 	for _, b := range rows {
 		k := operationKey(b)
-		identity := k + "\x00" + b.ID
+		if task != "" && !relevant[k] {
+			continue
+		}
+		identity := boundaryIdentity{k, b.ID}
 		if b.ID != "" && seen[identity] {
 			continue
 		}
 		seen[identity] = true
+		sorted = append(sorted, b)
 		switch b.Kind {
 		case "start":
 			startCount[k]++
@@ -88,19 +138,12 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 			roles[k] = b.Role
 		}
 	}
-	sorted := append([]runtimeobs.OperationBoundary(nil), rows...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].ObservedAt.Before(sorted[j].ObservedAt) })
-	starts := map[string]int{}
-	phases := map[string]int{}
-	waits := map[string]int{}
-	clear(seen)
+	starts := map[operationIdentity]int{}
+	phases := map[operationIdentity]int{}
+	waits := map[boundaryIdentity]int{}
 	for _, b := range sorted {
 		k := operationKey(b)
-		identity := k + "\x00" + b.ID
-		if b.ID != "" && seen[identity] {
-			continue
-		}
-		seen[identity] = true
 		if task != "" && !links[k][task] {
 			continue
 		}
@@ -152,9 +195,14 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 				if !interrupted[k] && startCount[k] == 1 && endCount[k] == 1 && end.After(out.Items[i].Start) {
 					registration := registrationLinks[k]
 					out.Items[i].MeasurementScope = operationMeasurement(*out.Items[i].Boundary, b, registration, taskIDs)
+					if out.Items[i].MeasurementScope == "task" && conflicts[k] {
+						out.Items[i].MeasurementScope = ""
+						out.Items[i].MeasurementIssue = "cross_task_overlap"
+					}
 					if out.Items[i].MeasurementScope != "" {
 						out.Items[i].EndBoundaryID = b.ID
 						out.Items[i].RegistrationItems = registration.RegistrationItems
+						out.Items[i].RegistrationLinkID = registration.ID
 					}
 				}
 				delete(starts, k)
@@ -172,8 +220,8 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 				item.Category = "evidenced_wait"
 				item.Reason = b.Wait.Reason
 			}
-			waits[k+"\x00"+b.Key] = len(out.Items)
-			waits[k+"\x00"+b.ID] = len(out.Items)
+			waits[boundaryIdentity{k, b.Key}] = len(out.Items)
+			waits[boundaryIdentity{k, b.ID}] = len(out.Items)
 		case "resume":
 			if b.PreviousAttemptID != "" {
 				item.Category = "native_resume_unverified"
@@ -184,7 +232,7 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 				}
 				break
 			}
-			if i, ok := waits[k+"\x00"+b.RelatedID]; ok && out.Items[i].End == nil {
+			if i, ok := waits[boundaryIdentity{k, b.RelatedID}]; ok && out.Items[i].End == nil {
 				end := b.ObservedAt
 				out.Items[i].End = &end
 				if out.Items[i].Category == "evidenced_wait" {
@@ -210,12 +258,67 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 	return out
 }
 
+// Concurrent claims on the same actor's time cannot be exclusively attributed
+// to either task. Keep the original operation evidence visible in both views.
+func overlappingTaskOperations(rows []runtimeobs.OperationBoundary, task string) map[operationIdentity]bool {
+	type endpoints struct {
+		start, end *runtimeobs.OperationBoundary
+		ambiguous  bool
+	}
+	type actor struct{ provider, native, attempt string }
+	pairs := map[operationIdentity]endpoints{}
+	for i := range rows {
+		b := &rows[i]
+		if b.MeasurementScope != "task" || len(b.TaskIDs) != 1 {
+			continue
+		}
+		key := operationKey(*b)
+		pair := pairs[key]
+		var prior *runtimeobs.OperationBoundary
+		switch b.Kind {
+		case "start":
+			prior, pair.start = pair.start, b
+		case "end":
+			prior, pair.end = pair.end, b
+		default:
+			continue
+		}
+		pair.ambiguous = pair.ambiguous || (prior != nil && prior.ID != b.ID)
+		pairs[key] = pair
+	}
+	grouped := map[actor][]endpoints{}
+	for k, pair := range pairs {
+		if !pair.ambiguous && pair.start != nil && pair.end != nil && pair.end.ObservedAt.After(pair.start.ObservedAt) &&
+			operationMeasurement(*pair.start, *pair.end, runtimeobs.OperationBoundary{}, pair.start.TaskIDs) == "task" {
+			a := actor{k.provider, k.native, k.attempt}
+			grouped[a] = append(grouped[a], pair)
+		}
+	}
+	out := map[operationIdentity]bool{}
+	for _, spans := range grouped {
+		sort.Slice(spans, func(i, j int) bool { return spans[i].start.ObservedAt.Before(spans[j].start.ObservedAt) })
+		for i, a := range spans {
+			for _, b := range spans[i+1:] {
+				if !b.start.ObservedAt.Before(a.end.ObservedAt) {
+					break
+				}
+				left, right := a.start.TaskIDs[0], b.start.TaskIDs[0]
+				if left != right && (task == "" || left == task || right == task) {
+					out[operationKey(*a.start)], out[operationKey(*b.start)] = true, true
+				}
+			}
+		}
+	}
+	return out
+}
+
 func operationMeasurement(start, end, registration runtimeobs.OperationBoundary, tasks []string) string {
 	if start.Role != end.Role || start.ThreadID == "" || start.ThreadID != end.ThreadID {
 		return ""
 	}
 	if start.Source == "current_native_boundary" && end.Source == start.Source &&
-		start.MeasurementScope == "task" && end.MeasurementScope == "task" && start.AssignmentID == end.AssignmentID &&
+		start.MeasurementScope == "task" && end.MeasurementScope == "task" && start.AssignmentID == end.AssignmentID && start.Phase == end.Phase && start.RelatedID == end.RelatedID && start.RecipientAttemptID == end.RecipientAttemptID &&
+		start.ReviewSourceSHA256 == end.ReviewSourceSHA256 &&
 		len(tasks) == 1 && len(start.TaskIDs) == 1 && len(end.TaskIDs) == 1 && start.TaskIDs[0] == tasks[0] && end.TaskIDs[0] == tasks[0] {
 		return "task"
 	}
@@ -234,6 +337,10 @@ func operationMeasurement(start, end, registration runtimeobs.OperationBoundary,
 
 func ReadExecutionCoverage(project, task string, w Workflow) ExecutionCoverage {
 	rows, err := runtimeobs.ReadOperationBoundaries(project)
+	return readExecutionCoverage(project, task, w, rows, err)
+}
+
+func readExecutionCoverage(project, task string, w Workflow, rows []runtimeobs.OperationBoundary, err error) ExecutionCoverage {
 	out := BuildExecutionCoverage(task, rows, w, err)
 	receipts, readErr := runtimeobs.ReadCollectionReceipts(project)
 	if readErr != nil {
@@ -241,7 +348,7 @@ func ReadExecutionCoverage(project, task string, w Workflow) ExecutionCoverage {
 		out.Items = append(out.Items, ExecutionCoverageItem{ID: "collection-outbox-read", Category: "collection_failure", Role: "unknown", Reason: readErr.Error(), Scope: "collection_delivery"})
 	}
 	links := map[string]map[string]bool{}
-	operationLinks := map[string]map[string]bool{}
+	operationLinks := map[operationIdentity]map[string]bool{}
 	latest := map[string]string{}
 	resolved := map[string]time.Time{}
 	for _, b := range rows {
@@ -268,6 +375,12 @@ func ReadExecutionCoverage(project, task string, w Workflow) ExecutionCoverage {
 	for i := range out.Items {
 		if b := out.Items[i].Boundary; b != nil {
 			out.Items[i].ACKStatus = latest["boundary:"+b.ID]
+			item := &out.Items[i]
+			if item.MeasurementScope != "" && (item.ACKStatus != "ack" || latest["boundary:"+item.EndBoundaryID] != "ack" ||
+				(item.RegistrationLinkID != "" && latest["boundary:"+item.RegistrationLinkID] != "ack")) {
+				item.MeasurementScope = ""
+				item.MeasurementIssue = "operation_ack_unverified"
+			}
 		}
 	}
 	for _, r := range receipts {
@@ -339,7 +452,12 @@ func ReadExecutionCoverage(project, task string, w Workflow) ExecutionCoverage {
 // fields. Detail lives under reporting.roles[].execution_coverage. Copy the
 // reporting slice before enrichment so shared workflow-cache values stay pure.
 func AttachExecutionCoverage(project, task string, w Workflow, input WorkflowInput) Workflow {
-	detail := ReadExecutionCoverage(project, task, w)
+	rows, err := runtimeobs.ReadOperationBoundaries(project)
+	return AttachExecutionCoverageFrom(project, task, w, input, rows, err)
+}
+
+func AttachExecutionCoverageFrom(project, task string, w Workflow, input WorkflowInput, rows []runtimeobs.OperationBoundary, err error) Workflow {
+	detail := readExecutionCoverage(project, task, w, rows, err)
 	w.Reporting.Roles = append([]RoleReportingCoverage(nil), w.Reporting.Roles...)
 	byRole := map[string][]ExecutionCoverageItem{}
 	for _, item := range detail.Items {
@@ -520,6 +638,7 @@ func workflowAttachOperationIntervals(w *Workflow, detail ExecutionCoverage) {
 		b := item.Boundary
 		v := WorkflowInterval{ID: "operation|" + key, Kind: "operation_execution", Type: "operation", Start: item.Start, End: item.End, Measured: false, AttemptID: item.AttemptID, OperationID: item.OperationID, Scope: item.Scope, Evidence: item.Reason, Explanation: b.Explanation, ExplanationLanguage: b.ExplanationLanguage, ExplanationOrigin: b.ExplanationOrigin}
 		v.MeasurementScope = item.MeasurementScope
+		v.MeasurementIssue = item.MeasurementIssue
 		if item.MeasurementScope == "task" || item.MeasurementScope == "registration_item" {
 			v.Kind = "activity"
 			v.Type = string(Other)
