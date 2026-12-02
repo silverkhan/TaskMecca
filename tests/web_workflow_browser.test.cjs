@@ -210,10 +210,22 @@ test('compact event pins preserve native input and evidence across widths, filte
     await page.keyboard.press('Escape');
     assert.equal(await cluster.evaluate(node=>node===document.activeElement),true);
     await scrollChart();
-    const short=row.locator('[data-workflow-interval]').filter({has:page.locator('span')}).first();
-    const shortBox=await short.boundingBox();
-    assert.equal(shortBox.width,3);
-    await tapAtCenter(short);
+    const bars=row.locator('.workflow-run [data-workflow-entry]');
+    const barGeometry=await bars.evaluateAll(buttons=>buttons.map(button=>{
+     const {left,top,width}=button.getBoundingClientRect();
+     const matches=offset=>document.elementFromPoint(left+offset,top+2)?.closest('[data-workflow-entry]')===button;
+     return {x:left+width/2,y:top+2,width,hits:[.25,.75,1.5,2.25,2.75].map(matches)};
+    }));
+    assert.equal(barGeometry.length,2);
+    for(const [index,bar] of barGeometry.entries()){
+     await page.mouse.click(bar.x,bar.y);
+     assert.deepEqual((await selectedEvidence()).interval,main.intervals[index]);
+     assert.equal(bar.width,3);
+     assert.ok(bar.hits.every(Boolean),'the extended neighbor target leaves the full painted bar clickable');
+     if(evidenceDir)await page.screenshot({path:path.join(evidenceDir,'compact-pins-'+language+'-'+theme+'-mouse-'+index+'.png')});
+     await page.keyboard.press('Escape');
+    }
+    await tapAtCenter(bars.first());
     await dialog.locator('.workflow-touch-choices').waitFor();
     const choices=dialog.locator('.workflow-touch-choices button');
     assert.ok(await choices.count()>=2);

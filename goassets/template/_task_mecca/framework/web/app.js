@@ -7076,6 +7076,25 @@ function workflowFloatingView(root,viewport,wf,pref,ko){
   };
   return {show,showTouch,reconcile,place:queuePlace,dispose};
 }
+function workflowFitIntervalHitAreas(canvas){
+  // Read actual button boxes in paint order. An isolated 3px display minimum
+  // can make a button wider than its source time would suggest.
+  const tracks=[...canvas.querySelectorAll('.workflow-agent-track')].map(track=>
+    [...track.querySelectorAll('.workflow-run [data-workflow-entry],.workflow-gap-paint')]
+      .map(button=>({button,rect:button.getBoundingClientRect()})));
+  for(const track of tracks){
+    track.forEach(({button,rect},index)=>{
+      if(!button.dataset.workflowEntry)return;
+      const padding=Math.max(0,12-rect.width/2);
+      const previous=track[index-1]?.rect,next=track[index+1]?.rect;
+      // Leave a pixel between expansions to allow for browser hit-test rounding.
+      const left=previous?Math.max(0,Math.min(padding,(rect.left-previous.right-1)/2)):padding;
+      const right=next?Math.max(0,Math.min(padding,(next.left-rect.right-1)/2)):padding;
+      button.style.setProperty('--workflow-hit-left',-left+'px');
+      button.style.setProperty('--workflow-hit-width',rect.width+left+right+'px');
+    });
+  }
+}
 function bindWorkflowControls(taskID,project,root){
   const pref=activityDetailPrefs(taskID,project),ko=state.language==='ko',payload=activityDetailCache.get(activityDetailKey(taskID,project)),wf=payload?.workflow;
   if(!wf)return;
@@ -7085,7 +7104,7 @@ function bindWorkflowControls(taskID,project,root){
   const viewport=root.querySelector('#workflowTimelineViewport'),canvas=root.querySelector('.workflow-timeline-canvas');
   const floating=viewport?workflowFloatingView(root,viewport,wf,pref,ko):null;if(floating){workflowFloatingViews.set(root,floating);workflowActiveFloating=floating;}
   const textMeasure=document.createElement('canvas').getContext('2d'),textWidths=new Map();
-  let labelFont='',tickFont='',plotted=null,intervalNodes=null,tracks=null,rails=null;
+  let labelFont='',tickFont='',plotted=null,intervalNodes=null,tracks=null,rails=null,intervalHitPlotWidth=null;
   const textWidth=(text,font)=>{const key=font+'|'+text;if(!textWidths.has(key)){textMeasure.font=font;textWidths.set(key,textMeasure.measureText(text).width);}return textWidths.get(key);};
   const fitLabels=()=>{
     if(!canvas)return;
@@ -7094,13 +7113,8 @@ function bindWorkflowControls(taskID,project,root){
     const labels=intervalNodes.map(item=>item.label),ticks=[...root.querySelectorAll('.activity-time-ruler span')],view=workflowViewWindow(wf,pref),span=view.end-view.start;
     if(!labelFont&&labels[0])labelFont=getComputedStyle(labels[0]).font;
     if(!tickFont&&ticks[0])tickFont=getComputedStyle(ticks[0]).font;
-    // Time geometry and cached text widths avoid a forced layout read for every
-    // interval on every pan frame. Source observations are never rescanned.
-    // Transparent hit regions stop at neighboring centers so tiny bars cannot
-    // swallow another activity's painted center, even in a dense Fit view.
-    const hitGroups=new Map();
-    intervalNodes.forEach(item=>{const track=item.button.closest('.workflow-agent-track'),key=item.button.style.top;if(!hitGroups.has(track))hitGroups.set(track,new Map());const groups=hitGroups.get(track);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(item);});
-    hitGroups.forEach(groups=>groups.forEach(items=>{items.sort((a,b)=>(a.start+a.end)-(b.start+b.end));items.forEach((item,index)=>{const pixels=Math.max(0,item.end-item.start)/span*width,center=(item.start+item.end)/2,previous=items[index-1],next=items[index+1],left=Math.min(12,previous?(center-(previous.start+previous.end)/2)/span*width/2:12),right=Math.min(12,next?((next.start+next.end)/2-center)/span*width/2:12);item.button.style.setProperty('--workflow-hit-left',(pixels/2-Math.max(pixels/2,left))+'px');item.button.style.setProperty('--workflow-hit-width',(Math.max(pixels/2,left)+Math.max(pixels/2,right))+'px');});}));
+    // Panning translates the whole track. Refit only after a new plot or width.
+    if(width!==intervalHitPlotWidth){workflowFitIntervalHitAreas(canvas);intervalHitPlotWidth=width;}
     intervalNodes.forEach(({button,label,start,end})=>{const left=view.start-Date.parse(wf.axis.start),right=view.end-Date.parse(wf.axis.start),visible=end>=left&&start<=right,pixels=Math.max(0,Math.min(end,right)-Math.max(start,left))/span*width,visibility=parseFloat(button.style.height)>=14&&pixels>=textWidth(label.textContent,labelFont)+14?'visible':'hidden';if(label.style.visibility!==visibility)label.style.visibility=visibility;const tab=visible?0:-1;if(button.tabIndex!==tab)button.tabIndex=tab;if(visible)button.removeAttribute('aria-hidden');else button.setAttribute('aria-hidden','true');});
     canvas.querySelectorAll('.workflow-gap-paint').forEach(node=>{
       const start=Number(BigInt(node.dataset.workflowVisualStart)/1000000n),end=Number(BigInt(node.dataset.workflowVisualEnd)/1000000n);
@@ -7128,7 +7142,7 @@ function bindWorkflowControls(taskID,project,root){
     const view=workflowViewWindow(wf,pref),span=view.end-view.start;
     if(!plotted||plotted.span!==span||plotted.round!==pref.round||view.start<plotted.draw.start||view.end>plotted.draw.end){
       const draw={start:Math.max(Date.parse(wf.axis.start),view.start-span),end:Math.min(Date.parse(wf.axis.end),view.end+span)};
-      canvas.innerHTML=workflowPlotHTML(wf,pref,ko,draw);plotted={start:view.start,span,draw,round:pref.round};intervalNodes=null;rails=null;tracks=[...canvas.querySelectorAll('.workflow-agent-track,.workflow-coverage-track')];
+      canvas.innerHTML=workflowPlotHTML(wf,pref,ko,draw);plotted={start:view.start,span,draw,round:pref.round};intervalNodes=null;rails=null;intervalHitPlotWidth=null;tracks=[...canvas.querySelectorAll('.workflow-agent-track,.workflow-coverage-track')];
     }else{
       const transform='translateX('+((plotted.start-view.start)/span*100)+'%)';tracks.forEach(track=>track.style.transform=transform);
       canvas.querySelectorAll('[data-workflow-tick]').forEach(tick=>tick.textContent=workflowTimeLabel(view.start+span*Number(tick.dataset.workflowTick),view,ko));
