@@ -3,15 +3,23 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+const darwinServiceTestProfile = `(version 1) (allow default) (deny process-exec (literal "/bin/launchctl")) (deny network-outbound)`
 
 func TestDarwinBuiltCLIServiceIsolation(t *testing.T) {
 	const sandbox = "/usr/bin/sandbox-exec"
@@ -45,9 +53,20 @@ func TestDarwinBuiltCLIServiceIsolation(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(management, "web", "state.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("fixture must have no Web state: %v", err)
 	}
+	t.Run("standard-library-only Go test parent", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "go", "test", "-count=1", "./testdata/a110-go-test-parent")
+		cmd.Env = append(os.Environ(), "A110_FIXTURE_CLI="+executable, "TASK_MECCA_WEB_SERVICE_TEST=")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("Go test ancestry fixture: %v\n%s", err, out)
+		}
+	})
+	t.Run("marked foreground owns its state", func(t *testing.T) {
+		testIsolatedDarwinForeground(t, sandbox, fixture, executable, management)
+	})
 
 	// Independently block launchctl and network access if the CLI guard regresses.
-	const profile = `(version 1) (allow default) (deny process-exec (literal "/bin/launchctl")) (deny network-outbound)`
 	for _, tc := range []struct {
 		args []string
 		want string
@@ -59,7 +78,7 @@ func TestDarwinBuiltCLIServiceIsolation(t *testing.T) {
 		{[]string{"uninstall", "--approve"}, "Task Mecca program uninstall complete.", 0},
 	} {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		args := append([]string{"-p", profile, executable}, tc.args...)
+		args := append([]string{"-p", darwinServiceTestProfile, executable}, tc.args...)
 		cmd := exec.CommandContext(ctx, sandbox, args...)
 		cmd.Dir = fixture
 		out, err := cmd.CombinedOutput()
@@ -80,5 +99,107 @@ func TestDarwinBuiltCLIServiceIsolation(t *testing.T) {
 	}
 	if got, err := os.ReadFile(plist); err != nil || string(got) != registration {
 		t.Fatalf("protected registration was modified: %v", err)
+	}
+}
+
+func testIsolatedDarwinForeground(t *testing.T, sandbox, fixture, executable, management string) {
+	t.Helper()
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	var sharedRequests atomic.Int32
+	shared := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sharedRequests.Add(1)
+		fmt.Fprintln(w, `{"instance_id":"shared-fixture"}`)
+	}))
+	t.Cleanup(shared.Close)
+	sharedPath := filepath.Join(management, "web", "state.json")
+	if err := os.MkdirAll(filepath.Dir(sharedPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	sharedState := []byte(fmt.Sprintf(`{"pid":42,"instance_id":"shared-fixture","local_url":%q}`, shared.URL))
+	if err := os.WriteFile(sharedPath, sharedState, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(sharedPath) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	const instanceID, token = "isolated-fixture", "isolated-control-token"
+	cmd := exec.CommandContext(ctx, sandbox, "-p", darwinServiceTestProfile, executable,
+		"web", "--foreground", "--no-open", "--web-instance-id", instanceID, "--web-control-token", token)
+	cmd.Dir = fixture
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	defer func() {
+		if !waited {
+			cancel()
+			_ = cmd.Wait()
+			t.Logf("foreground output: %s", &output)
+		}
+	}()
+	var isolated struct {
+		InstanceID string `json:"instance_id"`
+		Host       string `json:"host"`
+		Port       int    `json:"port"`
+		PID        int    `json:"pid"`
+	}
+	var privatePath string
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		paths, err := filepath.Glob(filepath.Join(tmp, "task-mecca-web-test-*", "state.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(paths) == 1 {
+			privatePath = paths[0]
+			data, err := os.ReadFile(privatePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(data, &isolated); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if isolated.InstanceID != instanceID || isolated.Host != "127.0.0.1" || isolated.Port <= 0 || isolated.Port == 18765 || isolated.PID != cmd.Process.Pid {
+		t.Fatalf("unexpected isolated state: %+v", isolated)
+	}
+	assertSharedState := func() {
+		t.Helper()
+		if got, err := os.ReadFile(sharedPath); err != nil || !bytes.Equal(got, sharedState) {
+			t.Fatalf("inherited Web state changed: %v", err)
+		}
+		if got := sharedRequests.Load(); got != 0 {
+			t.Fatalf("foreground contacted the inherited service %d times", got)
+		}
+	}
+	assertSharedState()
+	stop, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/api/admin/stop", isolated.Port), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop.Header.Set("X-Task-Mecca-Control", token)
+	response, err := http.DefaultClient.Do(stop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("stop fixture: HTTP %d", response.StatusCode)
+	}
+	err = cmd.Wait()
+	waited = true
+	if err != nil {
+		t.Fatalf("foreground shutdown: %v\n%s", err, &output)
+	}
+	assertSharedState()
+	if _, err := os.Stat(filepath.Dir(privatePath)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixture state directory was not cleaned up: %v", err)
 	}
 }

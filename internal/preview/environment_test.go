@@ -35,6 +35,7 @@ func TestChildEnvironmentDropsAllCredentialsAndParentPaths(t *testing.T){
     unsafe:=[]string{
         "PATH=/usr/bin", "LANG=ko_KR.UTF-8", "HOME=/real/user", "USERPROFILE=C:\\Users\\production",
         "TASK_MECCA_HOME=/real/user/.task-mecca","TASK_MECCA_CHANNEL=stable",
+        "TASK_MECCA_WEB_SERVICE_TEST=1",
         "TASK_MECCA_GITHUB_TOKEN=secret", "GITHUB_TOKEN=secret", "GH_TOKEN=secret",
         "TELEGRAM_BOT_TOKEN=secret","AWS_SECRET_ACCESS_KEY=secret",
         "SSH_AUTH_SOCK=/real/ssh","HTTPS_PROXY=http://real-proxy",
@@ -48,6 +49,7 @@ func TestChildEnvironmentDropsAllCredentialsAndParentPaths(t *testing.T){
     }
     required:=[]string{
         "TASK_MECCA_PREVIEW_MODE=1",
+        "TASK_MECCA_WEB_SERVICE_TEST=1",
         "TASK_MECCA_TELEGRAM_TRANSPORT=disabled",
         "TASK_MECCA_CHANNEL=dev",
         "TASK_MECCA_HOME="+filepath.Join(a.Home,".task-mecca"),

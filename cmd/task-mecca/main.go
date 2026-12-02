@@ -775,10 +775,16 @@ func run(args []string) int {
         switch action {
         case "", "start":
             if foreground {
+                var cleanup func()
+                cleanup, err = config.PrepareForeground()
+                if err != nil { break }
+                if cleanup != nil { defer cleanup() }
                 if webInstanceID=="" {
-                    if current:=webui.ServiceStatus(); current.Running {
-                        printWebState("Task Mecca Web is already running",current)
-                        break
+                    if cleanup == nil {
+                        if current:=webui.ServiceStatus(); current.Running {
+                            printWebState("Task Mecca Web is already running",current)
+                            break
+                        }
                     }
                     var id,token string
                     id,token,err=webui.NewServiceIdentity()

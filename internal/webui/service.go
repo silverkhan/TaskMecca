@@ -92,23 +92,31 @@ func NewServiceIdentity() (string,string,error) {
 }
 
 func writeServiceState(state ServiceState) error {
-    if err:=os.MkdirAll(webServiceDir(),0755); err!=nil { return err }
+    return writeServiceStateAt(webStatePath(), state)
+}
+
+func writeServiceStateAt(path string, state ServiceState) error {
+    if err:=os.MkdirAll(filepath.Dir(path),0755); err!=nil { return err }
     data,err:=json.MarshalIndent(state,"","  ")
     if err!=nil { return err }
-    tmp:=webStatePath()+".tmp"
+    tmp:=path+".tmp"
     if err=os.WriteFile(tmp,append(data,'\n'),0600); err!=nil { return err }
-    return os.Rename(tmp,webStatePath())
+    return os.Rename(tmp,path)
 }
 
 func removeServiceState(instanceID string,pid ...int) {
-    data,err:=os.ReadFile(webStatePath())
+    removeServiceStateAt(webStatePath(), instanceID, pid...)
+}
+
+func removeServiceStateAt(path, instanceID string, pid ...int) {
+    data,err:=os.ReadFile(path)
     if err!=nil { return }
     var current ServiceState
     if json.Unmarshal(data,&current)==nil {
         if instanceID!="" && current.InstanceID!=instanceID { return }
         if len(pid)>0 && pid[0]>0 && current.PID!=pid[0] { return }
     }
-    _=os.Remove(webStatePath())
+    _=os.Remove(path)
 }
 
 func readServiceState() (ServiceState,error) {

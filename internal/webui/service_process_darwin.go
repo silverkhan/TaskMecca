@@ -12,8 +12,12 @@ import (
     "path/filepath"
     "strings"
     "strconv"
+    "sync"
     "testing"
     "time"
+
+    "github.com/ebitengine/purego"
+    "golang.org/x/sys/unix"
 )
 
 const launchdWebLabel = "com.taskmecca.web"
@@ -31,7 +35,54 @@ func init() {
 func webProcessTestIsolation() bool {
     // testing.Testing also covers Go test binaries launched as helpers. The
     // environment setting carries isolation into separately built CLI binaries.
-    return testing.Testing() || os.Getenv(webServiceTestEnv) == "1"
+    return testing.Testing() || os.Getenv(webServiceTestEnv) == "1" || hasGoTestAncestor()
+}
+
+// A Go test that does not link webui cannot set the marker checked above.
+// Walk the local parent chain so that a built CLI and shell wrappers are covered.
+var hasGoTestAncestor = sync.OnceValue(func() bool {
+    lib, err := purego.Dlopen("/usr/lib/libproc.dylib", purego.RTLD_LAZY|purego.RTLD_LOCAL)
+    if err != nil {
+        return false
+    }
+    defer purego.Dlclose(lib)
+    symbol, err := purego.Dlsym(lib, "proc_pidpath")
+    if err != nil {
+        return false
+    }
+    var processPath func(int32, *byte, uint32) int32
+    purego.RegisterFunc(&processPath, symbol)
+    path := make([]byte, 4096) // PROC_PIDPATHINFO_MAXSIZE on Darwin.
+    for pid := os.Getppid(); pid > 1; {
+        n := processPath(int32(pid), &path[0], uint32(len(path)))
+        if n > 0 && n <= int32(len(path)) {
+            name := filepath.Base(strings.TrimRight(string(path[:n]), "\x00"))
+            if strings.HasSuffix(name, ".test") || (name == "go" && isGoTestDriver(pid)) {
+                return true
+            }
+        }
+        proc, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+        if err != nil || int(proc.Eproc.Ppid) == pid {
+            return false
+        }
+        pid = int(proc.Eproc.Ppid)
+    }
+    return false
+})
+
+func isGoTestDriver(pid int) bool {
+    args, err := unix.SysctlRaw("kern.procargs2", pid)
+    if err != nil || len(args) < 4 {
+        return false
+    }
+    // Darwin puts an int argc and the executable path before padded argv.
+    _, argv, ok := bytes.Cut(args[4:], []byte{0})
+    if !ok {
+        return false
+    }
+    _, afterArgv0, ok := bytes.Cut(bytes.TrimLeft(argv, "\x00"), []byte{0})
+    subcommand, _, terminated := bytes.Cut(afterArgv0, []byte{0})
+    return ok && terminated && string(subcommand) == "test"
 }
 
 var launchdWebCommand = runLaunchdWebCommand

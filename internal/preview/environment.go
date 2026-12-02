@@ -71,6 +71,7 @@ func ChildEnvironment(parent []string,env Environment) ([]string,error) {
         return nil,errors.New("Preview environment is not initialized")
     }
     safeKeys:=map[string]bool{
+        "TASK_MECCA_WEB_SERVICE_TEST":true,
         "PATH":true,"LANG":true,"LC_ALL":true,"LC_CTYPE":true,"TZ":true,
         "SYSTEMROOT":true,"WINDIR":true,"COMSPEC":true,"PATHEXT":true,
     }

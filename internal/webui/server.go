@@ -43,6 +43,7 @@ var previewBuildsProvider = func(ctx stdcontext.Context, limit int) ([]preview.B
 type projectMonitoringStartKey struct{}
 
 type Config struct {
+	statePath string
 	Project      string
 	Root         string
 	Host         string
@@ -2011,14 +2012,11 @@ func resolveWebHost(requested string) (string, string) {
 }
 
 func findListener(host string, port int) (net.Listener, int, error) {
-	if port < 1 {
-		port = DefaultPort
-	}
 	listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", host, port))
 	if err != nil {
 		return nil, 0, fmt.Errorf("Task Mecca Web cannot bind %s:%d: %w; another process may already use this port. Use --port <port> to choose another port", host, port, err)
 	}
-	return listener, port, nil
+	return listener, listener.Addr().(*net.TCPAddr).Port, nil
 }
 
 func openBrowser(url string) {
@@ -2192,6 +2190,25 @@ func configureMacTailscaleAsync(port int, instanceID string) {
 	publish(url, "serve", "", managed)
 }
 
+// PrepareForeground isolates a CLI test child's state from its inherited home.
+// The caller defers cleanup when isolation was enabled.
+func (config *Config) PrepareForeground() (cleanup func(), err error) {
+	if !webProcessTestIsolation() {
+		return nil, nil
+	}
+	dir, err := os.MkdirTemp("", "task-mecca-web-test-*")
+	if err != nil {
+		return nil, err
+	}
+	config.statePath = filepath.Join(dir, "state.json")
+	config.Host = "127.0.0.1"
+	config.OpenBrowser = false
+	if config.Port == DefaultPort {
+		config.Port = 0
+	}
+	return func() { _ = os.RemoveAll(dir) }, nil
+}
+
 func Run(config Config) error {
 	// The Preview listener must never enter the normal Tailscale/auto-host
 	// management path. Explicit loopback is mandatory for a Preview child.
@@ -2202,7 +2219,7 @@ func Run(config Config) error {
 		(config.Host == "0.0.0.0" && os.Getenv("TASK_MECCA_PREVIEW_SANDBOX") == "docker")) {
 		return errors.New("Preview Web must bind to loopback or a Docker-isolated container")
 	}
-	if config.Port <= 0 {
+	if config.Port <= 0 && config.statePath == "" {
 		config.Port = DefaultPort
 	}
 	if config.InstanceID == "" || config.ControlToken == "" {
@@ -2287,7 +2304,11 @@ func Run(config Config) error {
 	if preferredURL == "" {
 		preferredURL = tailscaleURL
 	}
-	if err = writeServiceState(ServiceState{
+	statePath := config.statePath
+	if statePath == "" {
+		statePath = webStatePath()
+	}
+	if err = writeServiceStateAt(statePath, ServiceState{
 		PID: os.Getpid(), InstanceID: config.InstanceID, ControlToken: config.ControlToken,
 		Host: requestedHost, Port: port, URL: preferredURL, LocalURL: localURL, TailscaleURL: tailscaleURL,
 		TLSEnabled: tailscaleURL != "", TLSError: tlsError,
@@ -2297,7 +2318,7 @@ func Run(config Config) error {
 		_ = primaryListener.Close()
 		return err
 	}
-	defer removeServiceState(config.InstanceID, os.Getpid())
+	defer removeServiceStateAt(statePath, config.InstanceID, os.Getpid())
 	if macTLSPending {
 		go configureMacTailscaleAsync(port, config.InstanceID)
 	}
