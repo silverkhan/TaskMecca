@@ -277,7 +277,10 @@ func overlappingTaskOperations(rows []runtimeobs.OperationBoundary, task string)
 		var prior *runtimeobs.OperationBoundary
 		switch b.Kind {
 		case "start":
-			prior, pair.start = pair.start, b
+			prior = pair.start
+			if prior == nil || b.ObservedAt.Before(prior.ObservedAt) {
+				pair.start = b
+			}
 		case "end":
 			prior, pair.end = pair.end, b
 		default:
@@ -288,18 +291,26 @@ func overlappingTaskOperations(rows []runtimeobs.OperationBoundary, task string)
 	}
 	grouped := map[actor][]endpoints{}
 	for k, pair := range pairs {
-		if !pair.ambiguous && pair.start != nil && pair.end != nil && pair.end.ObservedAt.After(pair.start.ObservedAt) &&
-			operationMeasurement(*pair.start, *pair.end, runtimeobs.OperationBoundary{}, pair.start.TaskIDs) == "task" {
-			a := actor{k.provider, k.native, k.attempt}
-			grouped[a] = append(grouped[a], pair)
+		if pair.start == nil || pair.start.Source != "current_native_boundary" || pair.start.ThreadID == "" {
+			continue
 		}
+		// A missing or unverified END supplies no bound on possible overlap.
+		// It never contributes measured time or changes the displayed endpoint.
+		if pair.ambiguous || pair.end == nil || pair.end.ObservedAt.Before(pair.start.ObservedAt) ||
+			operationMeasurement(*pair.start, *pair.end, runtimeobs.OperationBoundary{}, pair.start.TaskIDs) != "task" {
+			pair.end = nil
+		} else if pair.end.ObservedAt.Equal(pair.start.ObservedAt) {
+			continue
+		}
+		a := actor{k.provider, k.native, k.attempt}
+		grouped[a] = append(grouped[a], pair)
 	}
 	out := map[operationIdentity]bool{}
 	for _, spans := range grouped {
 		sort.Slice(spans, func(i, j int) bool { return spans[i].start.ObservedAt.Before(spans[j].start.ObservedAt) })
 		for i, a := range spans {
 			for _, b := range spans[i+1:] {
-				if !b.start.ObservedAt.Before(a.end.ObservedAt) {
+				if a.end != nil && !b.start.ObservedAt.Before(a.end.ObservedAt) {
 					break
 				}
 				left, right := a.start.TaskIDs[0], b.start.TaskIDs[0]

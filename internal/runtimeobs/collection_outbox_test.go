@@ -77,6 +77,49 @@ func TestA102ManagedAdmissionNeedsExactCurrentOperationACK(t *testing.T) {
 	}
 }
 
+func TestStaffHandoffDispatchACKMatchesScope(t *testing.T) {
+	p := t.TempDir()
+	now := time.Now().UTC()
+	r := T3Receipt{Origin: "t3_local_projection_v2", Provider: "codex", SessionID: "registrar", ThreadID: "thread",
+		NativeAttemptID: "native-attempt", RunID: "run", State: StateRunning, ObservedAt: now.Format(time.RFC3339Nano)}
+	e := ExecutionEvent{EventID: "observed", EventKind: "state", AttemptID: "attempt", Provider: r.Provider, SessionID: r.SessionID,
+		RuntimeAgentID: r.SessionID, TurnID: r.NativeAttemptID, State: r.State, ObservedAt: r.ObservedAt,
+		EvidenceSource: EvidenceT3, ObservationQuality: QualityObserved, NativeReceipt: &r}
+	if err := AppendExecutionEvent(p, e); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BindAttempt(p, e.AttemptID, "A-1", "/root/registrar", "explicit", "", nil, now); err != nil {
+		t.Fatal(err)
+	}
+	check := func(task, native, attempt, role, thread, handoff string) error {
+		return RequireHandoffDispatchACK(p, task, native, attempt, role, thread, handoff, now)
+	}
+	b := OperationBoundary{Key: "start", OperationID: "delivery", Provider: r.Provider, NativeID: r.SessionID, ThreadID: r.ThreadID,
+		AttemptID: e.AttemptID, Role: "registrar", Kind: "start", Source: "current_native_boundary", Evidence: "fixture delivery",
+		MeasurementScope: "task", Phase: "handoff_delivery", TaskIDs: []string{"A-1"}, RelatedID: "handoff"}
+	if _, _, err := AppendOperationBoundary(p, b, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := check("A-1", "registrar", "attempt", "registrar", "thread", "handoff"); err != nil {
+		t.Fatal(err)
+	}
+	scope := []string{"A-1", "registrar", "attempt", "registrar", "thread", "handoff"}
+	for i := range scope {
+		other := append([]string(nil), scope...)
+		other[i] = "different"
+		if err := check(other[0], other[1], other[2], other[3], other[4], other[5]); err == nil {
+			t.Errorf("accepted a different dispatch scope at field %d", i)
+		}
+	}
+	b.Key, b.Kind = "end", "end"
+	if _, _, err := AppendOperationBoundary(p, b, now.Add(time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if err := check("A-1", "registrar", "attempt", "registrar", "thread", "handoff"); err == nil {
+		t.Fatal("closed operation gave current mutation authority")
+	}
+}
+
 func TestA98OutboxPendingFailureRetryAndACKPreserveOriginal(t *testing.T) {
 	p := t.TempDir()
 	now := time.Now().UTC()

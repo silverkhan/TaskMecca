@@ -71,6 +71,55 @@ func TestMeasuredOperationDoesNotAllocateConcurrentOtherTask(t *testing.T) {
 	}
 }
 
+func TestMeasuredOperationWithUnboundedOtherTask(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	start := runtimeobs.OperationBoundary{ID: "start", Kind: "start", OperationID: "closed", TaskIDs: []string{"A-1"},
+		ObservedAt: now, Role: "registrar", Provider: "codex", NativeID: "native", ThreadID: "thread",
+		AttemptID: "attempt", Source: "current_native_boundary", MeasurementScope: "task"}
+	end := start
+	end.ID, end.Kind, end.ObservedAt = "end", "end", now.Add(5*time.Second)
+	for _, tc := range []struct {
+		name, task, attempt string
+		offset              time.Duration
+		ambiguous           bool
+	}{
+		{"other task starts inside", "A-2", "attempt", time.Second, true},
+		{"earlier other task still open", "A-2", "attempt", -time.Second, true},
+		{"other task starts at endpoint", "A-2", "attempt", 5 * time.Second, false},
+		{"other task starts after endpoint", "A-2", "attempt", 6 * time.Second, false},
+		{"nested operation on same task", "A-1", "attempt", time.Second, false},
+		{"different episode", "A-2", "different", time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			open := start
+			open.ID, open.OperationID, open.TaskIDs, open.AttemptID = "open", "open", []string{tc.task}, tc.attempt
+			open.ObservedAt = now.Add(tc.offset)
+			rows := []runtimeobs.OperationBoundary{start, end, open}
+			got := BuildExecutionCoverage("A-1", rows, Workflow{}, nil)
+			found := false
+			for _, item := range got.Items {
+				if item.ID != start.ID {
+					continue
+				}
+				found = true
+				if item.End == nil || !item.End.Equal(end.ObservedAt) ||
+					(item.MeasurementScope == "task") == tc.ambiguous || (item.MeasurementIssue == "cross_task_overlap") != tc.ambiguous {
+					t.Fatalf("closed interval endpoint or attribution changed: %+v", item)
+				}
+			}
+			if !found {
+				t.Fatal("closed interval disappeared")
+			}
+			other := BuildExecutionCoverage(tc.task, rows, Workflow{}, nil)
+			for _, item := range other.Items {
+				if item.ID == open.ID && (item.End != nil || item.Category != "open_start" || item.MeasurementScope != "") {
+					t.Fatalf("open endpoint must remain unmeasured: %+v", item)
+				}
+			}
+		})
+	}
+}
+
 func TestPhaseReportsKeepParticipationWithoutReplacingLegacyTiming(t *testing.T) {
 	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	start := Event{TaskID: "A-1", EventID: "a", Role: RoleWorker, Type: Implementation, Action: Start, AgentID: "native",

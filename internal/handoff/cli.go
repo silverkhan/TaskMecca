@@ -39,9 +39,12 @@ type cliOptions struct {
 	fields              string
 }
 
-func verifyStaffDelivery(project, canonical string, h Handoff, actor runtimeobs.RoleStart, opts cliOptions, now time.Time) error {
-	if opts.deliveryMessageID == "" || h.SourceAgentPath != actor.AgentPath || h.SourceAttemptID != opts.sourceAttempt || h.Applied || h.ClaimedAt != "" {
-		return errors.New("fresh prepared handoff and exact sender-owned native delivery receipt required")
+func verifyStaffDispatch(project, canonical string, h Handoff, actor runtimeobs.RoleStart, opts cliOptions, now time.Time) error {
+	if h.PreparedAt == "" || h.SourceAgentPath != actor.AgentPath || h.SourceAttemptID != opts.sourceAttempt || h.Applied || h.ClaimedAt != "" {
+		return errors.New("fresh prepared handoff and exact current sender required for dispatch")
+	}
+	if err := runtimeobs.RequireHandoffDispatchACK(project, h.TaskID, actor.Selector.SessionID, opts.sourceAttempt, actor.Role, actor.Selector.ThreadID, h.HandoffID, now); err != nil {
+		return err
 	}
 	ledger, err := runtimeobs.BuildLedger(project, 0, now)
 	if err != nil {
@@ -52,21 +55,36 @@ func verifyStaffDelivery(project, canonical string, h Handoff, actor runtimeobs.
 		if a.Terminal || a.TaskID != h.TaskID || a.BindingState != runtimeobs.BindingBound || !runtimeobs.HasObservedExecution(a) || a.NativeReceipt == nil {
 			continue
 		}
-		if a.AttemptID == h.SourceAttemptID && a.RuntimeAgentID == actor.Selector.SessionID && a.NativeReceipt.ThreadID == actor.Selector.ThreadID {
+		if a.AttemptID == h.SourceAttemptID && a.AgentPath == h.SourceAgentPath && a.RuntimeAgentID == actor.Selector.SessionID && a.NativeReceipt.ThreadID == actor.Selector.ThreadID {
 			source = a.NativeReceipt
 		}
 		if a.AttemptID == h.Target.AttemptID && a.RuntimeAgentID == h.Target.RuntimeAgentID && a.AgentPath == h.Target.AgentPath {
 			target = a.NativeReceipt
 		}
 	}
-	if source == nil || target == nil {
-		return errors.New("exact observed sender and task-bound recipient attempts required")
-	}
-	for _, r := range []*runtimeobs.T3Receipt{source, target} {
+	verifyCurrent := func(r *runtimeobs.T3Receipt) error {
+		if r == nil {
+			return errors.New("exact observed dispatch episode required")
+		}
 		live, err := runtimeobs.ReadT3Execution(runtimeobs.T3Selector{CanonicalProject: canonical, ThreadID: r.ThreadID, SessionID: r.SessionID, RuntimeAgentID: r.SessionID}, now)
 		if err != nil || live.State != runtimeobs.StateRunning || live.RunID != r.RunID || live.NativeAttemptID != r.NativeAttemptID {
-			return errors.New("current sender or recipient episode changed before dispatch acknowledgement")
+			return errors.New("current dispatch episode changed before acknowledgement")
 		}
+		return nil
+	}
+	if err := verifyCurrent(source); err != nil {
+		return err
+	}
+	// Failure and unknown status still require authority over this exact
+	// dispatch. They do not assert that the target received a native message.
+	if opts.result != "ok" {
+		return nil
+	}
+	if opts.deliveryMessageID == "" {
+		return errors.New("verified native delivery receipt required")
+	}
+	if err := verifyCurrent(target); err != nil {
+		return err
 	}
 	prepared, _ := time.Parse(time.RFC3339Nano, h.PreparedAt)
 	return runtimeobs.VerifyT3HandoffDelivery(canonical, opts.deliveryMessageID, h.TaskID, h.HandoffID, *source, *target, prepared, now)
@@ -236,6 +254,10 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	now := time.Now()
+	// Use the same spelling as the service's mutation switch.
+	opts.step = strings.ToLower(strings.TrimSpace(opts.step))
+	opts.result = strings.ToLower(strings.TrimSpace(opts.result))
+	var authorizeDispatch func(Handoff) error
 	canonical := project
 	if opts.collectionProject == "" && (action == "prepare" || action == "claim" || action == "mark" || action == "transfer" || action == "redispatch") {
 		if source, e := runtimeobs.StaffedCollectionSource(project); e != nil || source != "" {
@@ -283,40 +305,44 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			var phases []string
+			staffDispatch := scope.Staff != nil && action == "mark" && opts.step == "dispatch"
 			if scope.Staff != nil {
 				switch {
 				case action == "prepare":
 					phases = []string{"handoff_prepare"}
 				case action == "claim":
 					phases = []string{"handoff_claim"}
-				case action == "mark" && opts.step == "dispatch":
-					phases = []string{"handoff_delivery"}
 				case action == "mark" && opts.step == "applied":
 					phases = []string{"closure"}
 				}
 			}
-			if err := runtimeobs.RequireCollectionACK(project, task, actor.Selector.SessionID, opts.sourceAttempt, actor.Role, now, phases...); err != nil {
-				blocked("collection_ack", err, managedActor, true, true)
-				fmt.Fprintln(stderr, err)
-				return 1
+			if !staffDispatch {
+				if err := runtimeobs.RequireCollectionACK(project, task, actor.Selector.SessionID, opts.sourceAttempt, actor.Role, now, phases...); err != nil {
+					blocked("collection_ack", err, managedActor, true, true)
+					fmt.Fprintln(stderr, err)
+					return 1
+				}
 			}
-			if scope.Staff != nil && (action == "claim" || (action == "mark" && opts.step == "dispatch")) {
+			if scope.Staff != nil && action == "claim" {
 				h, ok, err := Inspect(project, opts.positionals[0], now)
 				if err != nil || !ok {
 					fmt.Fprintln(stderr, "exact existing staffed-fixture handoff required")
 					return 1
 				}
-				if action == "claim" {
-					if h.Target.AttemptID != opts.sourceAttempt || h.Target.RuntimeAgentID != actor.Selector.SessionID || !strings.HasPrefix(h.Steps["dispatch"].Evidence, "t3_message:") || h.DeliveryStatus != "dispatch_ok" {
-						fmt.Fprintln(stderr, "actual native delivery to current fixture claimant must be recorded first")
-						return 1
-					}
-				} else if opts.result == "ok" {
-					if err := verifyStaffDelivery(project, canonical, h, actor, opts, now); err != nil {
-						fmt.Fprintln(stderr, err)
-						return 1
-					}
+				if h.Target.AttemptID != opts.sourceAttempt || h.Target.RuntimeAgentID != actor.Selector.SessionID || !strings.HasPrefix(h.Steps["dispatch"].Evidence, "t3_message:") || h.DeliveryStatus != "dispatch_ok" {
+					fmt.Fprintln(stderr, "actual native delivery to current fixture claimant must be recorded first")
+					return 1
+				}
+			}
+			if staffDispatch {
+				if opts.result == "ok" {
 					opts.evidence = "t3_message:" + opts.deliveryMessageID
+				}
+				authorizeDispatch = func(h Handoff) error {
+					if h.TaskID != task {
+						return errors.New("staffed dispatch task changed before mutation")
+					}
+					return verifyStaffDispatch(project, canonical, h, actor, opts, time.Now())
 				}
 			}
 			if action == "prepare" && (opts.event == "worker_done" || opts.event == "worker-done") {
@@ -335,7 +361,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	}
-	if opts.deliveryMessageID != "" && (managedActor == nil || action != "mark" || opts.step != "dispatch" || opts.evidence != "t3_message:"+opts.deliveryMessageID) {
+	if opts.deliveryMessageID != "" && (authorizeDispatch == nil || opts.result != "ok") {
 		fmt.Fprintln(stderr, "native delivery message is supported only for a verified staffed-fixture dispatch")
 		return 1
 	}
@@ -463,7 +489,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "handoff mark requires <HANDOFF_ID> --step <step> --result ok|failed|unknown")
 			return 2
 		}
-		result, callErr := MarkAs(project, opts.positionals[0], opts.step, opts.result, opts.evidence, opts.sourceAttempt, now)
+		result, callErr := markAs(project, opts.positionals[0], opts.step, opts.result, opts.evidence, opts.sourceAttempt, now, authorizeDispatch)
 		if callErr != nil {
 			blocked("mark_outcome_unknown", callErr, managedActor, managedActor != nil, false)
 			fmt.Fprintln(stderr, callErr)

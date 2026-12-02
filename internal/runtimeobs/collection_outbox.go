@@ -49,6 +49,19 @@ func CollectionOutboxPath(project string) string {
 // append ACK. A point, old episode, pending append or source-only marker is
 // insufficient. Historical failed receipts are never removed by admission.
 func RequireCollectionACK(project, task, native, attempt, role string, now time.Time, phase ...string) error {
+	return requireCollectionACK(project, task, native, attempt, role, now, phase, "", "")
+}
+
+// RequireHandoffDispatchACK requires an open delivery operation for the exact
+// handoff, in addition to the current actor and task checks.
+func RequireHandoffDispatchACK(project, task, native, attempt, role, thread, handoff string, now time.Time) error {
+	if thread == "" || handoff == "" {
+		return errors.New("exact dispatch thread and handoff required")
+	}
+	return requireCollectionACK(project, task, native, attempt, role, now, []string{"handoff_delivery"}, thread, handoff)
+}
+
+func requireCollectionACK(project, task, native, attempt, role string, now time.Time, phase []string, thread, handoff string) error {
 	ledger, err := BuildLedger(project, 0, now)
 	if err != nil {
 		return err
@@ -56,6 +69,10 @@ func RequireCollectionACK(project, task, native, attempt, role string, now time.
 	matched := false
 	for _, a := range ledger.Attempts {
 		if a.AttemptID == attempt && a.RuntimeAgentID == native && workflowRolePath(a.AgentPath) == role && HasObservedExecution(a) && !a.Terminal {
+			if handoff != "" && (a.TaskID != task || a.BindingState != BindingBound || a.NativeReceipt == nil ||
+				a.NativeReceipt.ThreadID != thread || a.SessionID != native || a.CurrentState != StateRunning) {
+				continue
+			}
 			matched = true
 		}
 	}
@@ -76,6 +93,8 @@ func RequireCollectionACK(project, task, native, attempt, role string, now time.
 	}
 	type operation struct {
 		open, linked, failed bool
+		starts               int
+		start                OperationBoundary
 		last                 OperationBoundary
 	}
 	ops := map[string]operation{}
@@ -86,6 +105,8 @@ func RequireCollectionACK(project, task, native, attempt, role string, now time.
 		op := ops[b.OperationID]
 		if b.Kind == "start" {
 			op.open = true
+			op.starts++
+			op.start = b
 		}
 		if b.Kind == "end" {
 			op.open = false
@@ -119,6 +140,12 @@ func RequireCollectionACK(project, task, native, attempt, role string, now time.
 	for _, op := range ops {
 		if op.open && op.linked && !op.failed && acks["boundary:"+op.last.ID] == "ack" {
 			if len(phase) != 0 && (op.last.MeasurementScope != "task" || op.last.Phase != phase[0]) {
+				continue
+			}
+			if handoff != "" && (op.starts != 1 || op.start.ThreadID != thread || op.last.ThreadID != thread ||
+				op.start.RelatedID != handoff || op.last.RelatedID != handoff || op.start.Phase != phase[0] ||
+				op.start.MeasurementScope != "task" || len(op.start.TaskIDs) != 1 || op.start.TaskIDs[0] != task ||
+				acks["boundary:"+op.start.ID] != "ack") {
 				continue
 			}
 			return nil

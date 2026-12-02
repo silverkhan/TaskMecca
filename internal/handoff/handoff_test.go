@@ -1,6 +1,7 @@
 package handoff
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,45 @@ import (
 
 	"github.com/silverkhan/TaskMecca/internal/runtimeobs"
 )
+
+func TestStaffDispatchAuthorizationGuardsEveryStatus(t *testing.T) {
+	for _, status := range []string{"ok", "failed", "unknown"} {
+		t.Run(status, func(t *testing.T) {
+			project := t.TempDir()
+			now := time.Now().UTC()
+			h := Record{HandoffID: "handoff", RecordKind: "prepared", EventType: EventRegistrationReady,
+				TaskID: "A-1", SourceAgentPath: "/root/registrar", SourceAttemptID: "sender",
+				TargetAgentPath: "/root/controller", ObservedAt: now.Format(time.RFC3339Nano)}
+			if err := withLock(project, func() error { return appendRecordUnlocked(project, h) }); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(JournalPath(project))
+			if err != nil {
+				t.Fatal(err)
+			}
+			denied := errors.New("dispatch scope was not authorized")
+			called := false
+			_, err = markAs(project, h.HandoffID, "dispatch", status, "observed result", h.SourceAttemptID, now, func(row Handoff) error {
+				called = row.HandoffID == h.HandoffID && row.TaskID == h.TaskID && row.SourceAttemptID == h.SourceAttemptID
+				return denied
+			})
+			if !called || !errors.Is(err, denied) {
+				t.Fatalf("dispatch did not reach the exact in-lock authorization: %v", err)
+			}
+			after, err := os.ReadFile(JournalPath(project))
+			if err != nil || string(after) != string(before) {
+				t.Fatalf("refused dispatch changed journal: %v", err)
+			}
+			authorize := func(Handoff) error { return nil }
+			for _, duplicate := range []bool{false, true} {
+				got, err := markAs(project, h.HandoffID, "dispatch", status, "observed result", h.SourceAttemptID, now, authorize)
+				if err != nil || got.Duplicate != duplicate {
+					t.Fatalf("authorized dispatch or exact retry failed: %+v %v", got, err)
+				}
+			}
+		})
+	}
+}
 
 func writeSimpleTask(t *testing.T, project, id string) {
 	t.Helper()
