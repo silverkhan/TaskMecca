@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -201,17 +202,22 @@ func testIsolatedDarwinForeground(t *testing.T, sandbox, fixture, executable, ma
 	}
 	assertSharedState()
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", isolated.Port)
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	for _, endpoint := range []string{"/api/upgrade", "/api/channel-switch", "/api/admin/restart", "/api/environment/enter-pr", "/api/environment/return-dev", "/api/runtime/hooks"} {
 		request, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+endpoint, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		request.Header.Set("X-Task-Mecca-Action", "1")
-		response, err := http.DefaultClient.Do(request)
+		response, err := client.Do(request)
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, bodyErr := io.Copy(io.Discard, response.Body)
 		response.Body.Close()
+		if bodyErr != nil {
+			t.Fatal(bodyErr)
+		}
 		if response.StatusCode != http.StatusForbidden {
 			t.Fatalf("isolated %s: HTTP %d", endpoint, response.StatusCode)
 		}
@@ -221,11 +227,15 @@ func testIsolatedDarwinForeground(t *testing.T, sandbox, fixture, executable, ma
 		t.Fatal(err)
 	}
 	stop.Header.Set("X-Task-Mecca-Control", token)
-	response, err := http.DefaultClient.Do(stop)
+	response, err := client.Do(stop)
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, bodyErr := io.Copy(io.Discard, response.Body)
 	response.Body.Close()
+	if bodyErr != nil {
+		t.Fatal(bodyErr)
+	}
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("stop fixture: HTTP %d", response.StatusCode)
 	}
