@@ -80,6 +80,27 @@ func TestDarwinWebOwnershipUsesInstallationEvidence(t *testing.T) {
 	write(registration, legacyXML)
 	assert(legacy, true)
 	assert(fixture, false)
+	legacyCanonical, err := filepath.EvalSymlinks(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := preserveDarwinWebOwner(legacyCanonical); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy+".new", []byte("new verified binary"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(legacy+".new", legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(registration); err != nil {
+		t.Fatal(err)
+	}
+	assert(legacy, true)
+	if err := RemoveInstalledWebOwnership(legacy); err != nil {
+		t.Fatal(err)
+	}
+	write(registration, legacyXML)
 	if err := os.Rename(registration, registration+".copy"); err != nil {
 		t.Fatal(err)
 	}

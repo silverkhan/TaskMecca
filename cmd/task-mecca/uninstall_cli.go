@@ -71,7 +71,7 @@ func buildUninstallPlan(executable,home,management string,purge bool) (uninstall
             "Project-local agent configuration/Hooks (not modified automatically)",
             "Global Task Mecca data and project registry (unless --purge-settings)"},
     }
-    svcState,err:=webui.InspectServiceStatus()
+    svcState,err:=webui.InspectInstalledService()
     if err!=nil{return result,err}
     result.WebRunning=svcState.Running
     svc,exists,err:=webui.ManagedWebRegistration()

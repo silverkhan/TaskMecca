@@ -380,7 +380,7 @@ func run(args []string) int {
 			}
 		}
     case "upgrade":
-        if err = webui.CheckInstalledWebMutation(); err != nil { break }
+        if err = webui.PrepareInstalledWebUpgrade(); err != nil { break }
         var result maintenance.UpgradeResult
         result, err = maintenance.Upgrade(version)
         if err == nil {
@@ -389,7 +389,8 @@ func run(args []string) int {
             } else {
                 fmt.Printf("Task Mecca upgraded %s -> %s\n", result.From, result.To)
                 fmt.Printf("CLI update complete. New task-mecca commands will use %s; no CLI restart is required.\n", result.To)
-                webState:=webui.ServiceStatus()
+                webState, statusErr:=webui.InspectInstalledService()
+                if statusErr != nil { fmt.Fprintln(os.Stderr, statusErr); break }
                 if webState.Running {
                     if result.Scheduled {
                         fmt.Printf("Task Mecca Web is running on %s. Stopping it so Windows can replace the executable after this command exits...\n", webState.Version)
@@ -783,7 +784,9 @@ func run(args []string) int {
                 if cleanup != nil { defer cleanup() }
                 if webInstanceID=="" {
                     if cleanup == nil {
-                        if current:=webui.ServiceStatus(); current.Running {
+                        current, statusErr := webui.InspectInstalledService()
+                        if statusErr != nil { err = statusErr; break }
+                        if current.Running {
                             printWebState("Task Mecca Web is already running",current)
                             break
                         }
@@ -803,8 +806,8 @@ func run(args []string) int {
                 }
             }
         case "status":
-            var state webui.ServiceState
-            if webui.CheckInstalledWebMutation() == nil { state = webui.ServiceStatus() }
+            state, statusErr := webui.InspectInstalledService()
+            if statusErr != nil { err = statusErr; break }
             if !state.Running {
                 fmt.Println("Task Mecca Web is not running")
                 break

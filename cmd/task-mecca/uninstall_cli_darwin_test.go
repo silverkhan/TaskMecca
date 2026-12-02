@@ -67,15 +67,28 @@ func TestDarwinBuiltCLIServiceIsolation(t *testing.T) {
 		profile := darwinServiceTestProfile + fmt.Sprintf(` (deny file-read* (literal %q))`, registration)
 		env := append(os.Environ(), "A110_FIXTURE_CLI="+executable, "A110_FIXTURE_SANDBOX="+profile, "TASK_MECCA_WEB_SERVICE_TEST=")
 		customName := filepath.Join(fixture, "fixture-custom-runner")
-		build := exec.CommandContext(ctx, "go", "test", "-c", "-o", customName, "./testdata/a110-go-test-parent")
+		build := exec.CommandContext(ctx, "go", "test", "-c", "-ldflags=-s -w", "-o", customName, "./testdata/a110-go-test-parent")
 		if out, err := build.CombinedOutput(); err != nil {
 			t.Fatalf("compile standalone Go test: %v\n%s", err, out)
 		}
-		for _, filtered := range []string{"0", "1"} {
-			cmd := exec.CommandContext(ctx, customName, "-test.v")
-			cmd.Env = append(env, "A110_FIXTURE_FILTERED="+filtered)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("custom Go test fixture (filtered=%s): %v\n%s", filtered, err, out)
+		canonical, err := filepath.EvalSymlinks(executable)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt := canonical + ".service-owner"
+		for _, installed := range []bool{false, true} {
+			if installed {
+				if err := os.WriteFile(receipt, []byte(canonical+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Remove(receipt) })
+			}
+			for _, filtered := range []string{"0", "1"} {
+				cmd := exec.CommandContext(ctx, customName, "-test.v")
+				cmd.Env = append(env, "A110_FIXTURE_FILTERED="+filtered)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("custom Go test fixture (installed=%t, filtered=%s): %v\n%s", installed, filtered, err, out)
+				}
 			}
 		}
 	})

@@ -5,6 +5,8 @@ package webui
 import (
     "errors"
     "bytes"
+    "debug/gosym"
+    "debug/macho"
     "encoding/xml"
     "fmt"
     "os"
@@ -40,24 +42,33 @@ func webProcessTestIsolation() bool {
 
 // A Go test that does not link webui cannot set the marker checked above.
 // Walk the local parent chain so that a built CLI and shell wrappers are covered.
-var hasGoTestAncestor = sync.OnceValue(func() bool {
+var darwinProcessPath = sync.OnceValue(func() func(int32, *byte, uint32) int32 {
     lib, err := purego.Dlopen("/usr/lib/libproc.dylib", purego.RTLD_LAZY|purego.RTLD_LOCAL)
-    if err != nil {
-        return false
-    }
-    defer purego.Dlclose(lib)
+    if err != nil { return nil }
     symbol, err := purego.Dlsym(lib, "proc_pidpath")
     if err != nil {
-        return false
+        _ = purego.Dlclose(lib)
+        return nil
     }
     var processPath func(int32, *byte, uint32) int32
     purego.RegisterFunc(&processPath, symbol)
+    return processPath
+})
+
+func darwinExecutableForPID(pid int) string {
+    processPath := darwinProcessPath()
+    if processPath == nil { return "" }
     path := make([]byte, 4096) // PROC_PIDPATHINFO_MAXSIZE on Darwin.
+    n := processPath(int32(pid), &path[0], uint32(len(path)))
+    if n <= 0 || n > int32(len(path)) { return "" }
+    return strings.TrimRight(string(path[:n]), "\x00")
+}
+
+var hasGoTestAncestor = sync.OnceValue(func() bool {
     for pid := os.Getppid(); pid > 1; {
-        n := processPath(int32(pid), &path[0], uint32(len(path)))
-        if n > 0 && n <= int32(len(path)) {
-            name := filepath.Base(strings.TrimRight(string(path[:n]), "\x00"))
-            if strings.HasSuffix(name, ".test") || (name == "go" && isGoTestDriver(pid)) {
+        if executable := darwinExecutableForPID(pid); executable != "" {
+            name := filepath.Base(executable)
+            if strings.HasSuffix(name, ".test") || (name == "go" && isGoTestDriver(pid)) || isCompiledGoTest(executable) {
                 return true
             }
         }
@@ -69,6 +80,35 @@ var hasGoTestAncestor = sync.OnceValue(func() bool {
     }
     return false
 })
+
+func managedServiceStatus() (ServiceState,error) {
+    state, err := readServiceState()
+    if errors.Is(err, os.ErrNotExist) { return ServiceState{}, nil }
+    if err != nil { return ServiceState{}, err }
+    if state.PID <= 1 || int(int32(state.PID)) != state.PID { return ServiceState{}, errors.New("invalid recorded Web service PID; preserving state") }
+    live, err := unix.SysctlKinfoProc("kern.proc.pid", state.PID)
+    if errors.Is(err, unix.ESRCH) || (err == nil && live.Proc.P_pid != int32(state.PID)) { return ServiceState{}, nil }
+    if err != nil { return ServiceState{}, errors.New("cannot determine the recorded Web process; preserving state") }
+    owner, err := currentDarwinWebExecutable()
+    if err != nil { return ServiceState{}, err }
+    if !sameExecutable(owner, darwinExecutableForPID(state.PID)) { return ServiceState{}, errors.New("recorded Web process does not identify this installation; preserving state") }
+    state.Running = healthState(state)
+    return state,nil
+}
+
+func inspectManagedServiceStatus() (ServiceState,error) { return managedServiceStatus() }
+
+func isCompiledGoTest(executable string) bool {
+    file, err := macho.Open(executable)
+    if err != nil { return false }
+    defer file.Close()
+    text, pcln := file.Section("__text"), file.Section("__gopclntab")
+    if text == nil || pcln == nil || pcln.Size > 32*1024*1024 { return false }
+    data, err := pcln.Data()
+    if err != nil { return false }
+    table, err := gosym.NewTable(nil, gosym.NewLineTable(data, text.Addr))
+    return err == nil && table.LookupFunc("testing.(*M).Run") != nil
+}
 
 func isGoTestDriver(pid int) bool {
     args, err := unix.SysctlRaw("kern.procargs2", pid)
@@ -92,9 +132,6 @@ func runLaunchdWebCommand(action string, args ...string) ([]byte, error) {
         return nil, errWebProcessTestIsolation
     }
     cmd := exec.Command("/bin/launchctl", append([]string{action}, args...)...)
-    if action == "print" {
-        return nil, cmd.Run()
-    }
     return cmd.CombinedOutput()
 }
 
@@ -107,10 +144,8 @@ func launchdWebTarget() string {
 }
 
 func launchdWebPlistPath() string {
-    home,err:=os.UserHomeDir()
-    if err!=nil || home=="" {
-        return filepath.Join(webServiceDir(),launchdWebLabel+".plist")
-    }
+    home,err:=darwinAccountHome()
+    if err!=nil { return "" }
     return filepath.Join(home,"Library","LaunchAgents",launchdWebLabel+".plist")
 }
 
@@ -151,24 +186,62 @@ func renderLaunchdPlist(exe string,args []string,project string) string {
     return b.String()
 }
 
-func launchdWebLoaded() bool {
-    _,err:=launchdWebCommand("print",launchdWebTarget())
-    return err==nil
+func launchdRegistration(exe, path string) (bool, error) {
+    if path == "" { return false, errors.New("cannot determine the macOS account LaunchAgent path") }
+    if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) { return false, nil } else if err != nil { return false, err }
+    if !ownsLegacyDarwinRegistration(exe, readOwnedServiceFile(path, 64*1024)) {
+        return false, fmt.Errorf("launchd registration at %s does not identify this installation; preserving it", path)
+    }
+    return true, nil
 }
 
-// ManagedWebRegistration is read-only. It refuses to treat arbitrary user
-// LaunchAgents as Task Mecca owned, even if their filename matches.
+func checkLaunchdWebJob(exe, plist string, registered bool) (bool, error) {
+    output, err := launchdWebCommand("print", launchdWebTarget())
+    if err != nil {
+        // Only launchctl's explicit service-not-found response permits start.
+        var status interface{ ExitCode() int }
+        const launchctlServiceNotFound = 113
+        if errors.As(err, &status) && (status.ExitCode() == int(unix.ESRCH) || status.ExitCode() == launchctlServiceNotFound) &&
+            strings.Contains(string(output), "Could not find service \""+launchdWebLabel+"\"") { return false, nil }
+        return false, errors.New("cannot determine the loaded Task Mecca launchd job; preserving it")
+    }
+    path, program := "", ""
+    seenPath, seenProgram := false, false
+    for _, line := range strings.Split(string(output), "\n") {
+        if strings.HasPrefix(line, "\tpath = ") {
+            if seenPath { return false, errors.New("ambiguous loaded launchd path; preserving it") }
+            seenPath = true
+            path = strings.TrimPrefix(line,"\tpath = ")
+        }
+        if strings.HasPrefix(line, "\tprogram = ") {
+            if seenProgram { return false, errors.New("ambiguous loaded launchd program; preserving it") }
+            seenProgram = true
+            program = strings.TrimPrefix(line,"\tprogram = ")
+        }
+    }
+    canonicalPlist, err := filepath.EvalSymlinks(plist)
+    if !registered || err != nil || !sameExecutable(canonicalPlist, path) || !sameExecutable(exe, program) {
+        return false, errors.New("loaded Task Mecca launchd job does not identify this installation; preserving it")
+    }
+    return true, nil
+}
+
+var currentDarwinWebExecutable = func() (string, error) {
+    exe, err := os.Executable()
+    if err != nil { return "", err }
+    return filepath.EvalSymlinks(exe)
+}
+
+// ManagedWebRegistration reports only the installed CLI's registration.
 func ManagedWebRegistration() (string, bool, error) {
     if webProcessTestIsolation() { return "",false,nil }
+    exe, err := currentDarwinWebExecutable()
+    if err != nil { return "", false, err }
     path := launchdWebPlistPath()
-    data, err := os.ReadFile(path)
-    if errors.Is(err, os.ErrNotExist) { return path, false, nil }
-    if err != nil { return path, false, err }
-    if !strings.Contains(string(data), "<key>Label</key><string>"+launchdWebLabel+"</string>") ||
-       !strings.Contains(string(data), "<key>ProgramArguments</key>") {
-        return path, false, fmt.Errorf("unrecognized launchd service at %s; preserving it", path)
-    }
-    return path, true, nil
+    owned, err := launchdRegistration(exe, path)
+    if err != nil { return "", false, err }
+    if _, err := checkLaunchdWebJob(exe, path, owned); err != nil { return "", false, err }
+    return path, owned, nil
 }
 
 // RemoveManagedWebRegistration is called only after StopService succeeds.
@@ -176,12 +249,22 @@ func ManagedWebRegistration() (string, bool, error) {
 func RemoveManagedWebRegistration() error {
     path, owned, err := ManagedWebRegistration()
     if err != nil || !owned { return err }
-    if launchdWebLoaded() { return fmt.Errorf("Task Mecca launchd service still loaded; refusing to remove %s", path) }
+    active, err := managedWebProcessActive()
+    if err != nil { return err }
+    if active { return fmt.Errorf("Task Mecca launchd service still loaded; refusing to remove %s", path) }
     return os.Remove(path)
 }
 
 func stopManagedWebProcess() error {
-    if !launchdWebLoaded() { return nil }
+    if webProcessTestIsolation() { return nil }
+    exe, err := currentDarwinWebExecutable()
+    if err != nil { return err }
+    return stopLaunchdWebJob(exe, launchdWebPlistPath())
+}
+
+func stopLaunchdWebJob(exe, path string) error {
+    active, err := inspectLaunchdWebTarget(exe, path)
+    if err != nil || !active { return err }
     output,err:=launchdWebCommand("bootout",launchdWebTarget())
     if err!=nil {
         msg:=strings.TrimSpace(string(output))
@@ -195,17 +278,23 @@ func stopManagedWebProcess() error {
 
 func startManagedWebProcess(exe string,args []string,project string) error {
     if webProcessTestIsolation() { return errWebProcessTestIsolation }
+    active, err := managedWebProcessActive()
+    if err != nil { return err }
     if err:=os.MkdirAll(webServiceDir(),0755); err!=nil { return err }
     plistPath:=launchdWebPlistPath()
     if err:=os.MkdirAll(filepath.Dir(plistPath),0755); err!=nil { return err }
 
-    if launchdWebLoaded() {
+    if active {
         if err:=stopManagedWebProcess(); err!=nil { return err }
         time.Sleep(100*time.Millisecond)
     }
 
-    tmp:=plistPath+".tmp"
-    if err:=os.WriteFile(tmp,[]byte(renderLaunchdPlist(exe,args,project)),0644); err!=nil { return err }
+    file, err := os.CreateTemp(filepath.Dir(plistPath), ".task-mecca-launch-agent-*")
+    if err != nil { return err }
+    tmp := file.Name()
+    defer os.Remove(tmp)
+    _, writeErr := file.WriteString(renderLaunchdPlist(exe,args,project))
+    if err := errors.Join(writeErr, file.Close()); err != nil { return err }
     if err:=os.Rename(tmp,plistPath); err!=nil { return err }
 
     output,err:=launchdWebCommand("bootstrap",launchdUserDomain(),plistPath)
@@ -219,21 +308,29 @@ func startManagedWebProcess(exe string,args []string,project string) error {
     return nil
 }
 
-func managedWebProcessActive() bool {
-    return launchdWebLoaded()
+func managedWebProcessActive() (bool,error) {
+    if webProcessTestIsolation() { return false,nil }
+    exe, err := currentDarwinWebExecutable()
+    if err != nil { return false, err }
+    return inspectLaunchdWebTarget(exe, launchdWebPlistPath())
+}
+
+func inspectLaunchdWebTarget(exe,path string) (bool,error) {
+    owned, err := launchdRegistration(exe, path)
+    if err != nil { return false, err }
+    return checkLaunchdWebJob(exe, path, owned)
 }
 
 func prepareManagedWebRestart() (bool,error) {
     if webProcessTestIsolation() { return false,errWebProcessTestIsolation }
-    if !launchdWebLoaded() { return false,nil }
     // The LaunchAgent uses KeepAlive=true. Once the current web process
     // exits after a graceful shutdown, launchd starts the upgraded binary.
-    return true,nil
+    return managedWebProcessActive()
 }
 
 func launchdRollbackScript(exe,previous,targetInstance string,port int) string {
     if webProcessTestIsolation() { return "exit 1" }
-    return launchdRollbackScriptWithKickstart(exe,previous,targetInstance,port,30,launchdWebKickstartCommand())
+    return renderLaunchdRollbackScript(exe,previous,targetInstance,port,30,launchdRollbackOwnershipGuard(exe),launchdWebKickstartCommand())
 }
 
 func shQuote(value string) string { return "'" + strings.ReplaceAll(value,"'","'\\''") + "'" }
@@ -241,10 +338,23 @@ func shQuote(value string) string { return "'" + strings.ReplaceAll(value,"'","'
 func launchdWebKickstartCommand() string {
     return "/bin/launchctl kickstart -k "+shQuote(launchdWebTarget())
 }
+
+func launchdRollbackOwnershipGuard(exe string) string {
+    // Recheck just before the delayed watchdog mutates the executable or job.
+    // Only the two top-level identity fields leave the launchctl pipeline.
+    query := "/bin/launchctl print " + shQuote(launchdWebTarget()) + " 2>/dev/null | /usr/bin/awk "
+    return "job_program=$(" + query + shQuote(`/^\tprogram = / { print substr($0,12) }`) +"); " +
+        "job_path=$(" + query + shQuote(`/^\tpath = / { print substr($0,9) }`) + "); " +
+        "[ \"$job_program\" -ef " + shQuote(exe) + " ] && [ \"$job_path\" -ef " + shQuote(launchdWebPlistPath()) + " ] || exit 1; "
+}
 // The production wrapper always supplies the fixed LaunchAgent restart command.
 // Execution fixtures inject a non-destructive command explicitly; management-home
 // isolation alone cannot isolate launchctl's fixed gui/UID/com.taskmecca.web job.
 func launchdRollbackScriptWithKickstart(exe,previous,targetInstance string,port,attempts int,kickstartCommand string) string {
+    return renderLaunchdRollbackScript(exe,previous,targetInstance,port,attempts,"",kickstartCommand)
+}
+
+func renderLaunchdRollbackScript(exe,previous,targetInstance string,port,attempts int,ownershipGuard,kickstartCommand string) string {
     health:="http://127.0.0.1:"+strconv.Itoa(port)+"/api/health"
     notice:=upgradeRecoveryPath()
     // The watchdog starts before the current server shuts down. A plain 200
@@ -253,6 +363,7 @@ func launchdRollbackScriptWithKickstart(exe,previous,targetInstance string,port,
     probe:="/usr/bin/curl -fsS --max-time 1 "+shQuote(health)+" 2>/dev/null | /usr/bin/grep -F "+shQuote("\\\"instance_id\\\":\\\""+targetInstance+"\\\"")+" >/dev/null 2>&1"
     rollbackID:="rollback-$(/bin/date -u +%Y%m%dT%H%M%SZ)-$"
     return "i=0; while [ $i -lt "+strconv.Itoa(attempts)+" ]; do sleep 1; if "+probe+"; then exit 0; fi; i=$((i+1)); done; " +
+        ownershipGuard +
         "/bin/cp "+shQuote(previous)+" "+shQuote(exe)+"; /bin/chmod +x "+shQuote(exe)+"; /bin/mkdir -p "+shQuote(filepath.Dir(notice))+"; " +
         "/usr/bin/printf '%s\\n' '{\"id\":\"'"+rollbackID+"'\",\"status\":\"rolled_back\",\"at\":\"'$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)'\",\"message\":\"Upgraded Web failed health check; previous binary restored.\"}' > "+shQuote(notice)+"; " +
       kickstartCommand
@@ -261,6 +372,9 @@ func launchdRollbackScriptWithKickstart(exe,previous,targetInstance string,port,
 func launchdRollbackWatchdog(exe,previous,targetInstance string,port int) error {
     if previous=="" { return nil }
     if webProcessTestIsolation() { return errWebProcessTestIsolation }
+    active, err := managedWebProcessActive()
+    if err != nil { return err }
+    if !active { return errors.New("Task Mecca launchd job disappeared before rollback watchdog start") }
     cmd:=exec.Command("/bin/sh","-c",launchdRollbackScript(exe,previous,targetInstance,port))
     cmd.Stdout=os.Stdout
     cmd.Stderr=os.Stderr

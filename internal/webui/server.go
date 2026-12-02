@@ -1586,6 +1586,12 @@ func handler(project, root, version, instanceID, controlToken string, restartCh 
 			}
 			expectedVersion = request.ExpectedVersion
 		}
+		if restartCh != nil && !webProcessTestIsolation() {
+			if err := PrepareInstalledWebUpgrade(); err != nil {
+				writeJSON(w, map[string]any{"error": err.Error()}, http.StatusConflict)
+				return
+			}
+		}
 		if !upgradeTracker.begin() {
 			writeJSON(w, map[string]any{"error": "update already in progress", "status": upgradeTracker.snapshot()}, 409)
 			return

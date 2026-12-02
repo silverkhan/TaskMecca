@@ -174,6 +174,16 @@ func InspectServiceStatus() (ServiceState, error) {
     return state,nil
 }
 
+// InspectInstalledService validates the registered job and recorded process
+// without changing the shared state directory.
+func InspectInstalledService() (ServiceState, error) {
+    if webProcessTestIsolation() { return ServiceState{}, nil }
+    if _,err := managedWebProcessActive(); err != nil { return ServiceState{}, err }
+    state,err := inspectManagedServiceStatus()
+    state.ControlToken = ""
+    return state,err
+}
+
 func ServiceStatus() ServiceState {
     state,err:=readServiceState()
     if err!=nil { return ServiceState{} }
@@ -206,7 +216,11 @@ func StartService(config Config) (ServiceState,error) {
     if webProcessTestIsolation() {
         return ServiceState{}, errWebProcessTestIsolation
     }
-    if current:=ServiceStatus(); current.Running {
+    if _, err := managedWebProcessActive(); err != nil { return ServiceState{},err }
+    current, err := managedServiceStatus()
+    if err != nil { return ServiceState{}, err }
+    if current.Running {
+        current.ControlToken = ""
         if config.OpenBrowser { openBrowser(current.URL) }
         return current,nil
     }
@@ -245,19 +259,19 @@ func StartService(config Config) (ServiceState,error) {
 }
 
 func StopService() (ServiceState,error) {
-    // Inherited service state may point at the live HTTP stop endpoint.
-    var state ServiceState
-    if !webProcessTestIsolation() {
-        state = serviceStatusWithToken()
-    }
+    if webProcessTestIsolation() { return ServiceState{}, nil }
+    active, err := managedWebProcessActive()
+    if err != nil { return ServiceState{}, err }
+    state, err := managedServiceStatus()
+    if err != nil { return ServiceState{}, err }
     if !state.Running {
-        if managedWebProcessActive() {
+        if active {
             if err:=stopManagedWebProcess(); err!=nil { return state,err }
         }
         return state,nil
     }
 
-    if managedWebProcessActive() {
+    if active {
         if state.TailscaleManaged {
             if err:=disableOwnedTailscaleServe(state.Port); err!=nil { return state,err }
         }
@@ -309,7 +323,9 @@ func RestartService(config Config) (ServiceState,error) {
     if webProcessTestIsolation() {
         return ServiceState{}, errWebProcessTestIsolation
     }
-    current:=serviceStatusWithToken()
+    if _, err := managedWebProcessActive(); err != nil { return ServiceState{}, err }
+    current, err := managedServiceStatus()
+    if err != nil { return ServiceState{}, err }
     if current.Running {
         if config.Host=="" || config.Host=="auto" {
             config.Host=NormalizeManagedHost(current.Host)
