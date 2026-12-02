@@ -12,7 +12,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -56,10 +58,24 @@ func TestDarwinBuiltCLIServiceIsolation(t *testing.T) {
 	t.Run("standard-library-only Go test parent", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "go", "test", "-count=1", "./testdata/a110-go-test-parent")
-		cmd.Env = append(os.Environ(), "A110_FIXTURE_CLI="+executable, "TASK_MECCA_WEB_SERVICE_TEST=")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("Go test ancestry fixture: %v\n%s", err, out)
+		account, err := user.LookupId(strconv.Itoa(os.Getuid()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		registration := filepath.Join(account.HomeDir, "Library", "LaunchAgents", "com.taskmecca.web.plist")
+		profile := darwinServiceTestProfile + fmt.Sprintf(` (deny file-read* (literal %q))`, registration)
+		env := append(os.Environ(), "A110_FIXTURE_CLI="+executable, "A110_FIXTURE_SANDBOX="+profile, "TASK_MECCA_WEB_SERVICE_TEST=")
+		customName := filepath.Join(fixture, "fixture-custom-runner")
+		build := exec.CommandContext(ctx, "go", "test", "-c", "-o", customName, "./testdata/a110-go-test-parent")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("compile standalone Go test: %v\n%s", err, out)
+		}
+		for _, filtered := range []string{"0", "1"} {
+			cmd := exec.CommandContext(ctx, customName, "-test.v")
+			cmd.Env = append(env, "A110_FIXTURE_FILTERED="+filtered)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("custom Go test fixture (filtered=%s): %v\n%s", filtered, err, out)
+			}
 		}
 	})
 	t.Run("marked foreground owns its state", func(t *testing.T) {
@@ -72,10 +88,14 @@ func TestDarwinBuiltCLIServiceIsolation(t *testing.T) {
 		want string
 		code int
 	}{
+		{nil, "managed Web processes are disabled in test isolation", 2},
 		{[]string{"web", "start"}, "managed Web processes are disabled in test isolation", 2},
 		{[]string{"web", "restart"}, "managed Web processes are disabled in test isolation", 2},
 		{[]string{"web", "stop"}, "Task Mecca Web is not running", 0},
-		{[]string{"uninstall", "--approve"}, "Task Mecca program uninstall complete.", 0},
+		{[]string{"web", "logs"}, "managed Web processes are disabled in test isolation", 2},
+		{[]string{"upgrade"}, "managed Web processes are disabled in test isolation", 2},
+		{[]string{"channel", "dev"}, "managed Web processes are disabled in test isolation", 2},
+		{[]string{"uninstall", "--approve"}, "managed Web processes are disabled in test isolation", 2},
 	} {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		args := append([]string{"-p", darwinServiceTestProfile, executable}, tc.args...)
@@ -94,8 +114,8 @@ func TestDarwinBuiltCLIServiceIsolation(t *testing.T) {
 			t.Fatalf("%v: code %d, output %q, want code %d and %q", tc.args, code, out, tc.code, tc.want)
 		}
 	}
-	if _, err := os.Stat(executable); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("fixture binary was not uninstalled: %v", err)
+	if _, err := os.Stat(executable); err != nil {
+		t.Fatalf("isolated uninstall did not preserve the fixture binary: %v", err)
 	}
 	if got, err := os.ReadFile(plist); err != nil || string(got) != registration {
 		t.Fatalf("protected registration was modified: %v", err)
@@ -180,7 +200,23 @@ func testIsolatedDarwinForeground(t *testing.T, sandbox, fixture, executable, ma
 		}
 	}
 	assertSharedState()
-	stop, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/api/admin/stop", isolated.Port), nil)
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", isolated.Port)
+	for _, endpoint := range []string{"/api/upgrade", "/api/channel-switch", "/api/admin/restart", "/api/environment/enter-pr", "/api/environment/return-dev", "/api/runtime/hooks"} {
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+endpoint, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("X-Task-Mecca-Action", "1")
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusForbidden {
+			t.Fatalf("isolated %s: HTTP %d", endpoint, response.StatusCode)
+		}
+	}
+	stop, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/admin/stop", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

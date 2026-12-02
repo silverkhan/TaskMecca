@@ -35,7 +35,7 @@ func init() {
 func webProcessTestIsolation() bool {
     // testing.Testing also covers Go test binaries launched as helpers. The
     // environment setting carries isolation into separately built CLI binaries.
-    return testing.Testing() || os.Getenv(webServiceTestEnv) == "1" || hasGoTestAncestor()
+    return testing.Testing() || os.Getenv(webServiceTestEnv) == "1" || PreviewMode() || !darwinWebInstallation() || hasGoTestAncestor()
 }
 
 // A Go test that does not link webui cannot set the marker checked above.

@@ -256,6 +256,7 @@ func run(args []string) int {
             fmt.Fprintln(os.Stderr,"channel takes zero arguments or one of: stable, dev")
             return 2
         }
+        if err = webui.CheckInstalledWebMutation(); err != nil { break }
         before:=maintenance.CurrentChannel()
         if err=maintenance.SetChannel(positional[0]); err==nil {
             after:=maintenance.CurrentChannel()
@@ -379,6 +380,7 @@ func run(args []string) int {
 			}
 		}
     case "upgrade":
+        if err = webui.CheckInstalledWebMutation(); err != nil { break }
         var result maintenance.UpgradeResult
         result, err = maintenance.Upgrade(version)
         if err == nil {
@@ -801,7 +803,8 @@ func run(args []string) int {
                 }
             }
         case "status":
-            state:=webui.ServiceStatus()
+            var state webui.ServiceState
+            if webui.CheckInstalledWebMutation() == nil { state = webui.ServiceStatus() }
             if !state.Running {
                 fmt.Println("Task Mecca Web is not running")
                 break
@@ -829,7 +832,7 @@ func run(args []string) int {
                 if state.PID==0 { fmt.Println("Task Mecca Web is not running") } else { fmt.Println("Task Mecca Web stopped") }
             }
         case "logs":
-            err=webui.StreamLogs(os.Stdout,follow)
+            if err = webui.CheckInstalledWebMutation(); err == nil { err=webui.StreamLogs(os.Stdout,follow) }
         default:
             fmt.Fprintln(os.Stderr,"unknown web action: "+action+" (use status, restart, stop, or logs)")
             return 2

@@ -34,6 +34,7 @@ func managedWebProcessActive() bool { return false }
 // Non-macOS managed Web servers do not install a persistent launchd unit.
 func ManagedWebRegistration() (string, bool, error) { return "", false, nil }
 func RemoveManagedWebRegistration() error { return nil }
+func RemoveInstalledWebOwnership(string) error { return nil }
 
 func stopManagedWebProcess() error { return nil }
 

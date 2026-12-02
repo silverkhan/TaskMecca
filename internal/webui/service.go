@@ -165,6 +165,7 @@ func NormalizeManagedHost(host string) string {
 // InspectServiceStatus does not remove stale state or modify any file.
 // Uninstall --dry-run must be strictly read-only, including a stale Web PID.
 func InspectServiceStatus() (ServiceState, error) {
+    if webProcessTestIsolation() { return ServiceState{}, nil }
     state, err := readServiceState()
     if errors.Is(err, os.ErrNotExist) { return ServiceState{},nil }
     if err != nil { return ServiceState{},err }
@@ -191,6 +192,15 @@ func serviceStatusWithToken() ServiceState {
 }
 
 var errWebProcessTestIsolation = errors.New("managed Web processes are disabled in test isolation")
+
+// CheckInstalledWebMutation guards CLI operations that also modify the
+// installation or user-global settings outside the Web service manager.
+func CheckInstalledWebMutation() error {
+    if webProcessTestIsolation() {
+        return errWebProcessTestIsolation
+    }
+    return nil
+}
 
 func StartService(config Config) (ServiceState,error) {
     if webProcessTestIsolation() {

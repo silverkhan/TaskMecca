@@ -2200,13 +2200,29 @@ func (config *Config) PrepareForeground() (cleanup func(), err error) {
 	if err != nil {
 		return nil, err
 	}
+	global := isGlobalWebRoot(config.Project)
+	parentHome, hadParentHome := os.LookupEnv("TASK_MECCA_HOME")
+	if err := os.Setenv("TASK_MECCA_HOME", dir); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	if global {
+		config.Project = GlobalWebRoot()
+	}
 	config.statePath = filepath.Join(dir, "state.json")
 	config.Host = "127.0.0.1"
 	config.OpenBrowser = false
 	if config.Port == DefaultPort {
 		config.Port = 0
 	}
-	return func() { _ = os.RemoveAll(dir) }, nil
+	return func() {
+		if hadParentHome {
+			_ = os.Setenv("TASK_MECCA_HOME", parentHome)
+		} else {
+			_ = os.Unsetenv("TASK_MECCA_HOME")
+		}
+		_ = os.RemoveAll(dir)
+	}, nil
 }
 
 func Run(config Config) error {
@@ -2240,6 +2256,21 @@ func Run(config Config) error {
 	if err != nil {
 		return err
 	}
+	if config.statePath != "" {
+		isolatedHandler := handler
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				switch r.URL.Path {
+				case "/api/upgrade", "/api/channel-switch", "/api/admin/restart", "/api/environment/enter-pr", "/api/environment/return-dev", "/api/runtime/hooks":
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": errWebProcessTestIsolation.Error()})
+					return
+				}
+			}
+			isolatedHandler.ServeHTTP(w, r)
+		})
+	}
 
 	requestedHost := strings.TrimSpace(config.Host)
 	autoMode := requestedHost == "" || strings.EqualFold(requestedHost, "auto")
@@ -2262,12 +2293,12 @@ func Run(config Config) error {
 		}
 		localURL = fmt.Sprintf("http://127.0.0.1:%d/", port)
 
-		if runtime.GOOS == "darwin" {
+		if runtime.GOOS == "darwin" && !webProcessTestIsolation() {
 			// Publish the local listener and health before querying/reconfiguring
 			// Tailscale. On failure, the existing local Web must remain usable.
 			macTLSPending = true
 			tailscaleMode = "initializing"
-		} else if autoTailscaleIPv4Provider() != "" {
+		} else if runtime.GOOS != "darwin" && autoTailscaleIPv4Provider() != "" {
 			// Windows/Linux HTTPS setup can involve a slow first certificate
 			// provision. Publish the local service first and finish HTTPS in
 			// the background so startup success never depends on that latency.
@@ -2331,7 +2362,7 @@ func Run(config Config) error {
 		fmt.Println("tailscale: " + tailscaleURL)
 	} else if directTLSPending || macTLSPending {
 		fmt.Println("tailscale HTTPS: initializing in background")
-	} else if autoMode && tailscaleIPv4() != "" {
+	} else if autoMode && !webProcessTestIsolation() && tailscaleIPv4() != "" {
 		fmt.Println("tailscale HTTPS: unavailable")
 		if tlsError != "" {
 			fmt.Println("  " + tlsError)
