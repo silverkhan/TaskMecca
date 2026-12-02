@@ -17,6 +17,7 @@ import (
 	"github.com/silverkhan/TaskMecca/internal/activity"
 	"github.com/silverkhan/TaskMecca/internal/backlog"
 	"github.com/silverkhan/TaskMecca/internal/handoffjournal"
+	"github.com/silverkhan/TaskMecca/internal/rolepolicy"
 	"github.com/silverkhan/TaskMecca/internal/runtimeobs"
 )
 
@@ -46,6 +47,7 @@ func runRuntimeBoundaryCLI(args []string, out, stderr io.Writer) int {
 	attempt := f.String("attempt", "", "exact observed runtime attempt")
 	task := f.String("task", "", "list task filter")
 	tasks := f.String("tasks", "", "comma-separated canonical task associations")
+	measureTask := f.Bool("measure-task", false, "observe active work for one exactly bound task (START/END only)")
 	evidence := f.String("evidence", "", "actual boundary evidence")
 	explanation := f.String("explanation", "", "one concrete sentence about the actual operation; original evidence stays separate")
 	language := f.String("language", "", "explicit explanation language: ko|en")
@@ -114,14 +116,18 @@ func runRuntimeBoundaryCLI(args []string, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	matched := false
+	var matched *runtimeobs.Attempt
 	for _, a := range ledger.Attempts {
 		if a.AttemptID == *attempt && a.SessionID == *native && !a.Terminal && a.NativeReceipt != nil && a.NativeReceipt.NativeAttemptID == receipt.NativeAttemptID && a.NativeReceipt.RunID == receipt.RunID {
-			matched = true
+			if matched != nil {
+				fmt.Fprintln(stderr, "ambiguous current observed attempt")
+				return 1
+			}
+			matched = &a
 			break
 		}
 	}
-	if !matched {
+	if matched == nil {
 		fmt.Fprintln(stderr, "exact current observed attempt required; this command never self-binds")
 		return 1
 	}
@@ -187,6 +193,14 @@ func runRuntimeBoundaryCLI(args []string, out, stderr io.Writer) int {
 		}
 		b.TaskIDs = append(b.TaskIDs, h.TaskID)
 	}
+	if *measureTask && (*kind == "start" || *kind == "end") {
+		if !taskBoundaryMatches(*matched, b) && !currentRegistrarRegistration(*project, b) {
+			fmt.Fprintln(stderr, "measured work requires current observed task and role binding")
+			return 1
+		}
+		b.MeasurementScope = "task"
+		b.AssignmentID = matched.BindingEvidence["assignment_id"]
+	}
 	b, err = runtimeobs.PrepareOperationBoundary(b, now)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -216,6 +230,46 @@ func runRuntimeBoundaryCLI(args []string, out, stderr io.Writer) int {
 	return 0
 }
 
+func taskBoundaryMatches(a runtimeobs.Attempt, b runtimeobs.OperationBoundary) bool {
+	role := rolepolicy.Role(a.AgentPath)
+	if a.AgentPath == "/root/registrar" {
+		role = "registrar"
+	}
+	return a.BindingState == runtimeobs.BindingBound && runtimeobs.HasObservedExecution(a) &&
+		a.Provider == b.Provider && a.RuntimeAgentID == b.NativeID && a.SessionID == b.NativeID &&
+		role == b.Role && len(b.TaskIDs) == 1 && a.TaskID == b.TaskIDs[0]
+}
+
+func currentRegistrarRegistration(project string, b runtimeobs.OperationBoundary) bool {
+	if b.Role != "registrar" || len(b.TaskIDs) != 1 {
+		return false
+	}
+	rows, err := runtimeobs.ReadOperationBoundaries(project)
+	if err != nil {
+		return false
+	}
+	for _, row := range rows {
+		if row.Role != b.Role || row.Provider != b.Provider || row.ThreadID != b.ThreadID || row.NativeID != b.NativeID || row.AttemptID != b.AttemptID || row.Source != "registration_apply" || row.Kind != "task_link" {
+			continue
+		}
+		for _, item := range row.RegistrationItems {
+			if item.TaskID != b.TaskIDs[0] || item.EventID != backlog.LifecycleEventID(item.TaskID, "registered", "cli-batch:"+row.RequestID+":"+item.Key) {
+				continue
+			}
+			scan, err := backlog.ReadLifecycleTransitions(project)
+			if err != nil {
+				return false
+			}
+			for _, event := range scan.Events {
+				if event.AttemptID == b.AttemptID && event.Actor == "/root/registrar" && matchesBatchEvent(event, row.RequestID, batchTask{ID: item.TaskID, EventID: item.EventID}) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func boundaryRoleMatches(role, name string) bool {
 	patterns := map[string]string{"controller": `Controller`, "registrar": `Registrar`, "worker": `Worker_[A-Za-z0-9]+_G[1-9][0-9]*`, "reviewer": `Reviewer_[A-Za-z0-9]+_G[1-9][0-9]*`}
 	pattern, ok := patterns[role]
@@ -226,20 +280,23 @@ func boundaryRoleMatches(role, name string) bool {
 // extra reporting call is necessary. Each real invocation has a distinct stable
 // operation identity, while RequestID groups retries of the same registration.
 type registrationBoundary struct {
-	hostProject  string
-	requestKey   string
-	startReceipt runtimeobs.T3Receipt
-	nativeName   string
-	identityLost bool
-	project      string
-	base         runtimeobs.OperationBoundary
-	stderr       io.Writer
-	firstError   error
-	failedKey    string
-	disabled     bool
-	finished     bool
-	started      bool
-	ended        bool
+	bestEffort        bool
+	registeredItems   []runtimeobs.RegistrationItem
+	registrationScope string
+	hostProject       string
+	requestKey        string
+	startReceipt      runtimeobs.T3Receipt
+	nativeName        string
+	identityLost      bool
+	project           string
+	base              runtimeobs.OperationBoundary
+	stderr            io.Writer
+	firstError        error
+	failedKey         string
+	disabled          bool
+	finished          bool
+	started           bool
+	ended             bool
 }
 
 type registrationCollectionStatus struct {
@@ -360,6 +417,10 @@ func (c *registrationBoundary) write(key, kind, phase string, tasks []string, or
 	b.Kind = kind
 	b.Phase = phase
 	b.TaskIDs = tasks
+	if kind == "task_link" {
+		b.MeasurementScope = c.registrationScope
+		b.RegistrationItems = c.registeredItems
+	}
 	b.Error = originalError
 	_, _, err := runtimeobs.AppendOperationBoundary(c.project, b, time.Now().UTC())
 	if err != nil {
@@ -455,6 +516,41 @@ func (c *registrationBoundary) link(tasks []string) {
 	if c != nil && len(tasks) > 0 {
 		c.write("canonical_tasks", "task_link", "", tasks, "")
 	}
+}
+
+func (c *registrationBoundary) linkRegisteredItems(plan batchPlan, result batchResult) {
+	if c == nil {
+		return
+	}
+	if c.base.Role != "registrar" {
+		c.registeredItems = nil
+		var ids []string
+		for _, item := range result.Tasks {
+			if item.Registered {
+				ids = append(ids, item.ID)
+			}
+		}
+		c.link(ids)
+		return
+	}
+	confirmed := make(map[string]bool, len(result.Tasks))
+	for _, item := range result.Tasks {
+		confirmed[item.ID] = item.Registered && item.LifecycleRecorded
+	}
+	ids := make([]string, 0, len(c.registeredItems))
+	verified := c.registeredItems[:0]
+	for _, item := range c.registeredItems {
+		if confirmed[item.TaskID] {
+			ids = append(ids, item.TaskID)
+			verified = append(verified, item)
+		}
+	}
+	c.registeredItems = verified
+	c.registrationScope = "registration_batch"
+	if len(plan.Tasks) == 1 && result.Status == "success" {
+		c.registrationScope = "registration_item"
+	}
+	c.link(ids)
 }
 func (c *registrationBoundary) finish(code int, originalError string) {
 	if c == nil {
@@ -630,7 +726,12 @@ func runManagedBoundary(args []string, out, stderr io.Writer) int {
 		result["stdout_truncated"] = childOut.total > int64(childOut.buf.Len())
 		result["stderr_truncated"] = childDiagnostic.total > int64(childDiagnostic.buf.Len())
 	}
-	endCode := runRuntimeBoundaryCLI(makeArgs("end", ":end"), &endACK, stderr)
+	endArgs := makeArgs("end", ":end")
+	if !executed {
+		// The launcher ran, but no observed business process started.
+		endArgs = append(endArgs, "--measure-task=false")
+	}
+	endCode := runRuntimeBoundaryCLI(endArgs, &endACK, stderr)
 	fmt.Fprint(stderr, endACK.String())
 	if endCode != 0 {
 		fmt.Fprintln(stderr, "work ran but END ACK failed; preserve operation and reconcile exact key")

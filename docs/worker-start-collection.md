@@ -73,6 +73,37 @@ control or global install suites against an operating project.
 
 ## Managed collection and isolated verification
 
+For active work on one task, add `--measure-task --tasks TASK` to the current
+native `runtime boundary run` command. Supply `--evidence` and `--explanation`
+for the work the command actually performs. For work that spans several
+commands, record START and END with the same operation ID, task, role, session
+and attempt. Use distinct boundary keys. Measure separate operations around
+waits and resumes. Keep the typed `activity report` for the actual role phase
+and use `activity run` when a test or build result needs to be recorded.
+
+- Registrar uses `contract apply --require-collection` for registration. The
+  registration request exists before any task ID. The command links only the
+  newly published item keys to their verified tasks and registration events.
+  A single-item request can measure attributable registration work. A batch
+  keeps one shared duration under its operation ID. An exact replay creates
+  no additional task allocation. In the same attempt, the recorded item can
+  also ground task-specific checks and handoff preparation.
+- Controller measures actual assignment, handoff and closure work after the
+  supported task binding and role checks. Record delivery and claim using the
+  handoff journal and measure only the work performed by the current actor.
+- Worker measures current implementation and verification work after binding
+  the actual task and assignment, and reports `worker_completed` at completion.
+- Reviewer measures active examination with their own verified task-bound
+  attempt and uses the existing independent review policy and result path.
+
+The Activity API exposes the closed operation's `measurement_scope` and end
+boundary evidence, with row-level `activity_measurement` reasons when only
+some work has an attributable duration. Legacy execution ranges, event-only
+rows, missing ENDs and shared batches retain their source evidence. The role
+row counts overlapping observed work once. Task wall coverage is limited to
+the task lifecycle axis. A single registration item can also show its
+observed pre-registration portion in the role row.
+
 Use an explicit operation boundary START and confirm its durable ACK before
 business entry. `runtime boundary run ... -- PROGRAM ARGS` executes a program
 only after the current actor START is acknowledged; it records the real result

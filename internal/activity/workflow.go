@@ -99,22 +99,28 @@ type WorkflowRoundScope struct {
 	Status string `json:"status"`
 }
 type WorkflowRow struct {
-	Rounds                 []WorkflowRoundScope       `json:"rounds,omitempty"`
-	Participation          *WorkflowParticipation     `json:"participation,omitempty"`
-	SessionDisplay         *ReviewerPresentationEntry `json:"session_display,omitempty"`
-	SessionIdentity        *WorkflowSessionIdentity   `json:"session_identity,omitempty"`
-	RoleFacts              []WorkflowRoleFact         `json:"role_facts"`
-	Gaps                   []WorkflowGap              `json:"gaps"`
-	NameEvidence           []WorkflowNameEvidence     `json:"name_evidence,omitempty"`
-	DisplayName            string                     `json:"display_name,omitempty"`
-	DisplayNameSource      string                     `json:"display_name_source,omitempty"`
-	ObservedActivityMillis *int64                     `json:"observed_activity_ms,omitempty"`
-	ID                     string                     `json:"id"`
-	Role                   string                     `json:"role"`
-	AgentID                string                     `json:"agent_id"`
-	Round                  *int                       `json:"round,omitempty"`
-	RoundStatus            string                     `json:"round_status"`
-	Intervals              []WorkflowInterval         `json:"intervals"`
+	ActivityMeasurement    *WorkflowActivityMeasurement `json:"activity_measurement,omitempty"`
+	Rounds                 []WorkflowRoundScope         `json:"rounds,omitempty"`
+	Participation          *WorkflowParticipation       `json:"participation,omitempty"`
+	SessionDisplay         *ReviewerPresentationEntry   `json:"session_display,omitempty"`
+	SessionIdentity        *WorkflowSessionIdentity     `json:"session_identity,omitempty"`
+	RoleFacts              []WorkflowRoleFact           `json:"role_facts"`
+	Gaps                   []WorkflowGap                `json:"gaps"`
+	NameEvidence           []WorkflowNameEvidence       `json:"name_evidence,omitempty"`
+	DisplayName            string                       `json:"display_name,omitempty"`
+	DisplayNameSource      string                       `json:"display_name_source,omitempty"`
+	ObservedActivityMillis *int64                       `json:"observed_activity_ms,omitempty"`
+	ID                     string                       `json:"id"`
+	Role                   string                       `json:"role"`
+	AgentID                string                       `json:"agent_id"`
+	Round                  *int                         `json:"round,omitempty"`
+	RoundStatus            string                       `json:"round_status"`
+	Intervals              []WorkflowInterval           `json:"intervals"`
+}
+
+type WorkflowActivityMeasurement struct {
+	Status  string   `json:"status"`
+	Reasons []string `json:"reasons"`
 }
 type WorkflowTerminalEvidence struct {
 	SourceAt   *time.Time                `json:"source_at,omitempty"`
@@ -123,6 +129,7 @@ type WorkflowTerminalEvidence struct {
 }
 
 type WorkflowInterval struct {
+	MeasurementScope    string                    `json:"measurement_scope,omitempty"`
 	Round               *int                      `json:"round"`
 	RoundStatus         string                    `json:"round_status,omitempty"`
 	ExplanationOrigin   string                    `json:"explanation_origin,omitempty"`

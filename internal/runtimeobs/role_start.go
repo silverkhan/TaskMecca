@@ -66,6 +66,8 @@ func sourceWorkerCurrent(task, path, native, workspace string, p *rolepolicy.Pol
 	return false
 }
 
+var errCollectionSourceUnbound = errors.New("actual source-task role binding or exact current operational Controller claim required")
+
 func collectionSourcePath(c CollectionProject, native string, r T3Receipt, ledger Ledger, now time.Time) (string, error) {
 	path := ""
 	for _, a := range ledger.Attempts {
@@ -97,7 +99,7 @@ func collectionSourcePath(c CollectionProject, native string, r T3Receipt, ledge
 		}
 	}
 	if path == "" {
-		return "", errors.New("actual source-task role binding or exact current operational Controller claim required")
+		return "", errCollectionSourceUnbound
 	}
 	if rolepolicy.Role(path) == "worker" {
 		raw, err := rolepolicy.TaskMarkdown(c.Canonical, c.SourceTask)
@@ -356,6 +358,14 @@ func VerifyCollectionActor(canonical, destination string, in RoleStart, now time
 		return c, err
 	}
 	actualPath, err := collectionSourcePath(c, in.Selector.SessionID, r, ledger, now)
+	if in.Role == "registrar" {
+		if parentErr := store.verifyRegistrarParent(in.ParentThreadID); parentErr != nil {
+			return c, parentErr
+		}
+		if errors.Is(err, errCollectionSourceUnbound) {
+			actualPath, err = "/root/registrar", nil
+		}
+	}
 	if err != nil {
 		return c, err
 	}
@@ -415,6 +425,9 @@ func CollectionActor(canonical, destination string, now time.Time) (RoleStart, e
 		return in, err
 	}
 	in.AgentPath, err = collectionSourcePath(c, in.Selector.SessionID, r, ledger, now)
+	if errors.Is(err, errCollectionSourceUnbound) {
+		in.AgentPath, err = "/root/registrar", nil
+	}
 	if err != nil {
 		return in, err
 	}
@@ -466,15 +479,8 @@ func observeRegistrarPreparation(in RoleStart, now time.Time) (WorkerStartResult
 	}
 	// The dedicated Registrar is a Root child, not a renamed implementation
 	// child of the Controller. Native display names alone are insufficient.
-	raw, err := store.query(`SELECT json_extract(payload_json,'$.lineage.parentThreadId') AS parent FROM orchestration_v2_projection_threads WHERE thread_id=` + sqlLiteral(in.ParentThreadID) + `;`)
-	if err != nil {
+	if err := store.verifyRegistrarParent(in.ParentThreadID); err != nil {
 		return fail(err)
-	}
-	var parents []struct {
-		Parent *string `json:"parent"`
-	}
-	if err = json.Unmarshal(raw, &parents); err != nil || len(parents) != 1 || (parents[0].Parent != nil && *parents[0].Parent != "") {
-		return fail(errors.New("dedicated Registrar requires its actual Root parent"))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -514,6 +520,20 @@ func observeRegistrarPreparation(in RoleStart, now time.Time) (WorkerStartResult
 	}
 	out.Stage = "current_phase_required"
 	return out, nil
+}
+
+func (s t3Store) verifyRegistrarParent(parentThreadID string) error {
+	raw, err := s.query(`SELECT json_extract(payload_json,'$.lineage.parentThreadId') AS parent FROM orchestration_v2_projection_threads WHERE thread_id=` + sqlLiteral(parentThreadID) + `;`)
+	if err != nil {
+		return err
+	}
+	var parents []struct {
+		Parent *string `json:"parent"`
+	}
+	if err = json.Unmarshal(raw, &parents); err != nil || len(parents) != 1 || (parents[0].Parent != nil && *parents[0].Parent != "") {
+		return errors.New("dedicated Registrar requires its actual Root parent")
+	}
+	return nil
 }
 
 func observeRoleCollection(in RoleStart, now time.Time, scope func(RoleStart) error, observe func(string, T3Selector, time.Time) (Attempt, T3Receipt, error)) (WorkerStartResult, error) {

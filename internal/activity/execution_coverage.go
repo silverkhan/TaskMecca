@@ -18,6 +18,9 @@ type ExecutionCoverage struct {
 	Allocation       string                  `json:"allocation"`
 }
 type ExecutionCoverageItem struct {
+	EndBoundaryID     string                        `json:"end_boundary_id,omitempty"`
+	RegistrationItems []runtimeobs.RegistrationItem `json:"registration_items,omitempty"`
+	MeasurementScope  string                        `json:"measurement_scope,omitempty"`
 	ACKStatus         string                        `json:"ack_status,omitempty"`
 	CollectionReceipt *runtimeobs.CollectionReceipt `json:"collection_receipt,omitempty"`
 	ActorID           string                        `json:"actor_id,omitempty"`
@@ -48,8 +51,33 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 	}
 	links := map[string]map[string]bool{}
 	roles := map[string]string{}
+	registrationLinks := map[string]runtimeobs.OperationBoundary{}
+	interrupted := map[string]bool{}
+	startCount := map[string]int{}
+	endCount := map[string]int{}
+	seen := map[string]bool{}
 	for _, b := range rows {
 		k := operationKey(b)
+		identity := k + "\x00" + b.ID
+		if b.ID != "" && seen[identity] {
+			continue
+		}
+		seen[identity] = true
+		switch b.Kind {
+		case "start":
+			startCount[k]++
+		case "end":
+			endCount[k]++
+		case "wait":
+			interrupted[k] = true
+		case "task_link":
+			if b.MeasurementScope == "registration_item" || b.MeasurementScope == "registration_batch" {
+				if _, exists := registrationLinks[k]; exists {
+					interrupted[k] = true
+				}
+				registrationLinks[k] = b
+			}
+		}
 		if links[k] == nil {
 			links[k] = map[string]bool{}
 		}
@@ -65,8 +93,14 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 	starts := map[string]int{}
 	phases := map[string]int{}
 	waits := map[string]int{}
+	clear(seen)
 	for _, b := range sorted {
 		k := operationKey(b)
+		identity := k + "\x00" + b.ID
+		if b.ID != "" && seen[identity] {
+			continue
+		}
+		seen[identity] = true
 		if task != "" && !links[k][task] {
 			continue
 		}
@@ -115,6 +149,14 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 				out.Items[i].End = &end
 				ms := end.Sub(out.Items[i].Start).Milliseconds()
 				out.Items[i].DurationMillis = &ms
+				if !interrupted[k] && startCount[k] == 1 && endCount[k] == 1 && end.After(out.Items[i].Start) {
+					registration := registrationLinks[k]
+					out.Items[i].MeasurementScope = operationMeasurement(*out.Items[i].Boundary, b, registration, taskIDs)
+					if out.Items[i].MeasurementScope != "" {
+						out.Items[i].EndBoundaryID = b.ID
+						out.Items[i].RegistrationItems = registration.RegistrationItems
+					}
+				}
 				delete(starts, k)
 			} else {
 				item.Category = "collection_failure"
@@ -166,6 +208,28 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 		out.Items = append(out.Items, ExecutionCoverageItem{ID: "boundary-read-failure", Category: "collection_failure", Role: "unknown", Reason: readErr.Error()})
 	}
 	return out
+}
+
+func operationMeasurement(start, end, registration runtimeobs.OperationBoundary, tasks []string) string {
+	if start.Role != end.Role || start.ThreadID == "" || start.ThreadID != end.ThreadID {
+		return ""
+	}
+	if start.Source == "current_native_boundary" && end.Source == start.Source &&
+		start.MeasurementScope == "task" && end.MeasurementScope == "task" && start.AssignmentID == end.AssignmentID &&
+		len(tasks) == 1 && len(start.TaskIDs) == 1 && len(end.TaskIDs) == 1 && start.TaskIDs[0] == tasks[0] && end.TaskIDs[0] == tasks[0] {
+		return "task"
+	}
+	if start.Source == "registration_apply" && end.Source == start.Source && start.Role == "registrar" &&
+		registration.Source == start.Source && registration.Role == start.Role && registration.ThreadID == start.ThreadID && start.RequestID != "" && start.RequestID == end.RequestID && start.RequestID == registration.RequestID &&
+		!registration.ObservedAt.Before(start.ObservedAt) && !registration.ObservedAt.After(end.ObservedAt) && len(registration.RegistrationItems) == len(tasks) && len(tasks) > 0 {
+		for i, item := range registration.RegistrationItems {
+			if item.TaskID != tasks[i] || item.Key == "" || item.EventID == "" {
+				return ""
+			}
+		}
+		return registration.MeasurementScope
+	}
+	return ""
 }
 
 func ReadExecutionCoverage(project, task string, w Workflow) ExecutionCoverage {
@@ -307,6 +371,7 @@ func AttachExecutionCoverage(project, task string, w Workflow, input WorkflowInp
 		w.Reporting.Roles[idx].ExecutionCoverage = &d
 	}
 	workflowAttachOperationIntervals(&w, detail)
+	workflowIncludeMeasuredOperations(&w, input.Summary.Segments)
 	workflowGapEvidence(input, &w)
 	workflowAttachReportedWait(&w, detail)
 	workflowDiagnoseCoverage(&w)
@@ -428,6 +493,11 @@ func workflowAttachOperationIntervals(w *Workflow, detail ExecutionCoverage) {
 			}
 			matched, conflicting := false, false
 			for _, fact := range r.RoleFacts {
+				if fact.Kind == "registered" && fact.AttemptID == item.AttemptID {
+					for _, registration := range item.RegistrationItems {
+						matched = matched || (registration.TaskID == w.TaskID && registration.EventID == fact.ID)
+					}
+				}
 				if opActor, exists := operationActors[r.Role+"|"+fact.AttemptID]; exists {
 					conflicting = conflicting || opActor != actor
 					matched = matched || fact.AttemptID == item.AttemptID && fact.Source == "handoff_journal"
@@ -449,6 +519,22 @@ func workflowAttachOperationIntervals(w *Workflow, detail ExecutionCoverage) {
 		}
 		b := item.Boundary
 		v := WorkflowInterval{ID: "operation|" + key, Kind: "operation_execution", Type: "operation", Start: item.Start, End: item.End, Measured: false, AttemptID: item.AttemptID, OperationID: item.OperationID, Scope: item.Scope, Evidence: item.Reason, Explanation: b.Explanation, ExplanationLanguage: b.ExplanationLanguage, ExplanationOrigin: b.ExplanationOrigin}
+		v.MeasurementScope = item.MeasurementScope
+		if item.MeasurementScope == "task" || item.MeasurementScope == "registration_item" {
+			v.Kind = "activity"
+			v.Type = string(Other)
+			if Type(b.Phase).Valid() {
+				v.Type = b.Phase
+			}
+			v.Measured = true
+			v.DurationMillis = item.DurationMillis
+			v.AssignmentID = b.AssignmentID
+			v.Provider = b.Provider
+			v.SessionID = b.NativeID
+			v.EndEvidence = "observed_operation_end"
+			v.EndEventID = item.EndBoundaryID
+			v.EndEvidenceSource = runtimeobs.EvidenceSource(b.Source)
+		}
 		if item.End == nil {
 			for _, native := range w.RuntimeTiming.Intervals {
 				if native.AttemptID == item.AttemptID && native.SessionID == item.NativeID && native.NativeCompletedAt != nil {

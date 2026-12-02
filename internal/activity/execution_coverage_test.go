@@ -12,6 +12,75 @@ import (
 	"github.com/silverkhan/TaskMecca/internal/runtimeobs"
 )
 
+func TestMeasuredOperationRequiresAnExactPair(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	start := runtimeobs.OperationBoundary{
+		ID: "start", Kind: "start", OperationID: "work", Provider: "codex",
+		NativeID: "native", AttemptID: "attempt", ThreadID: "thread", Role: "worker",
+		TaskIDs: []string{"A-1"}, ObservedAt: now, Source: "current_native_boundary",
+		MeasurementScope: "task", AssignmentID: "assignment",
+	}
+	end := start
+	end.ID, end.Kind, end.ObservedAt = "end", "end", now.Add(3*time.Second)
+	other := end
+	other.AttemptID = "retry-attempt"
+	wait := start
+	wait.ID, wait.Kind, wait.ObservedAt = "wait", "wait", now.Add(time.Second)
+	foreign := end
+	foreign.TaskIDs = []string{"A-2"}
+	for name, tc := range map[string]struct {
+		rows []runtimeobs.OperationBoundary
+		want string
+	}{
+		"pair and retransmission": {[]runtimeobs.OperationBoundary{start, start, end, end}, "task"},
+		"missing END":             {[]runtimeobs.OperationBoundary{start}, ""},
+		"retry END":               {[]runtimeobs.OperationBoundary{start, other}, ""},
+		"other task END":          {[]runtimeobs.OperationBoundary{start, foreign}, ""},
+		"explicit wait":           {[]runtimeobs.OperationBoundary{start, wait, end}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			detail := BuildExecutionCoverage("A-1", tc.rows, Workflow{}, nil)
+			if got := detail.Items[0].MeasurementScope; got != tc.want {
+				t.Fatalf("measurement scope: %q, want %q (%+v)", got, tc.want, detail.Items)
+			}
+			if tc.want != "" && (len(detail.Items) != 2 || *detail.Items[0].DurationMillis != 3000 || detail.Items[0].EndBoundaryID != "end") {
+				t.Fatalf("incorrect closed pair or retry allocation: %+v", detail.Items)
+			}
+		})
+	}
+}
+
+func TestMeasuredRoleWorkCombinesSourcesWithoutOverlap(t *testing.T) {
+	start := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	at := func(sec int) time.Time { return start.Add(time.Duration(sec) * time.Second) }
+	end, operationEnd, registrationEnd := at(10), at(7), at(2)
+	elapsed := int64(10000)
+	axis := WorkflowAxis{Start: &start, End: &end, ElapsedMillis: &elapsed}
+	w := Workflow{Axis: axis, Rows: []WorkflowRow{
+		{Role: "worker", AgentID: "worker", Intervals: []WorkflowInterval{
+			{Start: at(4), End: &operationEnd, Measured: true, MeasurementScope: "task", SessionID: "worker"},
+			{Start: at(1), End: &operationEnd, Measured: true},
+		}},
+		{Role: "registrar", AgentID: "registrar", Intervals: []WorkflowInterval{
+			{Start: at(-1), End: &registrationEnd, Measured: true, MeasurementScope: "registration_item", SessionID: "registrar"},
+			{Start: at(-2), End: &registrationEnd, MeasurementScope: "registration_batch"},
+		}},
+	}}
+	workflowIncludeMeasuredOperations(&w, []Segment{
+		{Role: RoleWorker, AgentID: "worker", StartedAt: at(1), EndedAt: operationEnd},
+	})
+	workflowDiagnoseCoverage(&w)
+	if m := w.Measurement; m.ObservedWallMillis != 7000 || m.AgentTimeMillis != 8000 || m.OutsideTaskMillis != 1000 {
+		t.Fatalf("incorrect wall, agent or outside-task totals: %+v", m)
+	}
+	if got := *w.Rows[0].ObservedActivityMillis; got != 6000 {
+		t.Fatalf("overlapping Worker evidence counted twice: %d", got)
+	}
+	if got := *w.Rows[1].ObservedActivityMillis; got != 3000 {
+		t.Fatalf("shared batch charged to Registrar row or pre-registration time lost: %d", got)
+	}
+}
+
 func TestA98CoverageRetainsRecoveredFailureAndSeparatesPostTask(t *testing.T) {
 	p := t.TempDir()
 	now := time.Now().UTC()

@@ -75,27 +75,115 @@ func workflowClipMeasurement(m *Measurement, in WorkflowInput, events []Event, a
 	}
 	m.OutsideTaskMillis = m.RawAgentTimeMillis - m.AgentTimeMillis
 }
+
+// Keep the historical Activity-only calculation when there are no new,
+// task-attributed operation pairs. For mixed sources, union time per actor
+// before counting agent time and union all actors for task wall time.
+func workflowIncludeMeasuredOperations(w *Workflow, segments []Segment) {
+	axis := w.Axis
+	if axis.ElapsedMillis == nil || w.Measurement.Status == "conflict" {
+		return
+	}
+	m := &w.Measurement
+	type bucket struct {
+		actors map[string][]timingInterval
+		count  int
+	}
+	buckets := map[*MeasuredMetric]*bucket{}
+	rawActors := map[string][]timingInterval{}
+	wall := []timingInterval{}
+	add := func(role Role, typ Type, agent string, start, end time.Time) {
+		key := string(role) + "\x00" + agent
+		if end.After(start) {
+			rawActors[key] = append(rawActors[key], timingInterval{start, end})
+		}
+		v, ok := clipInterval(start, end, *axis.Start, *axis.End)
+		if !ok {
+			return
+		}
+		wall = append(wall, v)
+		metrics := []*MeasuredMetric{&m.Activity}
+		switch role {
+		case RoleWorker:
+			metrics = append(metrics, &m.Worker)
+		case RoleRegistrar:
+			metrics = append(metrics, &m.Registrar)
+		case RoleController, RoleSubController:
+			metrics = append(metrics, &m.Controller)
+		}
+		if role == RoleReviewer || typ == ControllerReview || typ == ControllerReReview {
+			metrics = append(metrics, &m.Review)
+		}
+		for _, metric := range metrics {
+			if buckets[metric] == nil {
+				buckets[metric] = &bucket{actors: map[string][]timingInterval{}}
+			}
+			entry := buckets[metric]
+			entry.actors[key] = append(entry.actors[key], v)
+			entry.count++
+		}
+	}
+	for _, row := range w.Rows {
+		for _, v := range row.Intervals {
+			if v.Measured && v.MeasurementScope != "" && v.End != nil {
+				add(Role(row.Role), Type(v.Type), v.SessionID, v.Start, *v.End)
+			}
+		}
+	}
+	if len(wall) == 0 {
+		return
+	}
+	for _, s := range segments {
+		add(s.Role, s.Type, s.AgentID, s.StartedAt, s.EndedAt)
+	}
+	for metric, entry := range buckets {
+		var ms int64
+		for _, spans := range entry.actors {
+			ms += unionDuration(spans)
+		}
+		metric.Millis = &ms
+		metric.Status = "observed"
+		metric.SegmentCount = entry.count
+	}
+	m.AgentTimeMillis = *m.Activity.Millis
+	m.RawAgentTimeMillis = 0
+	for _, spans := range rawActors {
+		m.RawAgentTimeMillis += unionDuration(spans)
+	}
+	m.OutsideTaskMillis = m.RawAgentTimeMillis - m.AgentTimeMillis
+	m.ObservedWallMillis = unionDuration(wall)
+	unknown := *axis.ElapsedMillis - m.ObservedWallMillis
+	m.UnmeasuredMillis = &unknown
+	m.Status = "observed"
+	if unknown > 0 {
+		m.Status = "partial"
+	}
+	if *axis.ElapsedMillis > 0 {
+		pct := float64(m.ObservedWallMillis) * 100 / float64(*axis.ElapsedMillis)
+		m.CoveragePercent = &pct
+	}
+	w.Unmeasured = []WorkflowGap{}
+	cursor := *axis.Start
+	for _, span := range wall {
+		if span.start.After(cursor) {
+			w.Unmeasured = append(w.Unmeasured, WorkflowGap{Start: cursor, End: span.start, Kind: "activity_unmeasured"})
+		}
+		if span.end.After(cursor) {
+			cursor = span.end
+		}
+	}
+	if cursor.Before(*axis.End) {
+		w.Unmeasured = append(w.Unmeasured, WorkflowGap{Start: cursor, End: *axis.End, Kind: "activity_unmeasured"})
+	}
+}
 func workflowDiagnoseCoverage(w *Workflow) {
 	d := WorkflowCoverageDiagnostic{Scope: "task_axis_state_evidence_separate_from_closed_activity", ClosedActivityWallMillis: w.Measurement.ObservedWallMillis, InstrumentationStatus: "not_established", Findings: []WorkflowRecoveryFinding{}}
+	for i := range w.Rows {
+		workflowRowMeasurement(&w.Rows[i], w.Axis)
+	}
 	if w.Axis.Start == nil || w.Axis.End == nil || w.Axis.ElapsedMillis == nil {
 		w.Coverage = d
 		return
-	}
-	for i := range w.Rows {
-		r := &w.Rows[i]
-		var ms int64
-		has := false
-		for _, v := range r.Intervals {
-			if v.Measured && v.End != nil {
-				has = true
-				if x, ok := clipInterval(v.Start, *v.End, *w.Axis.Start, *w.Axis.End); ok {
-					ms += x.end.Sub(x.start).Milliseconds()
-				}
-			}
-		}
-		if has {
-			r.ObservedActivityMillis = &ms
-		}
 	}
 	known := []timingInterval{}
 	for _, r := range w.Rows {
@@ -165,4 +253,70 @@ func workflowDiagnoseCoverage(w *Workflow) {
 		}
 	}
 	w.Coverage = d
+}
+
+func workflowRowMeasurement(row *WorkflowRow, axis WorkflowAxis) {
+	reasons := map[string]bool{}
+	intervals := []timingInterval{}
+	measured := false
+	verifiedSession := row.SessionIdentity != nil && row.SessionIdentity.Status == "verified"
+	for _, v := range row.Intervals {
+		switch {
+		case v.Measured && v.End != nil:
+			measured = true
+			if v.MeasurementScope == "registration_item" || axis.Start == nil || axis.End == nil {
+				// Registration can start before the task lifecycle clock exists.
+				intervals = append(intervals, timingInterval{v.Start, *v.End})
+			} else if x, ok := clipInterval(v.Start, *v.End, *axis.Start, *axis.End); ok {
+				intervals = append(intervals, x)
+			}
+		case v.MeasurementScope == "registration_batch":
+			reasons["shared_batch_operation"] = true
+			verifiedSession = true
+		case v.Kind == "operation_unreported" || v.Kind == "activity_unreported" || (v.End == nil && (v.Kind == "operation_execution" || v.Kind == "activity_open")):
+			reasons["missing_end"] = true
+		case v.Kind == "operation_execution":
+			reasons["operation_unattributed"] = true
+		case v.Kind == "native_observed":
+			reasons["native_observation_only"] = true
+		}
+	}
+	for _, fact := range row.RoleFacts {
+		if fact.AttemptID == "" {
+			reasons["execution_unlinked"] = true
+		}
+	}
+	if !measured && len(row.RoleFacts) > 0 && !verifiedSession {
+		reasons["session_unlinked"] = true
+	}
+	for _, gap := range row.Gaps {
+		switch gap.Status {
+		case "collection_failed":
+			reasons["collection_failed"] = true
+		case "unmeasured", "native_observed":
+			if measured {
+				reasons["partially_measured"] = true
+			}
+		}
+	}
+	if !measured && len(row.Intervals) == 0 && len(row.RoleFacts) > 0 {
+		reasons["facts_only"] = true
+	}
+	if !measured && len(reasons) == 0 {
+		return
+	}
+	coverage := &WorkflowActivityMeasurement{Status: "unmeasured", Reasons: []string{}}
+	if measured {
+		ms := unionDuration(intervals)
+		row.ObservedActivityMillis = &ms
+		coverage.Status = "measured"
+		if len(reasons) > 0 {
+			coverage.Status = "partial"
+		}
+	}
+	for reason := range reasons {
+		coverage.Reasons = append(coverage.Reasons, reason)
+	}
+	sort.Strings(coverage.Reasons)
+	row.ActivityMeasurement = coverage
 }
