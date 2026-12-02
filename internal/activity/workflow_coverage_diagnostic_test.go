@@ -8,6 +8,51 @@ import (
 	"time"
 )
 
+func TestWorkflowVerificationTimingByActorAndRound(t *testing.T) {
+	at := a100at
+	start, end := at(0), at(20)
+	initial, rework := 0, 1
+	interval := func(typ Type, lo, hi int, round *int) WorkflowInterval {
+		end := at(hi)
+		return WorkflowInterval{Type: string(typ), Start: at(lo), End: &end, Round: round, Measured: true}
+	}
+	test := interval(TargetedTest, 1, 6, &initial)
+	open := interval(TargetedTest, 7, 9, &initial)
+	open.End = nil
+	rejected := interval(BuildCheck, 7, 9, &initial)
+	rejected.Measured = false
+	w := Workflow{Axis: WorkflowAxis{Start: &start, End: &end}, Rows: []WorkflowRow{
+		{Role: "worker", AgentID: "same-worker", Intervals: []WorkflowInterval{
+			test, test, interval(BuildCheck, 3, 7, &initial), interval(FullRegression, 10, 12, &rework),
+			interval(TargetedTest, 16, 17, nil), interval(Implementation, 1, 20, &initial), open, rejected,
+		}},
+		{Role: "reviewer", AgentID: "different", Intervals: []WorkflowInterval{interval(TargetedTest, 4, 6, &initial)}},
+		{Role: "controller", AgentID: "zero", Intervals: []WorkflowInterval{interval(BuildCheck, 14, 14, &rework)}},
+	}}
+	w.Measurement.Tests.EventCount = 3
+	workflowMeasureTests(&w)
+	m := w.Measurement
+	assertMillis := func(metric MeasuredMetric, expected int64) {
+		t.Helper()
+		if metric.Millis == nil || *metric.Millis != expected {
+			t.Fatalf("metric %+v, want %d ms", metric, expected)
+		}
+	}
+	assertMillis(m.Tests, 11000)
+	if m.Tests.SegmentCount != 6 || m.Tests.EventCount != 3 {
+		t.Fatalf("duplicated segment or lost event count: %+v", m.Tests)
+	}
+	assertMillis(m.TestTimingByRole["worker"], 9000)
+	assertMillis(m.TestTimingByRole["controller"], 0)
+	assertMillis(m.TestTimingByRound[0].Total, 1000)
+	assertMillis(m.TestTimingByRound[1].Total, 8000)
+	assertMillis(m.TestTimingByRound[1].Roles["reviewer"], 2000)
+	assertMillis(m.TestTimingByRound[2].Roles["controller"], 0)
+	if m.TestTimingByRound[0].Round != nil || m.TestTimingByRole["registrar"].Millis != nil {
+		t.Fatal("unknown round or absent role assigned a measurement")
+	}
+}
+
 func TestA102StateUnionAdmitsOnlyCompleteWaitEvidence(t *testing.T) {
 	start, end := a100at(0), a100at(30)
 	waitEnd, operationEnd := a100at(10), a100at(20)

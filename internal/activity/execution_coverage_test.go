@@ -51,6 +51,52 @@ func TestMeasuredOperationRequiresAnExactPair(t *testing.T) {
 	}
 }
 
+func TestOperationRoundRequiresCorroboratedAttemptAndTime(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	at := func(sec int) time.Time { return now.Add(time.Duration(sec) * time.Second) }
+	initial, rework := 0, 1
+	rounds := []WorkRound{{Number: 0, StartedAt: at(1)}, {Number: 1, StartedAt: at(10)}}
+	b := runtimeobs.OperationBoundary{Role: "worker", Provider: "codex", NativeID: "native",
+		AttemptID: "attempt", ThreadID: "thread", AssignmentID: "assignment"}
+	attempt := WorkflowSessionAttempt{AttemptID: b.AttemptID, ThreadID: b.ThreadID, RuntimeAgentID: b.NativeID,
+		AssignmentID: b.AssignmentID, Rounds: []WorkflowRoundScope{{Round: &initial}}}
+	for _, tc := range []struct {
+		name       string
+		start, end int
+		attempts   []WorkflowSessionAttempt
+		change     func(*runtimeobs.OperationBoundary)
+		want       *int
+	}{
+		{"initial", 0, 10, []WorkflowSessionAttempt{attempt}, nil, &initial},
+		{"spans rounds", 5, 11, []WorkflowSessionAttempt{attempt}, nil, nil},
+		{"missing attempt", 1, 3, nil, nil, nil},
+		{"duplicate attempt", 1, 3, []WorkflowSessionAttempt{attempt, attempt}, nil, nil},
+		{"different assignment", 1, 3, []WorkflowSessionAttempt{attempt}, func(b *runtimeobs.OperationBoundary) { b.AssignmentID = "other" }, nil},
+		{"different thread", 1, 3, []WorkflowSessionAttempt{attempt}, func(b *runtimeobs.OperationBoundary) { b.ThreadID = "other" }, nil},
+		{"time cannot assign another round", 10, 11, []WorkflowSessionAttempt{attempt}, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := b
+			b.ObservedAt = at(tc.start)
+			if tc.change != nil {
+				tc.change(&b)
+			}
+			row := WorkflowRow{Role: "worker", SessionIdentity: &WorkflowSessionIdentity{
+				Status: "verified", Provider: "codex", NativeID: "native", Attempts: tc.attempts}}
+			if got := workflowOperationRound(rounds, row, b, at(tc.end)); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got round %v, want %v", got, tc.want)
+			}
+		})
+	}
+	b.ObservedAt = at(11)
+	attempt.Rounds = append(attempt.Rounds, WorkflowRoundScope{Round: &rework})
+	row := WorkflowRow{Role: "worker", SessionIdentity: &WorkflowSessionIdentity{
+		Status: "verified", Provider: "codex", NativeID: "native", Attempts: []WorkflowSessionAttempt{attempt}}}
+	if got := workflowOperationRound(rounds, row, b, at(12)); got == nil || *got != rework {
+		t.Fatal("operation within a corroborated rework round was not classified")
+	}
+}
+
 func TestMeasuredOperationDoesNotAllocateConcurrentOtherTask(t *testing.T) {
 	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	rows := []runtimeobs.OperationBoundary{

@@ -557,6 +557,7 @@ func AttachExecutionCoverageFrom(project, task string, w Workflow, input Workflo
 	}
 	workflowAttachOperationIntervals(&w, detail)
 	workflowIncludeMeasuredOperations(&w, input.Summary.Segments)
+	workflowMeasureTests(&w)
 	workflowGapEvidence(input, &w)
 	workflowAttachReportedWait(&w, detail)
 	workflowDiagnoseCoverage(&w)
@@ -600,6 +601,57 @@ func AttachExecutionCoverageFrom(project, task string, w Workflow, input Workflo
 }
 
 func coverageID(role, actor, id string) string { return fmt.Sprintf("%s:%s:%s", role, actor, id) }
+
+func workflowOperationRound(rounds []WorkRound, row WorkflowRow, b runtimeobs.OperationBoundary, end time.Time) *int {
+	identity := row.SessionIdentity
+	if identity == nil || identity.Status != "verified" || row.Role != b.Role ||
+		identity.Provider != b.Provider || identity.NativeID != b.NativeID || b.AttemptID == "" || b.ThreadID == "" {
+		return nil
+	}
+	var match *WorkflowSessionAttempt
+	for i := range identity.Attempts {
+		a := &identity.Attempts[i]
+		if a.AttemptID != b.AttemptID {
+			continue
+		}
+		if match != nil || a.RuntimeAgentID != b.NativeID || a.ThreadID != b.ThreadID ||
+			b.AssignmentID != "" && a.AssignmentID != b.AssignmentID {
+			return nil
+		}
+		match = a
+	}
+	if match == nil {
+		return nil
+	}
+
+	// The round must be supported by both the attempt and the full operation.
+	// Round zero can include registration work before the task-axis start.
+	var round *int
+	for _, r := range rounds {
+		if r.Number > 0 && r.StartedAt.After(b.ObservedAt) && r.StartedAt.Before(end) {
+			return nil
+		}
+		if r.Number == 0 || !r.StartedAt.After(b.ObservedAt) {
+			if round == nil || r.Number > *round {
+				round = &r.Number
+			}
+		}
+	}
+	if round == nil || len(match.Rounds) == 0 {
+		return nil
+	}
+	supported := false
+	for _, scope := range match.Rounds {
+		if scope.Round == nil {
+			return nil
+		}
+		supported = supported || *scope.Round == *round
+	}
+	if !supported {
+		return nil
+	}
+	return workflowRoundCopy(round)
+}
 
 // Operation wall time is visible once per exact native/attempt/operation. It
 // remains a shared task association, never confirmed Activity or task allocation.
@@ -720,6 +772,19 @@ func workflowAttachOperationIntervals(w *Workflow, detail ExecutionCoverage) {
 			v.EndEvidence = "observed_operation_end"
 			v.EndEventID = item.EndBoundaryID
 			v.EndEvidenceSource = runtimeobs.EvidenceSource(b.Source)
+			row := &w.Rows[index]
+			v.Round = workflowOperationRound(w.Rounds, *row, *b, *v.End)
+			v.RoundStatus = roundStatus(v.Round)
+			scopes := append([]WorkflowRoundScope(nil), row.Rounds...)
+			if len(scopes) == 0 && row.Round != nil {
+				scopes = workflowAppendRound(scopes, row.Round, row.RoundStatus)
+			}
+			row.Rounds = workflowAppendRound(scopes, v.Round, v.RoundStatus)
+			if len(row.Rounds) > 1 {
+				row.Round, row.RoundStatus = nil, "multiple"
+			} else {
+				row.Round, row.RoundStatus = v.Round, v.RoundStatus
+			}
 		}
 		if item.End == nil {
 			for _, native := range w.RuntimeTiming.Intervals {

@@ -43,19 +43,27 @@ type MeasuredMetric struct {
 	SegmentCount int    `json:"segment_count"`
 }
 type Measurement struct {
-	RawAgentTimeMillis int64          `json:"raw_agent_time_ms"`
-	OutsideTaskMillis  int64          `json:"outside_task_activity_ms"`
-	Status             string         `json:"status"`
-	Activity           MeasuredMetric `json:"activity"`
-	Worker             MeasuredMetric `json:"worker"`
-	Controller         MeasuredMetric `json:"controller"`
-	Registrar          MeasuredMetric `json:"registrar"`
-	Review             MeasuredMetric `json:"review"`
-	Tests              MeasuredMetric `json:"tests"`
-	ObservedWallMillis int64          `json:"observed_wall_ms"`
-	AgentTimeMillis    int64          `json:"agent_time_ms"`
-	UnmeasuredMillis   *int64         `json:"unmeasured_ms,omitempty"`
-	CoveragePercent    *float64       `json:"coverage_percent,omitempty"`
+	TestTimingByRole   map[string]MeasuredMetric `json:"test_timing_by_role,omitempty"`
+	TestTimingByRound  []WorkflowRoundTestTiming `json:"test_timing_by_round,omitempty"`
+	RawAgentTimeMillis int64                     `json:"raw_agent_time_ms"`
+	OutsideTaskMillis  int64                     `json:"outside_task_activity_ms"`
+	Status             string                    `json:"status"`
+	Activity           MeasuredMetric            `json:"activity"`
+	Worker             MeasuredMetric            `json:"worker"`
+	Controller         MeasuredMetric            `json:"controller"`
+	Registrar          MeasuredMetric            `json:"registrar"`
+	Review             MeasuredMetric            `json:"review"`
+	Tests              MeasuredMetric            `json:"tests"`
+	ObservedWallMillis int64                     `json:"observed_wall_ms"`
+	AgentTimeMillis    int64                     `json:"agent_time_ms"`
+	UnmeasuredMillis   *int64                    `json:"unmeasured_ms,omitempty"`
+	CoveragePercent    *float64                  `json:"coverage_percent,omitempty"`
+}
+
+type WorkflowRoundTestTiming struct {
+	Round *int                      `json:"round"`
+	Total MeasuredMetric            `json:"total"`
+	Roles map[string]MeasuredMetric `json:"roles"`
 }
 type WorkflowCurrent struct {
 	ReportedWait       *WorkflowReportedWait `json:"reported_wait,omitempty"`
@@ -311,7 +319,7 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 	}
 	m := Measurement{Activity: metric(events, in.Summary.Segments, func(Role, Type) bool { return true }), Worker: metric(events, in.Summary.Segments, func(r Role, _ Type) bool { return r == RoleWorker }), Controller: metric(events, in.Summary.Segments, func(r Role, _ Type) bool { return r == RoleController || r == RoleSubController }), Registrar: metric(events, in.Summary.Segments, func(r Role, _ Type) bool { return r == RoleRegistrar }), Review: metric(events, in.Summary.Segments, func(r Role, t Type) bool {
 		return r == RoleReviewer || t == ControllerReview || t == ControllerReReview
-	}), Tests: metric(events, in.Summary.Segments, func(_ Role, t Type) bool { return t == TargetedTest || t == FullRegression || t == BuildCheck }), AgentTimeMillis: in.Summary.AgentTimeMillis}
+	}), Tests: metric(events, in.Summary.Segments, workflowTestType), AgentTimeMillis: in.Summary.AgentTimeMillis}
 	m.Status = m.Activity.Status
 	measured := []timingInterval{}
 	if w.Axis.ElapsedMillis != nil {

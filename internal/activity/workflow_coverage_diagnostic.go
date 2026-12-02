@@ -68,12 +68,111 @@ func workflowClipMeasurement(m *Measurement, in WorkflowInput, events []Event, a
 	m.Review = metric(events, segments, func(r Role, t Type) bool {
 		return r == RoleReviewer || t == ControllerReview || t == ControllerReReview
 	})
-	m.Tests = metric(events, segments, func(_ Role, t Type) bool { return t == TargetedTest || t == FullRegression || t == BuildCheck })
+	m.Tests = metric(events, segments, workflowTestType)
 	m.AgentTimeMillis = 0
 	for _, s := range segments {
 		m.AgentTimeMillis += s.DurationMillis
 	}
 	m.OutsideTaskMillis = m.RawAgentTimeMillis - m.AgentTimeMillis
+}
+
+func workflowTestType(_ Role, typ Type) bool {
+	return typ == TargetedTest || typ == FullRegression || typ == BuildCheck
+}
+
+// Derive verification timing from projected measured intervals, where source
+// identity, round membership and conflicting operation spans are resolved.
+func workflowMeasureTests(w *Workflow) {
+	if w.Axis.Start == nil || w.Axis.End == nil || w.Measurement.Status == "conflict" {
+		return
+	}
+	type actor struct{ role, id string }
+	type bucket map[actor]map[timingInterval]bool
+	add := func(b bucket, a actor, span timingInterval) {
+		if b[a] == nil {
+			b[a] = map[timingInterval]bool{}
+		}
+		b[a][span] = true
+	}
+	summarize := func(b bucket) MeasuredMetric {
+		out := MeasuredMetric{Status: "observed"}
+		var ms int64
+		for _, ranges := range b {
+			spans := make([]timingInterval, 0, len(ranges))
+			for span := range ranges {
+				spans = append(spans, span)
+			}
+			out.SegmentCount += len(spans)
+			ms += unionDuration(spans)
+		}
+		out.Millis = &ms
+		return out
+	}
+	const unknown = -1
+	total := bucket{}
+	byRole := map[string]bucket{}
+	byRound := map[int]bucket{}
+	byRoundRole := map[int]map[string]bucket{}
+	for _, row := range w.Rows {
+		a := actor{row.Role, row.AgentID}
+		for _, v := range row.Intervals {
+			if !v.Measured || v.End == nil || !workflowTestType(Role(row.Role), Type(v.Type)) {
+				continue
+			}
+			span, ok := clipInterval(v.Start, *v.End, *w.Axis.Start, *w.Axis.End)
+			if !ok {
+				if !v.Start.Equal(*v.End) || v.Start.Before(*w.Axis.Start) || v.Start.After(*w.Axis.End) {
+					continue
+				}
+				span = timingInterval{v.Start, *v.End}
+			}
+			round := unknown
+			if v.Round != nil {
+				round = *v.Round
+			}
+			if byRole[row.Role] == nil {
+				byRole[row.Role] = bucket{}
+			}
+			if byRound[round] == nil {
+				byRound[round] = bucket{}
+				byRoundRole[round] = map[string]bucket{}
+			}
+			if byRoundRole[round][row.Role] == nil {
+				byRoundRole[round][row.Role] = bucket{}
+			}
+			add(total, a, span)
+			add(byRole[row.Role], a, span)
+			add(byRound[round], a, span)
+			add(byRoundRole[round][row.Role], a, span)
+		}
+	}
+	if len(total) == 0 {
+		return
+	}
+	m := &w.Measurement
+	computed := summarize(total)
+	computed.EventCount = m.Tests.EventCount
+	m.Tests = computed
+	m.TestTimingByRole = make(map[string]MeasuredMetric, len(byRole))
+	for role, b := range byRole {
+		m.TestTimingByRole[role] = summarize(b)
+	}
+	numbers := make([]int, 0, len(byRound))
+	for round := range byRound {
+		numbers = append(numbers, round)
+	}
+	sort.Ints(numbers)
+	m.TestTimingByRound = make([]WorkflowRoundTestTiming, 0, len(numbers))
+	for _, round := range numbers {
+		entry := WorkflowRoundTestTiming{Total: summarize(byRound[round]), Roles: map[string]MeasuredMetric{}}
+		if round != unknown {
+			entry.Round = &round
+		}
+		for role, b := range byRoundRole[round] {
+			entry.Roles[role] = summarize(b)
+		}
+		m.TestTimingByRound = append(m.TestTimingByRound, entry)
+	}
 }
 
 // Keep the historical Activity-only calculation when there are no new,
