@@ -45,7 +45,7 @@ func TestWorkflowReviewResultRequiresLinkedReportAndExactSource(t *testing.T) {
 	a := runtimeobs.Attempt{TaskID: "A-1", AttemptID: "review-attempt", AgentPath: link.Policy.Reviewer.AgentPath,
 		RuntimeAgentID: "review-native", SessionID: "review-native", BindingState: runtimeobs.BindingBound,
 		StateObservationQuality: runtimeobs.QualityObserved, StateEvidenceSource: runtimeobs.EvidenceHook}
-	body := []byte("독립 검수 결과는 수정 필요입니다.\n검수 대상: " + commit)
+	body := []byte("독립 검수 결과는 수정 필요(needs_changes)입니다.\n검수 대상: " + commit)
 	hash := sha256.Sum256(body)
 	if err := os.WriteFile(path, body, 0600); err != nil {
 		t.Fatal(err)
@@ -145,7 +145,7 @@ func TestWorkflowReviewHistoryOrdersPublicationsAndKeepsScopedRevision(t *testin
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	body := []byte("검수 완료. 대상 커밋 " + revision + "\n")
+	body := []byte("검수 완료(accepted). 대상 커밋 " + revision + "\n")
 	digest := fmt.Sprintf("%x", sha256.Sum256(body))
 	bound := func(path, native, run string) runtimeobs.Attempt {
 		return runtimeobs.Attempt{TaskID: task, AttemptID: run, AgentPath: path, RuntimeAgentID: native, SessionID: native,
@@ -197,4 +197,72 @@ func TestWorkflowReviewHistoryOrdersPublicationsAndKeepsScopedRevision(t *testin
 	if final.Reviews[0].DurationMillis != nil || final.Reviews[0].ResultObservedAt.Equal(final.Reviews[0].VerifiedAt) {
 		t.Fatalf("published result fabricated work time or read clock: %+v", final.Reviews[0])
 	}
+	// Mutating only the unpinned JSON cannot rewrite the pinned verdict.
+	meta := filepath.Join(root, "reviewb", "REPORT.json")
+	original, err := os.ReadFile(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(meta, []byte(strings.Replace(string(original), `"accepted"`, `"needs_changes"`, 1)))
+	altered := workflowReviewProgress(root, task, raw, nil, attempts, nil, now, final)
+	if altered.CompletedCount == nil || *altered.CompletedCount != 1 || altered.LatestReviewed.NativeID != "reviewa-native" {
+		t.Fatalf("mutable companion verdict was counted: %+v", altered)
+	}
+	write(meta, original)
+
+	priorPolicy := rolepolicy.Policy{SchemaVersion: 1, Method: "worker", Scope: []string{"task.go"},
+		Implementation: rolepolicy.Owner{AgentPath: "/root/controller/prior-owner"}}
+	priorRaw, err := json.Marshal(priorPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backlog := filepath.Join(root, "_task_mecca", "data", "backlog")
+	if err := os.MkdirAll(backlog, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(backlog, "000080.A-80.fixture.todo.md"), []byte("# A-80\n\n## 요건 정의서\n"+rolepolicy.Fence+string(priorRaw)+"\n```\n\n## 실행 정보\n"))
+	stamp := now.Add(-time.Hour).Format(time.RFC3339Nano)
+	oldEvents := []runtimeobs.ExecutionEvent{
+		{EventKind: "state", ObservedAt: stamp, AttemptID: "prior-implementation", Provider: "codex", SessionID: "reviewb-native",
+			RuntimeAgentID: "reviewb-native", State: runtimeobs.StateRunning, EvidenceSource: runtimeobs.EvidenceHook, ObservationQuality: runtimeobs.QualityObserved},
+		{EventKind: "binding", ObservedAt: stamp, AttemptID: "prior-implementation", TaskID: "A-80", AgentPath: priorPolicy.Implementation.AgentPath,
+			BindingSource: "explicit", EvidenceSource: runtimeobs.EvidenceManualBinding, ObservationQuality: runtimeobs.QualityAuthoritative},
+	}
+	for _, event := range oldEvents {
+		if err := runtimeobs.AppendExecutionEvent(root, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	independent := workflowReviewProgress(root, task, raw, nil, attempts, nil, now, final)
+	if independent.CompletedCount == nil || *independent.CompletedCount != 1 || independent.LatestReviewed.NativeID != "reviewa-native" {
+		t.Fatalf("same-source prior implementer counted as independent: %+v", independent)
+	}
+
+	// A separate truncated decision may prevent complete discovery. Existing
+	// valid task evidence survives, while the uncertain reviewer stays out.
+	write(filepath.Join(dir, "broken.json"), []byte("{"))
+	for i := 0; i < 2049; i++ {
+		id := fmt.Sprintf("unrelated-%d", i)
+		write(filepath.Join(dir, id+".json"), []byte(fmt.Sprintf(`{"event_id":%q,"task_id":"Z-234","kind":"supplement"}`, id)))
+	}
+	for i := 0; i < 4; i++ {
+		w := workflowReviewProgress(root, task, raw, nil, attempts, nil, now, independent)
+		if !w.RefreshIncomplete || w.CompletedCount == nil || *w.CompletedCount != 1 {
+			t.Fatalf("bounded incomplete refresh %d lost trusted coverage: %+v", i, w)
+		}
+	}
+	if err := os.Remove(filepath.Join(dir, "broken.json")); err != nil {
+		t.Fatal(err)
+	}
+	var recovered *activity.WorkflowReviewProgress
+	for i := 0; i < 4; i++ {
+		recovered = workflowReviewProgress(root, task, raw, nil, attempts, nil, now, independent)
+		if !recovered.RefreshIncomplete {
+			break
+		}
+	}
+	if recovered.RefreshIncomplete || recovered.CompletedCount == nil || *recovered.CompletedCount != 1 {
+		t.Fatalf("discovery did not resume across requests: %+v", recovered)
+	}
+
 }

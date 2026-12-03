@@ -5,6 +5,8 @@ import "time"
 // WorkflowReviewProgress keeps review outcomes, source revisions and
 // verification reports separate from elapsed Activity and task lifecycle.
 type WorkflowReviewProgress struct {
+	LinkedCount       int                     `json:"linked_count,omitempty"`
+	UnverifiedCount   int                     `json:"unverified_count,omitempty"`
 	RefreshIncomplete bool                    `json:"refresh_incomplete,omitempty"`
 	Status            string                  `json:"status"`
 	CompletedCount    *int                    `json:"completed_count,omitempty"`

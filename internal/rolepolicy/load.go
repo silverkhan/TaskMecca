@@ -54,10 +54,6 @@ type decision struct {
 func Load(project, task, raw string) (*Policy, bool, error) {
 	// Only the contract section is authoritative; source quotations and notes
 	// containing example policy blocks must never grant an exception.
-	p, err := Parse(contractscope.RawSection(raw))
-	if err != nil {
-		return nil, false, err
-	}
 	files, err := filepath.Glob(filepath.Join(project, "_task_mecca", "data", "contract_decisions", "events", "*.json"))
 	if err != nil {
 		return nil, false, err
@@ -75,6 +71,14 @@ func Load(project, task, raw string) (*Policy, bool, error) {
 		if d.TaskID == task {
 			events = append(events, d)
 		}
+	}
+	return loadRolePolicy(raw, events)
+}
+
+func loadRolePolicy(raw string, events []decision) (*Policy, bool, error) {
+	p, err := Parse(contractscope.RawSection(raw))
+	if err != nil {
+		return nil, false, err
 	}
 	sort.Slice(events, func(i, j int) bool {
 		if events[i].RecordedAt == events[j].RecordedAt {

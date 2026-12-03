@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -27,7 +28,7 @@ func ProductImplementationHistory(project, task string, p *rolepolicy.Policy, no
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	implemented := map[string]bool{}
+	var events []ImplementationObservation
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 			continue
@@ -39,50 +40,83 @@ func ProductImplementationHistory(project, task string, p *rolepolicy.Policy, no
 		if len(raw) > 1<<20 {
 			return nil, errors.New("implementation_history_event_too_large")
 		}
-		var e struct {
-			TaskID       string `json:"task_id"`
-			Type         string `json:"type"`
-			AttemptID    string `json:"runtime_attempt_id"`
-			AgentID      string `json:"agent_id"`
-			AssignmentID string `json:"assignment_id"`
-		}
+		var e ImplementationObservation
 		if err := json.Unmarshal(raw, &e); err != nil {
 			return nil, err
 		}
 		if e.Type != "implementation" {
 			continue
 		}
-		for _, a := range l.Attempts {
-			if a.TaskID == e.TaskID && a.AttemptID == e.AttemptID && a.RuntimeAgentID == e.AgentID && e.AssignmentID != "" && a.BindingEvidence["assignment_id"] == e.AssignmentID {
-				implemented[a.AttemptID] = true
+		events = append(events, e)
+	}
+	index := IndexImplementationHistory(l.Attempts, events)
+	return index.ForPolicy(task, p, func(task string) (*rolepolicy.Policy, error) {
+		raw, err := rolepolicy.TaskMarkdown(project, task)
+		if err != nil {
+			return nil, err
+		}
+		old, _, err := rolepolicy.Load(project, task, raw)
+		return old, err
+	})
+}
+
+type ImplementationObservation struct {
+	TaskID       string `json:"task_id"`
+	Type         string `json:"type"`
+	AttemptID    string `json:"runtime_attempt_id"`
+	AgentID      string `json:"agent_id"`
+	AssignmentID string `json:"assignment_id"`
+}
+
+type ImplementationHistoryIndex struct {
+	byTask, byNative map[string][]Attempt
+	implemented      map[string]bool
+}
+
+// IndexImplementationHistory shares the same attribution and scope rules
+// with the formal gate, accepting one already collected read snapshot.
+func IndexImplementationHistory(attempts []Attempt, events []ImplementationObservation) ImplementationHistoryIndex {
+	i := ImplementationHistoryIndex{byTask: map[string][]Attempt{}, byNative: map[string][]Attempt{}, implemented: map[string]bool{}}
+	byAttempt := map[string][]Attempt{}
+	for _, a := range attempts {
+		byAttempt[a.AttemptID] = append(byAttempt[a.AttemptID], a)
+		i.byTask[a.TaskID] = append(i.byTask[a.TaskID], a)
+		i.byNative[a.SessionID] = append(i.byNative[a.SessionID], a)
+	}
+	for _, e := range events {
+		for _, a := range byAttempt[e.AttemptID] {
+			if a.TaskID == e.TaskID && a.RuntimeAgentID == e.AgentID && e.AssignmentID != "" && a.BindingEvidence["assignment_id"] == e.AssignmentID {
+				i.implemented[a.AttemptID] = true
 			}
 		}
 	}
+	return i
+}
+
+func (i ImplementationHistoryIndex) ForPolicy(task string, p *rolepolicy.Policy, loadPolicy func(string) (*rolepolicy.Policy, error)) ([]rolepolicy.Identity, error) {
 	history := []rolepolicy.Identity{}
-	for _, a := range l.Attempts {
-		if a.TaskID == task {
-			if implemented[a.AttemptID] || (p != nil && a.AgentPath == p.Implementation.AgentPath) {
-				history = append(history, PolicyIdentity(a))
-			}
+	for _, a := range i.byTask[task] {
+		if i.implemented[a.AttemptID] || (p != nil && a.AgentPath == p.Implementation.AgentPath) {
+			history = append(history, PolicyIdentity(a))
+		}
+	}
+	if p == nil || p.Reviewer.NativeID == "" {
+		return history, nil
+	}
+	for _, a := range i.byNative[p.Reviewer.NativeID] {
+		// Reusing a native for review must preserve its prior same-source
+		// implementation episodes, including explicit legacy activity.
+		if a.TaskID == task || a.TaskID == "" || a.BindingState != BindingBound {
 			continue
 		}
-		// A reused native may have implemented these same source paths in another
-		// task. Preserve the real originating task; filter by proven scope overlap.
-		if p == nil || p.Reviewer.NativeID == "" || a.SessionID != p.Reviewer.NativeID || a.TaskID == "" || a.BindingState != BindingBound {
+		if !i.implemented[a.AttemptID] && !rolepolicy.WorkerPath(a.AgentPath) {
 			continue
 		}
-		if !implemented[a.AttemptID] && !rolepolicy.WorkerPath(a.AgentPath) {
-			continue
-		}
-		raw, err := rolepolicy.TaskMarkdown(project, a.TaskID)
-		if err != nil {
-			return nil, errors.New("reviewer_product_history_scope_unknown")
-		}
-		old, _, err := rolepolicy.Load(project, a.TaskID, raw)
+		old, err := loadPolicy(a.TaskID)
 		if err != nil || old == nil {
 			return nil, errors.New("reviewer_product_history_scope_unknown")
 		}
-		if !implemented[a.AttemptID] && a.AgentPath != old.Implementation.AgentPath {
+		if !i.implemented[a.AttemptID] && a.AgentPath != old.Implementation.AgentPath {
 			continue
 		}
 		overlap := false
@@ -229,7 +263,7 @@ func workflowNativeReviewFromThread(raw []byte, a Attempt, task, reportSHA strin
 // VerifyLegacyWorkflowReviewPublication checks that the exact completed Codex
 // episode published the declared report, commit and verdict. The typed
 // sidecar and Markdown hash are separately checked by the caller.
-func VerifyLegacyWorkflowReviewPublication(ctx context.Context, a Attempt, task, path, commit, verdict string, terminal time.Time) bool {
+func VerifyLegacyWorkflowReviewPublication(ctx context.Context, a Attempt, task, path, commit, verdict string, targetBound bool, terminal time.Time) bool {
 	raw, err := readWorkflowNativeThread(ctx, a, task)
 	if err != nil {
 		return false
@@ -241,11 +275,19 @@ func VerifyLegacyWorkflowReviewPublication(ctx context.Context, a Attempt, task,
 	count := 0
 	for _, answer := range answers {
 		if (strings.Contains(answer, "]("+path+")") || strings.Contains(answer, "]("+path+"#")) &&
-			strings.Contains(answer, commit[:8]) && strings.Contains(answer, verdict) {
+			(targetBound || strings.Contains(answer, commit[:8])) && workflowFinalVerdict(answer, verdict) {
 			count++
 		}
 	}
 	return count == 1
+}
+
+var workflowNativeVerdictToken = regexp.MustCompile(`\b(?:accepted|rejected|needs_changes)\b`)
+
+func workflowFinalVerdict(answer, expected string) bool {
+	first, _, _ := strings.Cut(strings.TrimSpace(answer), "\n\n")
+	verdicts := workflowNativeVerdictToken.FindAllString(first, -1)
+	return len(verdicts) == 1 && verdicts[0] == expected
 }
 
 func nativeReviewFromThread(raw []byte, native, task, reportSHA, attempt string) (rolepolicy.ReviewStatement, error) {

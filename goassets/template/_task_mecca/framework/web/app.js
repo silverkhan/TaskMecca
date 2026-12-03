@@ -6492,11 +6492,14 @@ function workflowReviewProgress(wf,ko){
   const reviews=(p.reviews||[]).map(r=>'<li><strong>'+esc(workflowOutcome(r.verdict,ko))+'</strong> <code>'+esc(r.commit)+'</code> · '+esc(Number.isFinite(r.duration_ms)?activityDisplayDuration(r.duration_ms,ko):workflowText(ko,'소요 시간 미측정','Duration unmeasured'))+
     '<div><small>'+esc(workflowText(ko,'연결 기록','Report link')+' '+workflowMarkerTime(r.linked_at,ko)+' · '+r.decision_id)+'</small></div>'+
     (r.result_observed_at?'<div><small>'+esc(workflowText(ko,'결과 근거 시각','Result evidence time')+' '+workflowMarkerTime(r.result_observed_at,ko)+' · '+(r.result_time_source==='native_terminal'?workflowText(ko,'검증된 실행 종료','Verified execution end'):workflowText(ko,'해시가 연결된 Controller 기록','Controller record with report hash')))+'</small></div>':'')+
-    '<div><small>'+esc(workflowText(ko,'확인 시각','Evidence checked')+' '+workflowMarkerTime(r.verified_at,ko))+'</small></div></li>').join('');
+    '<div><small>'+esc(workflowText(ko,'확인 시각','Evidence checked')+' '+workflowMarkerTime(r.verified_at,ko))+'</small></div>'+
+    (r.attempt_id&&r.native_id?'<details><summary>'+esc(workflowText(ko,'검수 출처','Review source'))+'</summary><ul><li>'+esc(r.evidence_source==='native_review_declaration'?workflowText(ko,'공식 native 최종 선언','Official native final declaration'):workflowText(ko,'연결된 독립 검수 보고서','Linked independent review report'))+'</li><li>'+esc(workflowText(ko,'실행 ID ','Attempt ID ')+r.attempt_id)+'</li><li>'+esc(workflowText(ko,'Native 세션 ','Native session ')+r.native_id)+'</li><li>'+esc('SHA-256 '+(r.report_sha256||''))+'</li></ul></details>':'')+'</li>').join('');
   return '<section class="workflow-review-summary" aria-label="'+esc(workflowText(ko,'검수와 수정본 근거','Review and revision evidence'))+'"><p><strong>'+esc(actual)+'</strong></p>'+
+    (p.unverified_count>0?'<p>'+esc(workflowText(ko,'연결된 검수 '+p.linked_count+'회 중 '+p.unverified_count+'회는 판정 근거 미확인',p.unverified_count+' of '+p.linked_count+' linked review attempts have unverified outcomes'))+'</p>':'')+
     (p.refresh_incomplete?'<p>'+esc(workflowText(ko,'일부 새 근거를 확인하지 못했습니다. 확인된 기록을 표시합니다.','Some evidence could not be refreshed. Verified records are shown.'))+'</p>':'')+
     '<p>'+esc(workflowText(ko,'최신 수정본','Latest revision')+' · '+revisionText)+'</p>'+
     '<p>'+esc(workflowText(ko,'마지막 검수 대상','Latest reviewed revision')+' · '+lastReviewed)+'</p>'+
+    (reviews?'<p>'+esc(workflowText(ko,'독립 검수의 보고된 판정입니다. Controller 완료 및 인계 상태는 별도 기록에서 확인할 수 있습니다.','Independent review outcomes. Controller completion and handoff status are recorded separately.'))+'</p>':'')+
     '<p>'+esc(reviewState)+'</p><p>'+esc(dbState+(db?' · '+workflowMarkerTime(db.at,ko)+' · '+workflowText(ko,'Worker 활동 보고','Worker Activity report'):''))+'</p>'+
     (reviews?'<ol>'+reviews+'</ol>':'')+'</section>';
 }

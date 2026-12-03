@@ -453,3 +453,35 @@ func TestB1WorkflowExplanationUsesEffectiveCorrection(t *testing.T) {
 		t.Fatal("historical event rewritten")
 	}
 }
+
+func TestWorkflowClosedLifecycleSupersedesFailedHistoricalClaim(t *testing.T) {
+	b, at := workflowFixture()
+	facts := []LifecycleFact{
+		{EventID: "registration", TaskID: "T", Kind: "registered", OccurredAt: b},
+		{EventID: "completion", TaskID: "T", Kind: "completed", OccurredAt: at(10)},
+	}
+	h := handoffjournal.Handoff{HandoffID: "previous", TaskID: "T", EventType: handoffjournal.EventWorkerDone,
+		ClaimedAt: at(4).Format(time.RFC3339Nano), ClaimedBy: "/root/controller", ClaimedAttemptID: "controller-attempt",
+		Target: handoffjournal.Target{RuntimeAgentID: "controller-native"},
+		Steps:  map[string]handoffjournal.StepState{"acceptance": {Result: "failed", ObservedAt: at(5).Format(time.RFC3339Nano)}}}
+	input := WorkflowInput{TaskID: "T", Now: at(12), Facts: facts, Handoffs: map[string]handoffjournal.Handoff{h.HandoffID: h},
+		Control: map[string]any{"snapshot": map[string]any{"trust": "pending"}}}
+	w := SummarizeWorkflow(input)
+	if w.Axis.Open || w.Current.Phase != "completed" || w.Current.Basis != "reported_lifecycle" || w.Current.NextAction != "none" ||
+		w.Current.HandoffID != "" || w.Current.ProcessingAgent != "" {
+		t.Fatalf("old handoff overrode closed lifecycle: %+v", w.Current)
+	}
+	found := false
+	for _, row := range w.Rows {
+		for _, v := range row.Intervals {
+			found = found || (v.HandoffID == h.HandoffID && v.Outcome == "failed")
+		}
+	}
+	if !found {
+		t.Fatal("historical rejection was lost")
+	}
+	input.Facts = append(input.Facts, LifecycleFact{EventID: "reopen", TaskID: "T", Kind: "resumed", OccurredAt: at(11)})
+	if resumed := SummarizeWorkflow(input); !resumed.Axis.Open || resumed.Current.Phase == "completed" {
+		t.Fatalf("reopen overridden by prior completion: %+v", resumed.Current)
+	}
+}

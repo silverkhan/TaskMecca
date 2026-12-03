@@ -23,13 +23,16 @@ import (
 var workflowCommit = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 type workflowReviewReport struct {
-	TaskID       string `json:"task_id"`
-	ReviewNative string `json:"reviewer_native"`
-	Attempt      string `json:"reviewer_attempt"`
-	SourceCommit string `json:"source_commit"`
-	Reviewed     string `json:"reviewed_source_commit"`
-	Verdict      string `json:"verdict"`
-	MarkdownHash string `json:"report_sha256"`
+	TaskID        string `json:"task_id"`
+	ReviewNative  string `json:"reviewer_native"`
+	SessionNative string `json:"reviewer_native_session_id"`
+	ActualNative  string `json:"actual_reviewer_native"`
+	Attempt       string `json:"reviewer_attempt"`
+	ActualAttempt string `json:"actual_reviewer_attempt"`
+	SourceCommit  string `json:"source_commit"`
+	Reviewed      string `json:"reviewed_source_commit"`
+	Verdict       string `json:"verdict"`
+	MarkdownHash  string `json:"report_sha256"`
 }
 
 func workflowGitCommand(ctx stdcontext.Context, worktree string, args ...string) *exec.Cmd {
@@ -100,7 +103,8 @@ func workflowReadReviewResult(ctx stdcontext.Context, task string, link rolepoli
 		return nil
 	}
 	root := workflowReportWorktree(r.ReportFile, roots)
-	if root == "" || root == p.Workspace || filepath.Ext(r.ReportFile) != ".md" {
+	markdownPath, jsonPath, valid := workflowReportPaths(r.ReportFile)
+	if root == "" || root == p.Workspace || !valid {
 		return nil
 	}
 	if attempt.TaskID != task || attempt.AttemptID != r.AttemptID || attempt.AgentPath != p.Reviewer.AgentPath ||
@@ -108,12 +112,14 @@ func workflowReadReviewResult(ctx stdcontext.Context, task string, link rolepoli
 		attempt.BindingState != runtimeobs.BindingBound || !runtimeobs.HasObservedExecution(attempt) {
 		return nil
 	}
-	raw, err := rolepolicy.ReadWorkflowReport(root, strings.TrimSuffix(r.ReportFile, ".md")+".json")
+	raw, err := rolepolicy.ReadWorkflowReport(root, jsonPath)
 	if err != nil {
 		return nil
 	}
 	var report workflowReviewReport
-	if json.Unmarshal(raw, &report) != nil || report.TaskID != task || report.Attempt != r.AttemptID || report.ReviewNative != p.Reviewer.NativeID {
+	if json.Unmarshal(raw, &report) != nil || (report.TaskID != "" && report.TaskID != task) ||
+		!workflowMatchingReviewFields(r.AttemptID, report.Attempt, report.ActualAttempt) ||
+		!workflowMatchingReviewFields(p.Reviewer.NativeID, report.ReviewNative, report.SessionNative, report.ActualNative) {
 		return nil
 	}
 	commit := report.SourceCommit
@@ -129,13 +135,23 @@ func workflowReadReviewResult(ctx stdcontext.Context, task string, link rolepoli
 	default:
 		return nil
 	}
-	markdown, err := rolepolicy.ReadWorkflowReport(root, r.ReportFile)
+	markdown, err := rolepolicy.ReadWorkflowReport(root, markdownPath)
 	if err != nil {
 		return nil
 	}
 	digest := sha256.Sum256(markdown)
-	if hex.EncodeToString(digest[:]) != report.MarkdownHash ||
-		(r.ReportSHA256 != "" && r.ReportSHA256 != report.MarkdownHash) || !bytes.Contains(markdown, []byte(commit)) {
+	reportHash := hex.EncodeToString(digest[:])
+	if (report.MarkdownHash != "" && report.MarkdownHash != reportHash) ||
+		(r.ReportSHA256 != "" && r.ReportSHA256 != reportHash) || workflowMarkdownCommit(markdown) != commit {
+		return nil
+	}
+	// An unpinned companion cannot change the verdict of the immutable
+	// Markdown. Older companions without a task/hash also need the exact
+	// task and both identities in the report and native publication below.
+	if !workflowMarkdownVerdict(markdown, report.Verdict) ||
+		((report.TaskID == "" || report.MarkdownHash == "") &&
+			(!bytes.Contains(markdown, []byte(task)) || !bytes.Contains(markdown, []byte(r.AttemptID)) ||
+				!bytes.Contains(markdown, []byte(p.Reviewer.NativeID)))) {
 		return nil
 	}
 	gitCommit, ok := workflowGit(ctx, p.Workspace, "rev-parse", "--verify", commit+"^{commit}")
@@ -143,7 +159,61 @@ func workflowReadReviewResult(ctx stdcontext.Context, task string, link rolepoli
 		return nil
 	}
 	return &activity.WorkflowReviewResult{Commit: commit, Verdict: report.Verdict, AttemptID: attempt.AttemptID, NativeID: attempt.RuntimeAgentID,
-		DecisionID: link.ID, ReportSHA256: report.MarkdownHash, LinkedAt: link.LinkedAt, VerifiedAt: time.Now().UTC()}
+		DecisionID: link.ID, ReportSHA256: reportHash, LinkedAt: link.LinkedAt, VerifiedAt: time.Now().UTC()}
+}
+
+func workflowReportPaths(path string) (markdown, companion string, ok bool) {
+	switch filepath.Ext(path) {
+	case ".md":
+		return path, strings.TrimSuffix(path, ".md") + ".json", true
+	case ".json":
+		return strings.TrimSuffix(path, ".json") + ".md", path, true
+	default:
+		return "", "", false
+	}
+}
+
+func workflowMatchingReviewFields(expected string, fields ...string) bool {
+	present := false
+	for _, field := range fields {
+		if field != "" {
+			if field != expected {
+				return false
+			}
+			present = true
+		}
+	}
+	return present
+}
+
+var workflowVerdictToken = regexp.MustCompile(`\b(?:accepted|rejected|needs_changes)\b`)
+
+func workflowReviewPreamble(markdown []byte) string {
+	text := string(markdown)
+	if cutoff := strings.Index(text, "\n## "); cutoff >= 0 {
+		text = text[:cutoff]
+	}
+	if len(text) > 4096 {
+		text = text[:4096]
+	}
+	return text
+}
+
+func workflowMarkdownCommit(markdown []byte) string {
+	return workflowCommitToken.FindString(workflowReviewPreamble(markdown))
+}
+
+func workflowMarkdownVerdict(markdown []byte, expected string) bool {
+	verdicts := workflowVerdictToken.FindAllString(workflowReviewPreamble(markdown), -1)
+	if len(verdicts) == 0 {
+		return false
+	}
+	for _, verdict := range verdicts {
+		if verdict != expected {
+			return false
+		}
+	}
+	return true
 }
 
 func workflowImplementationRevision(ctx stdcontext.Context, project, task string, link rolepolicy.WorkflowReviewLink, roots []string, attempts []runtimeobs.Attempt, now time.Time) *activity.WorkflowSourceRevision {
@@ -182,20 +252,20 @@ func workflowReviewProgress(project, task, raw string, events []activity.Event, 
 	if len(previous) > 0 {
 		prior = previous[0]
 	}
-	links, err := rolepolicy.ReadWorkflowReviewLinks(ctx, project, task, raw, now)
-	if err != nil || len(links) == 0 {
-		if ctx.Err() != nil {
-			out.RefreshIncomplete = true
-			if prior != nil {
-				copy := *prior
-				copy.RefreshIncomplete = true
-				return &copy
-			}
+	links, linkErr := rolepolicy.ReadWorkflowReviewLinks(ctx, project, task, raw, now)
+	out.RefreshIncomplete = linkErr != nil
+	if len(links) == 0 {
+		if out.RefreshIncomplete && workflowPriorProgressAt(prior, now) {
+			return workflowRetainedReviewProgress(prior)
 		}
 		return out
 	}
 	roots := workflowWorktrees(ctx, project)
 	if len(roots) == 0 {
+		out.RefreshIncomplete = true
+		if workflowPriorProgressAt(prior, now) {
+			return workflowRetainedReviewProgress(prior)
+		}
 		return out
 	}
 	exact := map[string]runtimeobs.Attempt{}
@@ -225,6 +295,7 @@ func workflowReviewProgress(project, task, raw string, events []activity.Event, 
 			implemented[e.AgentID] = true
 		}
 	}
+	independent := workflowReviewIndependence(ctx, project, task, links, attempts, events, now)
 	terminals := map[string]time.Time{}
 	checkedLinks := map[string]bool{}
 	currentLinks := map[string]rolepolicy.WorkflowReviewLink{}
@@ -238,7 +309,11 @@ func workflowReviewProgress(project, task, raw string, events []activity.Event, 
 	}
 	for _, link := range links {
 		currentLinks[link.ID] = link
+		if r := link.Policy.Review; r != nil {
+			linkedAttempts[r.AttemptID] = true
+		}
 	}
+	out.LinkedCount = len(linkedAttempts)
 	for i := len(links) - 1; i >= 0; i-- {
 		if ctx.Err() != nil {
 			break
@@ -248,8 +323,7 @@ func workflowReviewProgress(project, task, raw string, events []activity.Event, 
 		if r == nil {
 			continue
 		}
-		linkedAttempts[r.AttemptID] = true
-		if counts[r.AttemptID] != 1 || implemented[p.Reviewer.NativeID] ||
+		if counts[r.AttemptID] != 1 || implemented[p.Reviewer.NativeID] || !independent(link, exact[r.AttemptID]) ||
 			!boundImplementers[p.Implementation.AgentPath+"\x00"+p.Implementation.NativeID] {
 			continue
 		}
@@ -270,7 +344,8 @@ func workflowReviewProgress(project, task, raw string, events []activity.Event, 
 			if r.ReportSHA256 != "" {
 				report.ResultObservedAt, report.ResultTimeSource = link.LinkedAt, "controller_report_link"
 			} else if !terminal.IsZero() && (workflowPreviousReviewMatches(priorResults[link.ID], report, terminal) ||
-				runtimeobs.VerifyLegacyWorkflowReviewPublication(ctx, a, task, r.ReportFile, report.Commit, report.Verdict, terminal)) {
+				runtimeobs.VerifyLegacyWorkflowReviewPublication(ctx, a, task, r.ReportFile, report.Commit, report.Verdict,
+					workflowDecisionTarget(link, report.Commit), terminal)) {
 				report.ResultObservedAt, report.ResultTimeSource = terminal, "native_terminal"
 			} else {
 				report = nil
@@ -295,7 +370,7 @@ func workflowReviewProgress(project, task, raw string, events []activity.Event, 
 		}
 		published[key] = *report
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || out.RefreshIncomplete {
 		out.RefreshIncomplete = true
 		for id, result := range priorResults {
 			if checkedLinks[id] {
@@ -307,7 +382,7 @@ func workflowReviewProgress(project, task, raw string, events []activity.Event, 
 			if _, seen := published[result.AttemptID]; !seen && r != nil && r.AttemptID == result.AttemptID &&
 				counts[a.AttemptID] == 1 && a.TaskID == task && a.AgentPath == link.Policy.Reviewer.AgentPath &&
 				runtimeobs.HasObservedExecution(a) && a.BindingState == runtimeobs.BindingBound &&
-				a.RuntimeAgentID == result.NativeID && !implemented[result.NativeID] {
+				a.RuntimeAgentID == result.NativeID && !implemented[result.NativeID] && independent(link, a) {
 				published[result.AttemptID] = result
 			}
 		}
@@ -347,6 +422,7 @@ func workflowReviewProgress(project, task, raw string, events []activity.Event, 
 			out.LatestReviewed = &out.Reviews[count-1]
 		}
 	}
+	out.UnverifiedCount = out.LinkedCount - len(out.Reviews)
 	latest := links[len(links)-1]
 	revisionCtx, cancelRevision := stdcontext.WithTimeout(stdcontext.Background(), 400*time.Millisecond)
 	defer cancelRevision()
@@ -382,6 +458,44 @@ func workflowReviewProgress(project, task, raw string, events []activity.Event, 
 	}
 	return out
 }
+
+func workflowRetainedReviewProgress(prior *activity.WorkflowReviewProgress) *activity.WorkflowReviewProgress {
+	copy := *prior
+	copy.RefreshIncomplete = true
+	if copy.ReviewState == "execution_observed" {
+		copy.CurrentReview = nil
+		copy.ReviewState = "unknown"
+	}
+	return &copy
+}
+
+func workflowPriorProgressAt(prior *activity.WorkflowReviewProgress, now time.Time) bool {
+	if prior == nil || (prior.Implementation != nil && prior.Implementation.At.After(now)) ||
+		(prior.CurrentReview != nil && prior.CurrentReview.At.After(now)) ||
+		(prior.DBVerification != nil && prior.DBVerification.At.After(now)) {
+		return false
+	}
+	for _, r := range prior.Reviews {
+		if r.LinkedAt.After(now) || r.ResultObservedAt.After(now) {
+			return false
+		}
+	}
+	return true
+}
+
+func workflowDecisionTarget(link rolepolicy.WorkflowReviewLink, commit string) bool {
+	if r := link.Policy.Review; r != nil && r.SourceCommit == commit {
+		return true
+	}
+	for _, token := range workflowDecisionCommitToken.FindAllString(link.Evidence, -1) {
+		if strings.HasPrefix(commit, token) {
+			return true
+		}
+	}
+	return false
+}
+
+var workflowDecisionCommitToken = regexp.MustCompile(`[0-9a-f]{8,64}`)
 
 func workflowPreviousReviewMatches(prior activity.WorkflowReviewResult, current *activity.WorkflowReviewResult, terminal time.Time) bool {
 	return prior.EvidenceSource == "linked_typed_review_report" && prior.AttemptID == current.AttemptID &&

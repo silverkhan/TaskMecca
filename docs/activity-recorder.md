@@ -273,11 +273,19 @@ directory. An explicit full `review.source_commit` disambiguates source.
 
 For existing typed companion reports, Workflow matches the declared Markdown
 and sibling JSON by the task, reviewer native and attempt, full source
-commit, verdict, and Markdown SHA. Historical visibility requires either
+commit, verdict, and any recorded Markdown SHA. The Markdown preamble
+binds the verdict token and exact full reviewed commit. Either file can be
+the declared reference. Older reports with abbreviated provenance in the
+sidecar require the task and exact reviewer identity in the Markdown and
+an independently linked publication. Historical visibility requires either
 a Controller decision that pins this report hash or the exact completed
 native turn publishing the linked report and outcome. Outcome tokens are
 `accepted`, `rejected` and `needs_changes`. Multiple records for one
 attempt count once. Separate attempts can have the same Markdown hash.
+Linked attempts with unverified outcomes remain visible in the coverage
+summary. The independence check includes prior implementation of shared
+source. Review results remain separate from formal handoff acceptance and
+Controller completion.
 A matching native observation and exact same-task role and report bindings
 are required. Duplicate material counts once.
 

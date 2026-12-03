@@ -417,7 +417,10 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	operationalNative, taskMarkdown := "", ""
 	if rows, valid := operationCanonicalRows(project); valid && len(rows[task]) == 1 {
 		taskMarkdown = rows[task][0].RawMarkdown
-		if p, _, e := rolepolicy.Load(project, task, taskMarkdown); e == nil && p != nil && p.Operational.Role == "controller" && p.Operational.AgentPath == "/root/controller" {
+		ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 250*time.Millisecond)
+		p, e := rolepolicy.ReadWorkflowRolePolicy(ctx, project, task, taskMarkdown, now)
+		cancel()
+		if e == nil && p != nil && p.Operational.Role == "controller" && p.Operational.AgentPath == "/root/controller" {
 			operationalNative = p.Operational.NativeID
 		}
 	}
@@ -432,7 +435,7 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 		revisionEvidence[i].WaitingMillis = 0
 	}
 	observationRevision, _ := json.Marshal(revisionEvidence)
-	key := project + "\x00" + task + "\x00" + operationalNative
+	key := project + "\x00" + task
 	lastEvent, lastFact := "", ""
 	if len(events) > 0 {
 		lastEvent = events[len(events)-1].EventID
@@ -441,7 +444,7 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 		lastFact = facts[len(facts)-1].EventID
 	}
 	snapshot, _ := control["snapshot"].(map[string]any)
-	revision := fmt.Sprintf("%d:%s|%d:%s|%s|%v|%v|%v", len(events), lastEvent, len(facts), lastFact, cached.checkedAt.Format(time.RFC3339Nano), snapshot["version"], snapshot["trust"], snapshot["source_revision"]) + "|" + string(observationRevision) + fmt.Sprint(observationErr) + fmt.Sprintf("|participation:%d", len(summary.Participation))
+	revision := fmt.Sprintf("%d:%s|%d:%s|%s|%v|%v|%v", len(events), lastEvent, len(facts), lastFact, cached.checkedAt.Format(time.RFC3339Nano), snapshot["version"], snapshot["trust"], snapshot["source_revision"]) + "|" + string(observationRevision) + fmt.Sprint(observationErr) + fmt.Sprintf("|participation:%d|%s", len(summary.Participation), operationalNative)
 	input := activity.WorkflowInput{ExecutionObservations: observations, TaskID: task, Events: events, Summary: summary, Facts: facts, Handoffs: cached.ledger.Handoffs, Assignments: cached.assignments, Control: control, Now: now}
 	input.HandoffRecords = cached.records
 	input.OperationalControllerNative = operationalNative
@@ -540,20 +543,40 @@ func readReviewerPresentation(project, task string, existing *runtimeobs.Ledger)
 	for _, a := range ledger.Attempts {
 		identities = append(identities, rolepolicy.Identity{AttemptID: a.AttemptID, NativeID: a.SessionID, RuntimeAgentID: a.RuntimeAgentID, Provider: a.Provider, AgentPath: a.AgentPath, TaskID: a.TaskID, Bound: a.BindingState == runtimeobs.BindingBound, Observed: runtimeobs.HasObservedExecution(a)})
 	}
+	now := time.Now().UTC()
+	ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 500*time.Millisecond)
+	defer cancel()
+	var implementationIndex *runtimeobs.ImplementationHistoryIndex
+	historyFor := func(id string, p *rolepolicy.Policy) ([]rolepolicy.Identity, error) {
+		if implementationIndex == nil {
+			items, err := (activity.Ledger{Project: project}).ListCached("")
+			if err != nil {
+				return nil, err
+			}
+			x := runtimeobs.IndexImplementationHistory(ledger.Attempts, workflowImplementationEvents(items, now, nil))
+			implementationIndex = &x
+		}
+		return implementationIndex.ForPolicy(id, p, func(historical string) (*rolepolicy.Policy, error) {
+			if len(rows[historical]) != 1 {
+				return nil, nil
+			}
+			return rolepolicy.ReadWorkflowRolePolicy(ctx, project, historical, rows[historical][0].RawMarkdown, now)
+		})
+	}
 	for id, records := range rows {
 		if task != "" && id != task || len(records) != 1 {
 			continue
 		}
-		p, _, e := rolepolicy.Load(project, id, records[0].RawMarkdown)
+		p, e := rolepolicy.ReadWorkflowRolePolicy(ctx, project, id, records[0].RawMarkdown, now)
 		if e != nil || p == nil {
 			continue
 		}
 		policies[id] = p
-		history, e := runtimeobs.ProductImplementationHistory(project, id, p, time.Now().UTC())
-		if e != nil {
+		if p.Reviewer.NativeID == "" || p.Implementation.NativeID == "" {
 			continue
 		}
-		if p.Reviewer.NativeID == "" || p.Implementation.NativeID == "" {
+		history, e := historyFor(id, p)
+		if e != nil {
 			continue
 		}
 		for _, a := range ledger.Attempts {

@@ -904,10 +904,6 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 			}
 		}
 	}
-	if state, _ := in.Control["file_state"].(string); state == "done" && w.Lifecycle.CompletedAt != nil {
-		w.Current.Phase = "completed"
-		w.Current.NextAction = "none"
-	}
 	// Explicit wait reports can distinguish CI from user decisions. Generic waits
 	// remain unclassified rather than being relabelled as a user hold.
 	if latestOpen != nil && w.Current.Phase != "completed" {
@@ -932,6 +928,14 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		w.Current.Phase = "external_ci_wait"
 		w.Current.Basis = "explicit_activity_report"
 		w.Current.NextAction = "await_ci_result"
+	}
+
+	// A closed lifecycle axis already accounts for any subsequent reopen.
+	// A stale claim or cache cannot change the current state of that task.
+	if w.Axis.Basis == "registered_completed" && w.Axis.BoundaryStatus == "complete" && w.Lifecycle.CompletedAt != nil {
+		round := roundNumber(*w.Lifecycle.CompletedAt, boundaries, known)
+		w.Current = WorkflowCurrent{Phase: "completed", Basis: "reported_lifecycle", NextAction: "none",
+			AssignedWorker: w.Current.AssignedWorker, Round: round, RoundStatus: roundStatus(round)}
 	}
 
 	workflowGapEvidence(in, &w)
