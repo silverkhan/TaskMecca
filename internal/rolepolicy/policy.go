@@ -32,6 +32,8 @@ type Review struct {
 	AttemptID       string `json:"attempt_id"`
 	ReportFile      string `json:"report_file"`
 	SourceWorkspace string `json:"source_workspace"`
+	SourceCommit    string `json:"source_commit,omitempty"`
+	ReportSHA256    string `json:"report_sha256,omitempty"`
 }
 type Policy struct {
 	SchemaVersion     int                `json:"schema_version"`

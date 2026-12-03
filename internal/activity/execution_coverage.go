@@ -756,6 +756,7 @@ func workflowAttachOperationIntervals(w *Workflow, detail ExecutionCoverage) {
 		}
 		b := item.Boundary
 		v := WorkflowInterval{ID: "operation|" + key, Kind: "operation_execution", Type: "operation", Start: item.Start, End: item.End, Measured: false, AttemptID: item.AttemptID, OperationID: item.OperationID, Scope: item.Scope, Evidence: item.Reason, Explanation: b.Explanation, ExplanationLanguage: b.ExplanationLanguage, ExplanationOrigin: b.ExplanationOrigin}
+		v.AssignmentID, v.Provider, v.SessionID = b.AssignmentID, b.Provider, b.NativeID
 		v.MeasurementScope = item.MeasurementScope
 		v.MeasurementIssue = item.MeasurementIssue
 		if item.MeasurementScope == "task" || item.MeasurementScope == "registration_item" {
@@ -766,9 +767,6 @@ func workflowAttachOperationIntervals(w *Workflow, detail ExecutionCoverage) {
 			}
 			v.Measured = true
 			v.DurationMillis = item.DurationMillis
-			v.AssignmentID = b.AssignmentID
-			v.Provider = b.Provider
-			v.SessionID = b.NativeID
 			v.EndEvidence = "observed_operation_end"
 			v.EndEventID = item.EndBoundaryID
 			v.EndEvidenceSource = runtimeobs.EvidenceSource(b.Source)
@@ -787,18 +785,16 @@ func workflowAttachOperationIntervals(w *Workflow, detail ExecutionCoverage) {
 			}
 		}
 		if item.End == nil {
+			v.PhaseStatus = phaseUnverified
 			for _, native := range w.RuntimeTiming.Intervals {
-				if native.AttemptID == item.AttemptID && native.SessionID == item.NativeID && native.NativeCompletedAt != nil {
+				if native.AttemptID == item.AttemptID && native.SessionID == item.NativeID && native.ThreadID == b.ThreadID &&
+					native.NativeCompletedAt != nil && !native.NativeCompletedAt.Before(v.Start) {
 					end := *native.NativeCompletedAt
-					v.Kind = "operation_unreported"
+					v.Kind, v.PhaseStatus = "operation_unreported", phaseMissingEnd
 					v.EndEvidence = "native_terminal_operation_end_unreported"
 					v.EndEvidenceSource = runtimeobs.EvidenceT3
-					v.RuntimeTerminal = &WorkflowTerminalEvidence{ObservedAt: end, Source: runtimeobs.EvidenceT3}
-					v.Evidence += "; native execution ended, operation END was not reported; displayed end is only the verified native bound, never a measured operation stop"
-					if end.Before(v.Start) {
-						end = v.Start
-						v.Scope = "reported_after_native_completion"
-					}
+					v.RuntimeTerminal = &WorkflowTerminalEvidence{SourceAt: &end, ObservedAt: native.ObservedAt, Source: runtimeobs.EvidenceT3}
+					v.Evidence += "; native execution ended without an operation END report"
 					v.End = &end
 				}
 			}

@@ -36,6 +36,7 @@ func ReadWorkflowExecutions(project, task string, now time.Time) ([]runtimeobs.A
 
 // Role facts are inspectable source points. They never contain a work duration.
 type WorkflowRoleFact struct {
+	AuthorAttemptID   string     `json:"author_attempt_id,omitempty"`
 	PreviousAttemptID string     `json:"previous_attempt_id,omitempty"`
 	SourceAt          *time.Time `json:"source_at,omitempty"`
 	Round             *int       `json:"round"`
@@ -50,6 +51,7 @@ type WorkflowRoleFact struct {
 	AssignmentID      string     `json:"assignment_id,omitempty"`
 	HandoffID         string     `json:"handoff_id,omitempty"`
 }
+
 type WorkflowGapEvidence struct {
 	Source     string    `json:"source"`
 	ObservedAt time.Time `json:"observed_at"`
@@ -129,12 +131,90 @@ func workflowObservedAttempts(in WorkflowInput) []runtimeobs.Attempt {
 		if native := a.BindingEvidence["runtime_agent_id"]; native != "" && native != a.RuntimeAgentID {
 			continue
 		}
-		if a.StateEvidenceSource == runtimeobs.EvidenceT3 && (a.NativeReceipt.ThreadID == "" || a.NativeReceipt.RunID == "" || a.NativeReceipt.ThreadID == a.SessionID) {
+		if a.StateEvidenceSource == runtimeobs.EvidenceT3 && (a.NativeReceipt == nil || a.NativeReceipt.ThreadID == "" || a.NativeReceipt.RunID == "" || a.NativeReceipt.ThreadID == a.SessionID) {
 			continue
 		}
 		out = append(out, a)
 	}
 	return out
+}
+
+// An Activity report identifies a phase, while the exact observed episode
+// determines whether it can still be current. A later run in the same native
+// thread invalidates an older running snapshot without supplying its end time.
+func workflowPhaseAttempts(in WorkflowInput) func(Event) (runtimeobs.Attempt, bool) {
+	attempts := map[string]runtimeobs.Attempt{}
+	for _, a := range workflowObservedAttempts(in) {
+		attempts[a.AttemptID] = a
+	}
+	counts := map[string]int{}
+	for _, a := range in.ExecutionObservations {
+		counts[a.AttemptID]++
+	}
+	for _, a := range in.ExecutionObservations {
+		if a.AttemptID != "" && counts[a.AttemptID] == 1 && a.TaskID == "" && a.AgentPath == "/root/controller" && a.BindingState == runtimeobs.BindingBound &&
+			a.StateEvidenceSource == runtimeobs.EvidenceT3 && runtimeobs.HasObservedExecution(a) && a.NativeReceipt != nil &&
+			a.NativeReceipt.ThreadID != "" && a.NativeReceipt.RunID != "" {
+			attempts[a.AttemptID] = a
+		}
+	}
+	return func(e Event) (runtimeobs.Attempt, bool) {
+		a, ok := attempts[e.RuntimeAttemptID]
+		if !ok || e.AgentID != a.RuntimeAgentID || string(e.Role) != workflowActorRole(a.AgentPath) ||
+			(e.Provider != "" && e.Provider != a.Provider) || (e.SessionID != "" && e.SessionID != a.SessionID) {
+			return runtimeobs.Attempt{}, false
+		}
+		if e.Role == RoleController {
+			ok = workflowSessionAssociation(in, a, e.AssignmentID, e.HandoffID) ||
+				workflowPreviousClaim(in, a, e.AssignmentID, e.HandoffID, e.OccurredAt) != nil
+		} else {
+			ok = e.AssignmentID == a.BindingEvidence["assignment_id"] &&
+				(e.AssignmentID != "" || e.Role == RoleRegistrar || e.Role == RoleSubController)
+		}
+		return a, ok
+	}
+}
+
+const currentPhaseObservationWindow = 2 * time.Minute
+
+func workflowReportedPhaseCurrent(in WorkflowInput, a runtimeobs.Attempt, e Event) bool {
+	observed, ok := workflowTime(a.LastObservedAt)
+	if !ok || observed.After(in.Now) {
+		return false
+	}
+	// The persisted identity is checked again when the phase itself is
+	// observed. For old reports, require fresh evidence for both clocks.
+	// Real reports may arrive just after the initial runtime observation.
+	return in.Now.Sub(observed) <= currentPhaseObservationWindow &&
+		!e.OccurredAt.After(in.Now) && in.Now.Sub(e.OccurredAt) <= currentPhaseObservationWindow &&
+		workflowAttemptRunning(in, a)
+}
+
+func workflowAttemptRunning(in WorkflowInput, a runtimeobs.Attempt) bool {
+	if a.Terminal || a.CurrentState != runtimeobs.StateRunning {
+		return false
+	}
+	if a.StateEvidenceSource != runtimeobs.EvidenceT3 {
+		return true
+	}
+	start, ok := workflowTime(a.NativeReceipt.StartedAt)
+	observed, observedOK := workflowTime(a.NativeReceipt.ObservedAt)
+	if !ok || !observedOK || observed.Before(start) || observed.After(in.Now) || a.NativeReceipt.CompletedAt != "" {
+		return false
+	}
+	for _, later := range in.ExecutionObservations {
+		if later.AttemptID == a.AttemptID || later.Provider != a.Provider || later.SessionID != a.SessionID ||
+			later.StateEvidenceSource != runtimeobs.EvidenceT3 || !runtimeobs.HasObservedExecution(later) ||
+			later.NativeReceipt.ThreadID != a.NativeReceipt.ThreadID || later.NativeReceipt.RunID == a.NativeReceipt.RunID {
+			continue
+		}
+		laterStart, valid := workflowTime(later.NativeReceipt.StartedAt)
+		laterObserved, observedOK := workflowTime(later.NativeReceipt.ObservedAt)
+		if valid && observedOK && laterStart.After(start) && !laterObserved.Before(laterStart) && !laterObserved.After(in.Now) {
+			return false
+		}
+	}
+	return true
 }
 
 func workflowRoleFacts(in WorkflowInput, w *Workflow, rows map[string]*WorkflowRow, add func(string, string, *int, WorkflowInterval), bounds []reviewBoundary, known bool, events []Event) {
@@ -346,6 +426,7 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 			sources = append(sources, workflowGapSource{start: v.StartedAt, end: v.EndedAt, status: status, agent: from.Actor, evidence: WorkflowGapEvidence{Source: "reported_lifecycle", ObservedAt: v.StartedAt, EventID: v.FromEventID, AttemptID: from.AttemptID, Reason: reason}})
 		}
 	}
+	terminalFor := workflowTerminalLookup(in)
 	for _, a := range workflowObservedAttempts(in) {
 		start, ok := workflowTime(a.StartedAt)
 		end, valid := workflowTime(a.LastObservedAt)
@@ -364,7 +445,7 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 			}
 		}
 		if a.Terminal {
-			end, _, valid = workflowTerminalLookup(in)(a.AttemptID, a.AgentPath, a.RuntimeAgentID, a.BindingEvidence["assignment_id"], start)
+			end, _, valid = terminalFor(a.AttemptID, a.AgentPath, a.RuntimeAgentID, a.BindingEvidence["assignment_id"], start)
 		}
 		if !ok || !valid || !end.After(start) || end.After(in.Now) {
 			continue
@@ -373,7 +454,7 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 	}
 	classify := func(gaps []WorkflowGap, agent string, attempts map[string]bool) []WorkflowGap {
 		applies := func(s workflowGapSource) bool {
-			return matches(agent, s.agent) && (agent == "" || s.status != "confirmed_wait" || attempts[s.evidence.AttemptID])
+			return matches(agent, s.agent) && (agent == "" || s.evidence.AttemptID == "" || attempts[s.evidence.AttemptID])
 		}
 		out := []WorkflowGap{}
 		for _, g := range gaps {
@@ -434,7 +515,9 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 			}
 		}
 		for _, f := range r.RoleFacts {
-			if f.AttemptID != "" {
+			if f.AuthorAttemptID != "" {
+				attempts[f.AuthorAttemptID] = true
+			} else if f.AttemptID != "" && f.Kind != "assigned" {
 				attempts[f.AttemptID] = true
 			}
 		}
@@ -451,7 +534,6 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 		// actor was absent outside it. A point alone has no inferred duration.
 		var first, last time.Time
 		currentOpen := false
-		nativeOpen := false
 		include := func(t time.Time) {
 			if t.IsZero() {
 				return
@@ -464,23 +546,18 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 			}
 		}
 		for _, v := range r.Intervals {
-			if v.End == nil && v.Kind == "activity_open" {
+			if v.End == nil && v.PhaseStatus == phaseOpen {
 				currentOpen = true
 			}
 			include(v.Start)
 			if v.End != nil {
 				include(*v.End)
-			} else if (v.Kind == "activity_open" || v.Kind == "operation_execution") && !w.Axis.End.Before(v.Start) {
+			} else if v.PhaseStatus == phaseOpen && !w.Axis.End.Before(v.Start) {
 				include(*w.Axis.End)
 			}
 		}
 		for _, f := range r.RoleFacts {
 			include(f.At)
-		}
-		for _, a := range workflowObservedAttempts(in) {
-			if matches(r.AgentID, a.RuntimeAgentID) && attempts[a.AttemptID] && !a.Terminal && a.CurrentState == runtimeobs.StateRunning {
-				nativeOpen = true
-			}
 		}
 		for _, s := range sources {
 			if matches(r.AgentID, s.agent) && (s.evidence.AttemptID == "" || attempts[s.evidence.AttemptID]) {
@@ -497,7 +574,7 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 				}
 				outside = append(outside, participationGap(lo, end, "before_participation"))
 			}
-			if !currentOpen && !nativeOpen && last.Before(hi) {
+			if !currentOpen && last.Before(hi) {
 				start := last
 				if start.Before(lo) {
 					start = lo
@@ -507,7 +584,7 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 			if first.After(lo) {
 				lo = first
 			}
-			if !currentOpen && !nativeOpen && last.Before(hi) {
+			if !currentOpen && last.Before(hi) {
 				hi = last
 			}
 			r.Participation = &WorkflowParticipation{Start: first, End: last, Basis: "observed_bounds_not_exclusive_presence", Status: "bounded"}
@@ -515,16 +592,12 @@ func workflowGapEvidence(in WorkflowInput, w *Workflow) {
 				r.Participation.End = hi
 				r.Participation.Status = "open_current_phase"
 				r.Participation.Basis = "reported_current_open_phase_not_closed_activity"
-			} else if nativeOpen {
-				r.Participation.End = hi
-				r.Participation.Status = "open_native_observation"
-				r.Participation.Basis = "running_at_last_native_observation_end_unverified_not_measured_activity"
 			}
 		}
 		displayed := []timingInterval{}
 		for _, v := range r.Intervals {
 			end := v.End
-			if end == nil && (v.Kind == "activity_open" || v.Kind == "operation_execution") {
+			if end == nil && v.PhaseStatus == phaseOpen {
 				end = w.Axis.End
 			}
 			if end != nil && v.Kind != "native_observed" {
@@ -591,10 +664,13 @@ func workflowTerminalBoundaryLookup(in WorkflowInput) func(string, string, strin
 	}
 	return func(id, actor, native, assignment string, start time.Time) (workflowTerminalBoundary, bool) {
 		a, ok := attempts[id]
-		if !ok || id == "" || ambiguous[id] || a.TaskID != in.TaskID || a.BindingState != runtimeobs.BindingBound || !a.Terminal || a.RuntimeAgentID == "" || a.SessionID == "" || a.Provider == "" || !runtimeobs.HasObservedExecution(a) {
+		globalController := a.TaskID == "" && a.AgentPath == "/root/controller" &&
+			(workflowSessionClaim(in, a, "") || workflowPreviousClaim(in, a, "", "", start) != nil)
+		if !ok || id == "" || ambiguous[id] || (a.TaskID != in.TaskID && !globalController) || a.BindingState != runtimeobs.BindingBound || !a.Terminal || a.RuntimeAgentID == "" || a.SessionID == "" || a.Provider == "" || !runtimeobs.HasObservedExecution(a) {
 			return workflowTerminalBoundary{}, false
 		}
-		if (actor != "" && actor != a.AgentPath) || (native != "" && !workflowAttemptAlias(a, native)) || (assignment != "" && assignment != a.BindingEvidence["assignment_id"]) {
+		if (actor != "" && actor != a.AgentPath) || (native != "" && !workflowAttemptAlias(a, native)) ||
+			(assignment != "" && assignment != a.BindingEvidence["assignment_id"] && !globalController) {
 			return workflowTerminalBoundary{}, false
 		}
 		if boundNative := a.BindingEvidence["runtime_agent_id"]; boundNative != "" && boundNative != a.RuntimeAgentID {

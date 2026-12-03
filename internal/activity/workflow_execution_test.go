@@ -11,27 +11,78 @@ import (
 	"time"
 )
 
-func TestA102OpenPhaseDoesNotEndAtLastMilestone(t *testing.T) {
-	b, at := workflowFixture()
-	events := []Event{{EventID: "fixture-open", TaskID: "T", Role: RoleController, AgentID: "fixture-controller", RuntimeAttemptID: "fixture-attempt", Action: Start, Type: ControllerReview, OccurredAt: at(2)}}
-	w := SummarizeWorkflow(WorkflowInput{TaskID: "T", Events: events, Summary: Summarize("T", events), Facts: []LifecycleFact{{EventID: "registration", TaskID: "T", Kind: "registered", OccurredAt: b}}, Now: at(10)})
-	found := false
-	for _, r := range w.Rows {
-		if r.AgentID != "fixture-controller" {
-			continue
-		}
-		found = true
-		if r.Participation == nil || r.Participation.Status != "open_current_phase" || !r.Participation.End.Equal(at(10)) {
-			t.Fatalf("open participation ended at point: %+v", r.Participation)
-		}
-		for _, g := range r.Gaps {
-			if g.Status == "after_participation" {
-				t.Fatal("running open phase declared absent", g)
+func TestReportedPhaseNeedsExactAttemptAndNeverMeasuresParticipation(t *testing.T) {
+	b, _ := workflowFixture()
+	at := func(seconds int) time.Time { return b.Add(time.Duration(seconds) * time.Second) }
+	a := runtimeobs.Attempt{
+		AttemptID: "worker-attempt", TaskID: "T", AgentPath: "/root/controller/fixture",
+		RuntimeAgentID: "worker-native", SessionID: "worker-native", Provider: "codex",
+		BindingState: runtimeobs.BindingBound, BindingEvidence: map[string]string{"assignment_id": "assignment"},
+		CurrentState: runtimeobs.StateRunning, StateEvidenceSource: runtimeobs.EvidenceHook,
+		StateObservationQuality: runtimeobs.QualityObserved, StartedAt: at(1).Format(time.RFC3339Nano),
+		LastObservedAt: at(2).Format(time.RFC3339Nano),
+	}
+	events := []Event{
+		{EventID: "analysis", TaskID: "T", Role: RoleWorker, AgentID: a.RuntimeAgentID, RuntimeAttemptID: a.AttemptID, AssignmentID: "assignment", Action: Start, Type: Requirements, TimingBasis: PhaseParticipation, OccurredAt: at(2)},
+		{EventID: "implementation", TaskID: "T", Role: RoleWorker, AgentID: a.RuntimeAgentID, RuntimeAttemptID: a.AttemptID, AssignmentID: "assignment", Action: Switch, Type: Implementation, TimingBasis: PhaseParticipation, OccurredAt: at(3)},
+	}
+	for _, tc := range []struct {
+		name, status string
+		attempts     []runtimeobs.Attempt
+		end          time.Time
+	}{
+		{"no runtime", phaseUnverified, nil, at(3)},
+		{"exact current runtime", phaseOpen, []runtimeobs.Attempt{a}, at(10)},
+		{"ambiguous attempt", phaseUnverified, []runtimeobs.Attempt{a, a}, at(3)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := WorkflowInput{TaskID: "T", Events: events, Summary: Summarize("T", events), Facts: []LifecycleFact{{EventID: "registration", TaskID: "T", Kind: "registered", OccurredAt: b}}, ExecutionObservations: tc.attempts, Now: at(10)}
+			w := SummarizeWorkflow(in)
+			if w.Measurement.Worker.Millis != nil || w.Measurement.Worker.EventCount != 2 {
+				t.Fatalf("phase reports affected measurement or event count: %+v", w.Measurement.Worker)
+			}
+			var found int
+			for _, r := range w.Rows {
+				for _, v := range r.Intervals {
+					switch v.ID {
+					case "analysis":
+						found++
+						if v.PhaseStatus != phaseSwitched || v.Measured || v.DurationMillis != nil || v.End == nil || !v.End.Equal(at(3)) {
+							t.Fatalf("phase switch was not retained independently: %+v", v)
+						}
+					case "implementation":
+						found++
+						if v.PhaseStatus != tc.status || v.Measured || v.End != nil || r.Participation == nil || !r.Participation.End.Equal(tc.end) {
+							t.Fatalf("incorrect active phase projection: %+v, %+v", v, r.Participation)
+						}
+					}
+				}
+			}
+			if found != 2 {
+				t.Fatalf("found %d reports", found)
+			}
+		})
+	}
+	a.Terminal, a.CurrentState, a.EndedAt = true, runtimeobs.StateCompleted, at(5).Format(time.RFC3339Nano)
+	a.LastObservedAt = a.EndedAt
+	in := WorkflowInput{TaskID: "T", Events: events, Summary: Summarize("T", events), ExecutionObservations: []runtimeobs.Attempt{a}}
+	for _, now := range []time.Time{at(10), at(20)} {
+		in.Now = now
+		w := SummarizeWorkflow(in)
+		found := false
+		for _, row := range w.Rows {
+			for _, v := range row.Intervals {
+				if v.ID == "implementation" {
+					found = true
+					if v.PhaseStatus != phaseMissingEnd || v.End == nil || !v.End.Equal(at(5)) || v.Measured || !row.Participation.End.Equal(at(5)) {
+						t.Fatalf("terminal phase grew or became measured: %+v, %+v", v, row.Participation)
+					}
+				}
 			}
 		}
-	}
-	if !found || w.Measurement.Controller.Millis != nil {
-		t.Fatal("open phase lost or promoted to closed Activity", w)
+		if !found {
+			t.Fatal("terminal phase disappeared")
+		}
 	}
 }
 

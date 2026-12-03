@@ -233,7 +233,7 @@ func workflowPreviousClaim(in WorkflowInput, a runtimeobs.Attempt, assignment, h
 // though it is not Activity and has no handoff field. Keep missing-author facts
 // separate, and still require the exact task's claimed recipient identity.
 func workflowControllerLifecycleFact(in WorkflowInput, a runtimeobs.Attempt, f WorkflowRoleFact) bool {
-	if f.Source != "controller_report" || (f.Kind != "assigned" && f.Kind != "started" && f.Kind != "completed") || f.AttemptID == "" || f.AttemptID != a.AttemptID || f.AssignmentID == "" || f.AssignmentID != a.BindingEvidence["assignment_id"] || a.AgentPath != "/root/controller" || !workflowNativeSessionAssociation(in, a, f.AssignmentID, f.HandoffID) || !workflowSessionClaim(in, a, f.HandoffID) {
+	if f.Source != "controller_report" || (f.Kind != "started" && f.Kind != "completed") || f.AttemptID == "" || f.AttemptID != a.AttemptID || f.AssignmentID == "" || f.AssignmentID != a.BindingEvidence["assignment_id"] || a.AgentPath != "/root/controller" || !workflowNativeSessionAssociation(in, a, f.AssignmentID, f.HandoffID) || !workflowSessionClaim(in, a, f.HandoffID) {
 		return false
 	}
 	start, valid := workflowTime(a.NativeReceipt.StartedAt)
@@ -285,33 +285,62 @@ func workflowCorroboratedSessionFact(in WorkflowInput, a runtimeobs.Attempt, f W
 		}
 		when, valid := workflowTime(at)
 		return valid && f.At.Equal(when)
-	case f.Source == "controller_report" && f.Kind == "assigned" && a.AgentPath == "/root/controller" && f.AssignmentID != "":
-		var assignedAt time.Time
-		count := 0
-		for _, assignment := range in.Assignments {
-			if assignment.AssignmentID != f.AssignmentID {
-				continue
-			}
-			count++
-			if role := workflowActorRole(assignment.AgentPath); assignment.TaskID == in.TaskID && (role == "worker" || role == "reviewer") {
-				assignedAt, _ = workflowTime(assignment.AssignedAt)
-			}
-		}
-		if count != 1 || assignedAt.Before(start) || assignedAt.After(f.At) {
-			return false
-		}
-		for _, h := range in.Handoffs {
-			if h.TaskID != in.TaskID || h.HandoffID == "" || f.HandoffID != "" && h.HandoffID != f.HandoffID {
-				continue
-			}
-			claimedAt, valid := workflowTime(h.ClaimedAt)
-			if valid && h.TransferCount == 0 && !claimedAt.After(assignedAt) &&
-				workflowExplicitSessionHandoff(in, a, h.HandoffID) && workflowSessionClaim(in, a, h.HandoffID) {
-				return true
-			}
-		}
 	}
 	return false
+}
+
+// The assignment names the recipient, while the lifecycle attempt names
+// the Controller who assigned it. Legacy facts require a unique exact claim
+// covering the independently recorded assignment and event timestamps.
+func workflowAssignmentAuthor(in WorkflowInput, a runtimeobs.Attempt, f WorkflowRoleFact) bool {
+	if a.AgentPath != "/root/controller" || (f.Source != "controller_report" && f.Source != "controller") ||
+		f.AssignmentID == "" || (f.AttemptID != "" && f.AttemptID != a.AttemptID) ||
+		a.StateEvidenceSource != runtimeobs.EvidenceT3 || a.NativeReceipt == nil {
+		return false
+	}
+	r := a.NativeReceipt
+	start, started := workflowTime(r.StartedAt)
+	if !started || f.At.Before(start) || (!in.Now.IsZero() && f.At.After(in.Now)) {
+		return false
+	}
+	if r.CompletedAt != "" || a.Terminal {
+		end, ended := workflowTime(r.CompletedAt)
+		if !ended || end.Before(f.At) {
+			return false
+		}
+	}
+	var assignedAt time.Time
+	count := 0
+	for _, assignment := range in.Assignments {
+		if assignment.AssignmentID != f.AssignmentID {
+			continue
+		}
+		count++
+		role := workflowActorRole(assignment.AgentPath)
+		if assignment.TaskID == in.TaskID && (role == "worker" || role == "reviewer") {
+			assignedAt, _ = workflowTime(assignment.AssignedAt)
+		}
+	}
+	if count != 1 || assignedAt.IsZero() || assignedAt.Before(start) || assignedAt.After(f.At) {
+		return false
+	}
+	claims := 0
+	for _, h := range in.Handoffs {
+		if h.HandoffID == "" || h.TaskID != in.TaskID || (f.HandoffID != "" && h.HandoffID != f.HandoffID) {
+			continue
+		}
+		claimedAt, valid := workflowTime(h.ClaimedAt)
+		if valid && !claimedAt.Before(start) && !claimedAt.After(assignedAt) &&
+			workflowExplicitSessionHandoff(in, a, h.HandoffID) && workflowSessionClaim(in, a, h.HandoffID) {
+			claims++
+			continue
+		}
+		previous := workflowPreviousClaim(in, a, a.BindingEvidence["assignment_id"], h.HandoffID, f.At)
+		if previous != nil && previous.ClaimWindowStart != nil && !assignedAt.Before(*previous.ClaimWindowStart) {
+			claims++
+		}
+	}
+	return claims == 1
 }
 
 // Display provenance only. This never makes an old claim current or authorizes
@@ -484,6 +513,27 @@ func workflowSessionRows(in WorkflowInput, rows map[string]*WorkflowRow) map[str
 			}
 		}
 		for _, f := range row.RoleFacts {
+			if f.Kind == "assigned" && row.Role == "controller" {
+				author, matches := "", 0
+				for _, a := range attempts {
+					if workflowAttemptAlias(a, row.AgentID) && workflowAssignmentAuthor(in, a, f) {
+						author, matches = a.AttemptID, matches+1
+					}
+				}
+				if matches != 1 {
+					author = ""
+					f.Reason = "Controller assignment author could not be linked to a unique exact native attempt and task claim"
+				} else if f.AttemptID == "" {
+					f.AuthorAttemptID = author
+					f.Reason = "Legacy assignment author matched by unique native attempt, task claim and assignment timestamps"
+				} else {
+					f.AuthorAttemptID = author
+				}
+				out := resolve(row, author, f.AssignmentID, f.HandoffID, false, author != "", f.At)
+				f.Round, f.RoundStatus = workflowRoundCopy(row.Round), row.RoundStatus
+				out.RoleFacts = append(out.RoleFacts, f)
+				continue
+			}
 			a := attempts[f.AttemptID]
 			nativeFact := f.Kind == "observed_execution" && f.Source == string(runtimeobs.EvidenceT3) || workflowControllerLifecycleFact(in, a, f)
 			out := resolve(row, f.AttemptID, f.AssignmentID, f.HandoffID, nativeFact, workflowCorroboratedSessionFact(in, a, f), f.At)

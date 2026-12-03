@@ -542,16 +542,21 @@ func TestCorroboratedSessionFactsJoinOnlyTheExactActor(t *testing.T) {
 		}},
 		"controller": {ID: "controller", Role: "controller", AgentID: controller.AgentPath, RoleFacts: []WorkflowRoleFact{
 			{ID: "assigned", Kind: "assigned", At: at(6), Source: "controller_report", AttemptID: controller.AttemptID, AssignmentID: "worker-assignment"},
+			{ID: "legacy-assigned", Kind: "assigned", At: at(6), Source: "controller_report", AssignmentID: "worker-assignment"},
+			{ID: "wrong-attempt", Kind: "assigned", At: at(6), Source: "controller_report", AttemptID: "foreign-attempt", AssignmentID: "worker-assignment"},
 			{ID: "foreign", Kind: "assigned", At: at(6), Source: "controller_report", AttemptID: controller.AttemptID, AssignmentID: "foreign-assignment"},
 		}},
 	}
 	got := workflowSessionRows(in, rows)
-	expected := map[string]string{"prepare": registrar.SessionID, "deliver": registrar.SessionID, "assigned": controller.SessionID, "wrong-time": "", "legacy": "", "foreign": ""}
+	expected := map[string]string{"prepare": registrar.SessionID, "deliver": registrar.SessionID, "assigned": controller.SessionID, "legacy-assigned": controller.SessionID, "wrong-attempt": "", "wrong-time": "", "legacy": "", "foreign": ""}
 	for _, row := range got {
 		for _, fact := range row.RoleFacts {
 			want, ok := expected[fact.ID]
 			if !ok || row.SessionIdentity.NativeID != want || (row.SessionIdentity.Status == "verified") != (want != "") {
 				t.Fatalf("wrong session for %s: %+v", fact.ID, row.SessionIdentity)
+			}
+			if fact.ID == "legacy-assigned" && (fact.AttemptID != "" || fact.AuthorAttemptID != controller.AttemptID) {
+				t.Fatalf("legacy inference overwrote source attempt or lost author proof: %+v", fact)
 			}
 			delete(expected, fact.ID)
 		}

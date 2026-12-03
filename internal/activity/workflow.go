@@ -13,20 +13,21 @@ import (
 // Workflow is an additive read model. These observations never write Activity
 // events, assign work, authorize execution or reconcile the Control Tower.
 type Workflow struct {
-	Coverage      WorkflowCoverageDiagnostic `json:"coverage_diagnostic"`
-	RuntimeTiming RuntimeTiming              `json:"runtime_timing"`
-	Version       int                        `json:"version"`
-	TaskID        string                     `json:"task_id"`
-	ComputedAt    time.Time                  `json:"computed_at"`
-	Axis          WorkflowAxis               `json:"axis"`
-	Lifecycle     LifecycleCoverage          `json:"lifecycle"`
-	Measurement   Measurement                `json:"measurement"`
-	Current       WorkflowCurrent            `json:"current"`
-	Rounds        []WorkRound                `json:"rounds"`
-	Rows          []WorkflowRow              `json:"rows"`
-	Unmeasured    []WorkflowGap              `json:"unmeasured_intervals"`
-	Reporting     ReportingCoverage          `json:"reporting"`
-	Snapshot      map[string]any             `json:"control_snapshot"`
+	ReviewProgress *WorkflowReviewProgress    `json:"review_progress,omitempty"`
+	Coverage       WorkflowCoverageDiagnostic `json:"coverage_diagnostic"`
+	RuntimeTiming  RuntimeTiming              `json:"runtime_timing"`
+	Version        int                        `json:"version"`
+	TaskID         string                     `json:"task_id"`
+	ComputedAt     time.Time                  `json:"computed_at"`
+	Axis           WorkflowAxis               `json:"axis"`
+	Lifecycle      LifecycleCoverage          `json:"lifecycle"`
+	Measurement    Measurement                `json:"measurement"`
+	Current        WorkflowCurrent            `json:"current"`
+	Rounds         []WorkRound                `json:"rounds"`
+	Rows           []WorkflowRow              `json:"rows"`
+	Unmeasured     []WorkflowGap              `json:"unmeasured_intervals"`
+	Reporting      ReportingCoverage          `json:"reporting"`
+	Snapshot       map[string]any             `json:"control_snapshot"`
 }
 type WorkflowAxis struct {
 	Start          *time.Time `json:"start,omitempty"`
@@ -71,6 +72,9 @@ type WorkflowCurrent struct {
 	NextOwner          string                `json:"next_owner,omitempty"`
 	Phase              string                `json:"phase"`
 	Basis              string                `json:"basis"`
+	PhaseStatus        string                `json:"phase_status,omitempty"`
+	PhaseReportedType  string                `json:"phase_reported_type,omitempty"`
+	PhaseReportedAt    *time.Time            `json:"phase_reported_at,omitempty"`
 	ProcessingRole     string                `json:"processing_role,omitempty"`
 	ProcessingAgent    string                `json:"processing_agent,omitempty"`
 	AssignedWorker     string                `json:"assigned_worker,omitempty"`
@@ -136,7 +140,16 @@ type WorkflowTerminalEvidence struct {
 	Source     runtimeobs.EvidenceSource `json:"source"`
 }
 
+const (
+	phaseOpen        = "current_open_phase"
+	phaseSwitched    = "observed_phase_switch"
+	phaseReportedEnd = "reported_phase_end"
+	phaseMissingEnd  = "missing_terminal_report"
+	phaseUnverified  = "phase_end_unverified"
+)
+
 type WorkflowInterval struct {
+	PhaseStatus         string                    `json:"phase_status,omitempty"`
 	MeasurementIssue    string                    `json:"measurement_issue,omitempty"`
 	MeasurementScope    string                    `json:"measurement_scope,omitempty"`
 	Round               *int                      `json:"round"`
@@ -190,14 +203,15 @@ type WorkflowGap struct {
 	Evidence []WorkflowGapEvidence `json:"evidence"`
 }
 type ReportingCoverage struct {
-	Scope                     string                  `json:"scope"`
-	Roles                     []RoleReportingCoverage `json:"roles"`
-	Status                    string                  `json:"status"`
-	ExpectedExecutions        int                     `json:"expected_executions"`
-	ExecutionsWithoutActivity int                     `json:"executions_without_activity"`
-	ExpectedReviews           int                     `json:"expected_reviews"`
-	ReviewsWithoutActivity    int                     `json:"reviews_without_activity"`
-	Findings                  []ReportingFinding      `json:"findings"`
+	IndependentReviewsObserved *int                    `json:"independent_reviews_observed,omitempty"`
+	Scope                      string                  `json:"scope"`
+	Roles                      []RoleReportingCoverage `json:"roles"`
+	Status                     string                  `json:"status"`
+	ExpectedExecutions         int                     `json:"expected_executions"`
+	ExecutionsWithoutActivity  int                     `json:"executions_without_activity"`
+	ExpectedReviews            int                     `json:"expected_reviews"`
+	ReviewsWithoutActivity     int                     `json:"reviews_without_activity"`
+	Findings                   []ReportingFinding      `json:"findings"`
 }
 type ReportingFinding struct {
 	Role          string `json:"role,omitempty"`
@@ -473,17 +487,27 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 	for _, s := range in.Summary.Participation {
 		n := roundNumber(s.StartedAt, boundaries, known)
 		end := s.EndedAt
-		add(string(s.Role), s.AgentID, n, WorkflowInterval{
+		status := phaseReportedEnd
+		if s.endAction == Switch {
+			status = phaseSwitched
+		}
+		v := WorkflowInterval{
 			ID:   "participation|" + s.AttemptID + "|" + s.StartedAt.Format(time.RFC3339Nano),
 			Kind: "execution_report", Type: string(s.Type), Start: s.StartedAt, End: &end,
-			AttemptID: s.AttemptID, Scope: PhaseParticipation,
+			AttemptID: s.AttemptID, Scope: PhaseParticipation, PhaseStatus: status,
 			Evidence:    "Typed phase reports establish participation boundaries",
 			Explanation: s.Explanation, ExplanationLanguage: s.ExplanationLanguage,
-		})
+		}
+		if e, ok := eventByStart[string(s.Role)+"\x00"+s.AgentID+"\x00"+s.AttemptID+"|"+s.StartedAt.Format(time.RFC3339Nano)]; ok {
+			v.ID = e.EventID
+			v.AssignmentID, v.HandoffID, v.Provider, v.SessionID = e.AssignmentID, e.HandoffID, e.Provider, e.SessionID
+		}
+		add(string(s.Role), s.AgentID, n, v)
 	}
+	lookupPhaseAttempt := workflowPhaseAttempts(in)
 	lookupTerminal := workflowTerminalBoundaryLookup(in)
 	terminalFor := workflowTerminalLookup(in)
-	addReportedPhase := func(start Event, terminal *Event) {
+	addReportedPhase := func(start Event, terminal *Event) string {
 		interval := WorkflowInterval{ID: start.EventID, Kind: "activity_open", Type: string(start.Type), Start: start.OccurredAt, AttemptID: start.RuntimeAttemptID, AssignmentID: start.AssignmentID, HandoffID: start.HandoffID, Evidence: start.Evidence, Explanation: start.Explanation, ExplanationLanguage: start.ExplanationLanguage}
 		interval.ExplanationOrigin = start.ExplanationOrigin
 		interval.ContractSHA256 = start.ContractSHA256
@@ -491,6 +515,13 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		interval.Provider = start.Provider
 		interval.SessionID = start.SessionID
 		boundary, verified := lookupTerminal(start.RuntimeAttemptID, "", start.AgentID, start.AssignmentID, start.OccurredAt)
+		attempt, exact := lookupPhaseAttempt(start)
+		verified = verified && exact
+		interval.Scope = start.TimingBasis
+		interval.PhaseStatus = phaseUnverified
+		if exact && workflowReportedPhaseCurrent(in, attempt, start) {
+			interval.PhaseStatus = phaseOpen
+		}
 		end := boundary.completedAt
 		if terminal != nil {
 			end = terminal.OccurredAt
@@ -502,15 +533,26 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		if terminal != nil || verified {
 			// Runtime end bounds the unknown interval; it is not a measured phase end.
 			interval.Kind, interval.End, interval.EndEvidence = "activity_unreported", &end, "native_terminal"
+			interval.PhaseStatus = phaseMissingEnd
 			if verified {
 				interval.EndEvidenceSource = boundary.source
 				interval.RuntimeTerminal = workflowTerminalProvenance(in, start.RuntimeAttemptID, end, boundary.source)
 			}
 		}
+		if interval.PhaseStatus == phaseUnverified && exact && !attempt.Terminal {
+			interval.Evidence = "Last reported phase; current activity and phase end are unverified"
+		}
 		add(string(start.Role), start.AgentID, roundNumber(start.OccurredAt, boundaries, known), interval)
+		return interval.PhaseStatus
 	}
 	latestWorker := (*Event)(nil)
 	latestOpen := (*Event)(nil)
+	latestCIWait := (*Event)(nil)
+	latestUnverified := (*Event)(nil)
+	newer := func(e, prior *Event) bool {
+		return prior == nil || e.OccurredAt.After(prior.OccurredAt) ||
+			(e.OccurredAt.Equal(prior.OccurredAt) && e.EventID < prior.EventID)
+	}
 	for _, history := range eventByActor {
 		sort.SliceStable(history, func(i, j int) bool {
 			a, b := history[i], history[j]
@@ -531,11 +573,14 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 					open = e
 				}
 			case Switch:
-				if open != nil {
+				if open != nil && compatiblePhaseReports(*open, *e) {
 					open = e
 				}
 			case Stop, Abandon:
-				if open != nil && e.Action == Abandon && e.Source == "runtime_terminal" {
+				if open == nil || !compatiblePhaseReports(*open, *e) {
+					continue
+				}
+				if e.Action == Abandon && e.Source == "runtime_terminal" {
 					addReportedPhase(*open, e)
 				}
 				open = nil
@@ -544,9 +589,15 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		if open == nil {
 			continue
 		}
-		addReportedPhase(*open, nil)
-		if latestOpen == nil || open.OccurredAt.After(latestOpen.OccurredAt) {
+		status := addReportedPhase(*open, nil)
+		if status == phaseOpen && newer(open, latestOpen) {
 			latestOpen = open
+		}
+		if status == phaseUnverified && newer(open, latestUnverified) {
+			latestUnverified = open
+		}
+		if status != phaseMissingEnd && (open.PhaseEvent == "external_ci_wait_started" || strings.EqualFold(open.ProposedType, "external_ci_wait")) && newer(open, latestCIWait) {
+			latestCIWait = open
 		}
 		if open.Role == RoleWorker && (latestWorker == nil || open.OccurredAt.After(latestWorker.OccurredAt)) {
 			latestWorker = open
@@ -717,7 +768,7 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 				lane++
 			}
 			end := v.Start
-			if v.Kind == "activity_open" {
+			if v.PhaseStatus == phaseOpen {
 				end = in.Now
 			}
 			if v.End != nil {
@@ -861,18 +912,26 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 	// remain unclassified rather than being relabelled as a user hold.
 	if latestOpen != nil && w.Current.Phase != "completed" {
 		e := latestOpen
-		if e.Role != RoleWorker && (len(facts) == 0 || !facts[len(facts)-1].OccurredAt.After(e.OccurredAt)) {
+		if len(facts) == 0 || !facts[len(facts)-1].OccurredAt.After(e.OccurredAt) {
 			if _, _, ended := terminalFor(e.RuntimeAttemptID, "", e.AgentID, e.AssignmentID, e.OccurredAt); !ended {
 				w.Current.Phase, w.Current.Basis = string(e.Type), "open_reported_activity"
 				w.Current.ProcessingRole, w.Current.ProcessingAgent = string(e.Role), e.AgentID
 				w.Current.NextAction = "continue_actual_phase"
+				w.Current.PhaseStatus = phaseOpen
+				w.Current.PhaseReportedAt = &e.OccurredAt
+				w.Current.PhaseReportedType = string(e.Type)
 			}
 		}
-		if e.PhaseEvent == "external_ci_wait_started" || strings.EqualFold(e.ProposedType, "external_ci_wait") {
-			w.Current.Phase = "external_ci_wait"
-			w.Current.Basis = "explicit_activity_report"
-			w.Current.NextAction = "await_ci_result"
-		}
+	}
+	if e := latestUnverified; e != nil && w.Current.Phase == "implementation" &&
+		(latestOpen == nil || newer(e, latestOpen)) && (len(facts) == 0 || !facts[len(facts)-1].OccurredAt.After(e.OccurredAt)) {
+		w.Current.PhaseReportedType = string(e.Type)
+		w.Current.PhaseStatus, w.Current.PhaseReportedAt = phaseUnverified, &e.OccurredAt
+	}
+	if latestCIWait != nil && w.Current.Phase != "completed" && (latestCIWait == latestOpen || newer(latestCIWait, latestOpen)) {
+		w.Current.Phase = "external_ci_wait"
+		w.Current.Basis = "explicit_activity_report"
+		w.Current.NextAction = "await_ci_result"
 	}
 
 	workflowGapEvidence(in, &w)

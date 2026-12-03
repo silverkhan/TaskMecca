@@ -558,8 +558,12 @@ func workflowRowMeasurement(row *WorkflowRow, axis WorkflowAxis) {
 		case v.MeasurementScope == "registration_batch":
 			reasons["shared_batch_operation"] = true
 			verifiedSession = true
-		case v.Kind == "operation_unreported" || v.Kind == "activity_unreported" || (v.End == nil && (v.Kind == "operation_execution" || v.Kind == "activity_open")):
-			reasons["missing_end"] = true
+		case v.PhaseStatus != "":
+			reasons[v.PhaseStatus] = true
+		case v.Kind == "operation_unreported":
+			reasons["missing_terminal_report"] = true
+		case v.End == nil && v.Kind == "operation_execution":
+			reasons["phase_end_unverified"] = true
 		case v.MeasurementIssue != "":
 			reasons[v.MeasurementIssue] = true
 		case v.Kind == "operation_execution":
@@ -568,10 +572,14 @@ func workflowRowMeasurement(row *WorkflowRow, axis WorkflowAxis) {
 			reasons["phase_participation_only"] = true
 		case v.Kind == "native_observed":
 			reasons["native_observation_only"] = true
+		case v.Kind == "execution_report":
+			reasons["execution_report_only"] = true
+		case v.Kind == "handoff_review":
+			reasons["review_report_only"] = true
 		}
 	}
 	for _, fact := range row.RoleFacts {
-		if fact.AttemptID == "" {
+		if (fact.Kind == "assigned" && fact.AuthorAttemptID == "") || (fact.Kind != "assigned" && fact.AttemptID == "") {
 			reasons["execution_unlinked"] = true
 		}
 	}

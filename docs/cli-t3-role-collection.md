@@ -5,6 +5,24 @@ assignment binding, direct delivery, handoff claim, acceptance and applied are
 separate facts. A title or a successful `t3_thread_send` (`steered` included) is
 neither execution collection nor claim. Keep the original error and exact IDs.
 
+## Before the task exists
+
+The Controller starts with default `runtime observe-t3` and exact
+`--thread-id`, `--session-id` and `--agent-id` in the canonical project.
+Bind the returned attempt to the existing role using
+`task-mecca runtime bind EXACT_ATTEMPT '' /root/controller --json`. After
+registration, verify the exact task handoff and claim it in the current
+episode before reporting Controller work. Use the formal Controller route
+below only when an existing role assignment and task are available.
+
+The Registrar uses the formal `--role registrar --agent-path /root/registrar`
+route with exact parent, native episode and actual source worktree. Before
+registration omit task and assignment and verify the registration operation
+START ACK. Complete and verify the operation and registration-link receipts.
+After registration, repeat with the exact registered `--task-id` and verify
+task binding before reporting the Registrar's current phase. A registrar
+preparation observation does not require a Worker assignment.
+
 ## Role-specific collection
 
 The original Worker START route remains supported:

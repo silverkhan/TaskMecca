@@ -62,7 +62,7 @@ Worker의 수동 운영원장 쓰기 금지와 승인된 CLI preflight ephemeral
 
 Controller는 지정 원본 canonical backlog/runtime과 통합의 단일 운영 writer다. 원본 상태를 dev merge까지 미루지 않는다. Worker 사본 원장 쓰기·monitor 등록만 금지한다. [restart/finalization 체크리스트](../EXECUTION_PROTOCOL.md#controller-restart-and-finalization-checklist)에 따라 원본/native/handoff/recovery_queue 대조, 완료 Worker·merged PR 잔여, AC·CI·직렬 merge·local dev ancestry·설치 sync·원본 결과/lifecycle/done/archive·외부 반영·보존 cleanup·handoff applied를 끝낸다.
 
-실제 배정은 `task-mecca lifecycle record assigned <ID> <stable-event-id> /root/controller controller_report <evidence> <assignment_id>`, 최종 완료는 `task-mecca lifecycle record completed <ID> <stable-event-id> /root/controller controller_report <evidence>`로 원본에 기록한다. 실제 started/waiting/resumed Worker 보고는 Controller가 원본에 기록한다. 같은 사건 재시도에는 같은 event ID를 사용하고 가짜 attempt·시각을 만들지 않는다.
+실제 배정은 `task-mecca lifecycle record assigned <ID> <stable-event-id> /root/controller controller_report <evidence> <assignment_id> <controller-attempt-id>`, 최종 완료는 `task-mecca lifecycle record completed <ID> <stable-event-id> /root/controller controller_report <evidence>`로 원본에 기록한다. 실제 started/waiting/resumed Worker 보고는 Controller가 원본에 기록한다. 같은 사건 재시도에는 같은 event ID를 사용하고 가짜 attempt·시각을 만들지 않는다.
 
 ## 목적
 

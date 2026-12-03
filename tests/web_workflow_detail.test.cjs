@@ -1,6 +1,6 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),fixture=require('./helpers/workflow_fixture.cjs');
 const source=fs.readFileSync('goassets/template/_task_mecca/framework/web/app.js','utf8');
-function page(){const context=vm.createContext({URLSearchParams,AbortController,fetch:async()=>({ok:true,json:async()=>({})}),location:{search:'?project=/fixtures/workflow'},navigator:{language:'ko'},history:{pushState(){}},queueMicrotask,setTimeout:()=>1,clearTimeout,document:{querySelector:()=>null,addEventListener(){}},localStorage:{getItem:()=>null,setItem(){},removeItem(){}}});vm.runInContext(source.slice(0,source.indexOf('\ntranslateChrome();'))+'\nglobalThis.workflowTest={state,activityMetricsBody,activityDetailPrefs,workflowRoleClass,activityDetailSection,taskLifecycleSection,detailView,workflowIntervalType,workflowViewWindow,workflowSetWindow,workflowZoomWindow,workflowVisibleRange,activityDisplayDuration,workflowActivityLayout,workflowTimeNS,workflowEdgeState,workflowRoundIntervals,workflowFloatingContent,workflowRowSummary,workflowPlotHTML};',context);const api=context.workflowTest;Object.assign(api.state,{project:fixture.project,detail:'FLOW-1',detailTask:fixture.task(),language:'ko'});return api;}
+function page(){const context=vm.createContext({URLSearchParams,AbortController,fetch:async()=>({ok:true,json:async()=>({})}),location:{search:'?project=/fixtures/workflow'},navigator:{language:'ko'},history:{pushState(){}},queueMicrotask,setTimeout:()=>1,clearTimeout,document:{querySelector:()=>null,addEventListener(){}},localStorage:{getItem:()=>null,setItem(){},removeItem(){}}});vm.runInContext(source.slice(0,source.indexOf('\ntranslateChrome();'))+'\nglobalThis.workflowTest={state,activityMetricsBody,activityDetailPrefs,workflowRoleClass,activityDetailSection,taskLifecycleSection,detailView,workflowIntervalType,workflowViewWindow,workflowSetWindow,workflowZoomWindow,workflowVisibleRange,activityDisplayDuration,workflowActivityLayout,workflowTimeNS,workflowEdgeState,workflowRoundIntervals,workflowFloatingContent,workflowRowSummary,workflowPlotHTML,workflowReviewSummary};',context);const api=context.workflowTest;Object.assign(api.state,{project:fixture.project,detail:'FLOW-1',detailTask:fixture.task(),language:'ko'});return api;}
 test('workflow keeps full lifecycle range when all activity is unmeasured',()=>{const a=page(),data=fixture.payload('history'),html=a.activityMetricsBody(data,'FLOW-1');assert.match(html,/2시간 19분/);assert.match(html,/활동 미측정/);assert.match(html,/data-axis-end="2026-11-05T02:19:00Z"/);assert.equal((html.match(/data-workflow-row=/g)||[]).length,0);assert.doesNotMatch(html,/workflow-coverage-row/);assert.match(html,/workflowExecutionEvidence/);assert.match(html,/보완4차/);assert.doesNotMatch(html,/>0초<\/strong>/);});
 test('one Agent and round has nineteen intervals in one row and round filter leaves the full axis intact',()=>{const a=page(),data=fixture.payload(),initial=a.activityMetricsBody(data,'FLOW-1');assert.equal((initial.match(/data-workflow-row=/g)||[]).length,1);assert.equal((initial.match(/data-workflow-interval=/g)||[]).length,19);const p=a.activityDetailPrefs('FLOW-1');p.round='0';a.workflowZoomWindow(data.workflow,p,.25);const filtered=a.activityMetricsBody(data,'FLOW-1');assert.doesNotMatch(filtered,/min-width:400%/);assert.equal(p.window.end-p.window.start,900000);assert.match(filtered,/data-axis-start="2026-11-05T00:00:00Z"/);assert.match(filtered,/data-axis-end="2026-11-05T01:00:00Z"/);assert.match(filtered,/最初|최초 작업/);});
 test('role colors are semantic and concurrency, unknown rounds, outcomes and escaped details remain present',()=>{const a=page(),html=a.activityMetricsBody(fixture.payload('overlap'),'FLOW-1');assert.match(html,/wf-role-controller/);assert.match(html,/wf-role-worker/);assert.doesNotMatch(html,/data-workflow-row-expand=/);assert.equal((html.match(/wf-role-worker wf-kind-activity/g)||[]).length,2);assert.match(html,/data-workflow-row-outcome="needs_changes"/);assert.match(a.activityMetricsBody(fixture.payload("unknown"),"FLOW-1"),/회차 미분류/);assert.doesNotMatch(html,/<img onerror/);assert.match(html,/&lt;img/);assert.equal(a.workflowRoleClass('worker'),'worker');assert.equal(a.workflowRoleClass('new-kind'),'unknown');});
@@ -74,4 +74,54 @@ test('the chart, interval popup, and session detail agree on full and filtered r
     }
   }
   assert.equal(JSON.stringify(wf),unchanged);
+});
+
+test('reported phases carry the same status in the chart, detail and popup in both languages',()=>{
+  const a=page(),wf=fixture.payload().workflow,row=wf.rows[0];
+  const at=offset=>new Date(Date.parse(wf.axis.start)+offset).toISOString();
+  const phase=(id,kind,status,start,end)=>({id,kind,type:'targeted_test',phase_status:status,scope:'phase_participation',start,end,measured:false});
+  row.intervals=[
+    phase('switch','execution_report','observed_phase_switch',at(1000),at(4000)),
+    phase('open','activity_open','current_open_phase',at(7000)),
+    phase('terminal','activity_unreported','missing_terminal_report',at(4000),at(5000)),
+    phase('stale','activity_open','phase_end_unverified',at(6000))
+  ];
+  row.activity_measurement={status:'partial',reasons:row.intervals.map(i=>i.phase_status)};
+  row.observed_activity_ms=125;
+  for(const [ko,labels] of [
+    [true,['단계 전환 보고됨','단계 진행 중','단계 종료 보고 누락','마지막 보고 단계']],
+    [false,['Phase switch reported','Phase in progress','phase-end report missing','Last reported phase']]
+  ]){
+    const chart=a.workflowPlotHTML(wf,a.activityDetailPrefs('FLOW-1'),ko);
+    const detail=a.workflowRowSummary(row,ko,'all',wf);
+    for(const [i,interval] of row.intervals.entries()){
+      const name=labels[i],status=interval.phase_status;
+      assert.ok(chart.includes(name));
+      assert.ok(detail.includes(name));
+      assert.ok(a.workflowIntervalType(interval,ko).includes(name));
+      assert.match(chart,new RegExp('<button[^>]+data-workflow-state="'+status+'"[^>]+aria-label="[^"]*'+name));
+    }
+    assert.match(chart,/data-workflow-state="phase_end_unverified"[^>]*data-workflow-point-time=/);
+    assert.match(detail, ko?/125밀리초/:/125\s?ms/);
+  }
+});
+
+
+test('a newer revision has its own review and DB state alongside verified historical outcomes',()=>{
+  const a=page(),wf=fixture.payload().workflow;
+  const old='a'.repeat(40),next='b'.repeat(40),time=wf.axis.start;
+  const report={commit:old,verdict:'needs_changes',decision_id:'review-link',linked_at:time,verified_at:time};
+  wf.review_progress={status:'observed',completed_count:1,reviews:[report],latest_reviewed:report,
+    implementation:{commit:next,at:time},current_revision_review_state:'unknown'};
+  for(const [ko,verified,unknown,unmeasured] of [
+    [true,'확인된 완료 검수 1회','최신 수정본 검수 미확인','소요 시간 미측정'],
+    [false,'1 verified completed review','Review of the latest revision unverified','Duration unmeasured']
+  ]){
+    const html=a.workflowReviewSummary(wf,ko);
+    assert.ok(html.includes(verified));
+    assert.ok(html.includes(unknown));
+    assert.ok(html.includes(unmeasured));
+    assert.ok(html.indexOf(next)<html.indexOf(old));
+    assert.doesNotMatch(html,/검수 상태 미확인|Review state unverified/);
+  }
 });

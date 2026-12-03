@@ -2,6 +2,7 @@ package webui
 
 import (
 	"bufio"
+	stdcontext "context"
 	"encoding/json"
 	"fmt"
 	"github.com/silverkhan/TaskMecca/goassets"
@@ -200,9 +201,10 @@ func collectionReadHandler(project, root, version string) (http.Handler, error) 
 }
 
 type workflowResponseEntry struct {
-	at       time.Time
-	revision string
-	value    activity.Workflow
+	at         time.Time
+	revision   string
+	value      activity.Workflow
+	executions []runtimeobs.Attempt
 }
 
 var workflowResponseCache = struct {
@@ -348,6 +350,58 @@ func readWorkflowNativeProjectProof(project, task, operationalNative string, obs
 	return out
 }
 
+// A persisted running snapshot can outlive its native episode. Refresh only
+// exact task-related episodes under one bounded, read-only lookup budget,
+// leaving the execution journal and its original receipt unchanged.
+func readWorkflowExecutionProof(project, task string, observations []runtimeobs.Attempt, history workflowHandoffCacheEntry, now time.Time) []runtimeobs.Attempt {
+	out := append([]runtimeobs.Attempt(nil), observations...)
+	claimed := map[string]bool{}
+	for _, h := range history.ledger.Handoffs {
+		if h.TaskID == task && h.ClaimedBy == "/root/controller" && h.ClaimedAttemptID != "" {
+			claimed[h.ClaimedAttemptID] = true
+		}
+	}
+	var pending sync.WaitGroup
+	ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 750*time.Millisecond)
+	defer cancel()
+	count := 0
+	for i, a := range observations {
+		r := a.NativeReceipt
+		if count == 4 {
+			break
+		}
+		if a.Terminal || a.BindingState != runtimeobs.BindingBound || a.StateEvidenceSource != runtimeobs.EvidenceT3 ||
+			!runtimeobs.HasObservedExecution(a) || r == nil || r.ThreadID == "" || r.RunID == "" ||
+			r.NativeAttemptID == "" || (a.TaskID != task && !(a.TaskID == "" && a.AgentPath == "/root/controller" && claimed[a.AttemptID])) {
+			continue
+		}
+		count++
+		pending.Add(1)
+		go func(i int, a runtimeobs.Attempt) {
+			defer pending.Done()
+			r := a.NativeReceipt
+			sel := runtimeobs.T3Selector{CanonicalProject: project, ThreadID: r.ThreadID, SessionID: a.SessionID, RuntimeAgentID: a.RuntimeAgentID, RunID: r.RunID, NativeAttemptID: r.NativeAttemptID}
+			proof, err := runtimeobs.ReadT3WorkflowExecution(ctx, sel, now)
+			if err != nil || proof.StartedAt != r.StartedAt {
+				return
+			}
+			switch proof.State {
+			case runtimeobs.StateRunning:
+				if a.CurrentState == runtimeobs.StateRunning {
+					a.NativeReceipt, a.LastObservedAt = &proof, proof.ObservedAt
+					out[i] = a
+				}
+			case runtimeobs.StateCompleted, runtimeobs.StateInterrupted, runtimeobs.StateErrored:
+				a.NativeReceipt, a.CurrentState, a.Terminal = &proof, proof.State, true
+				a.EndedAt, a.LastObservedAt = proof.ObservedAt, proof.ObservedAt
+				out[i] = a
+			}
+		}(i, a)
+	}
+	pending.Wait()
+	return out
+}
+
 func readActivityWorkflow(project, task string, events []activity.Event, _ activity.Summary, facts []activity.LifecycleFact) activity.Workflow {
 	boundaries, err := runtimeobs.ReadOperationBoundaries(project)
 	return readActivityWorkflowFrom(project, task, events, activity.SummarizeWithOperationSources(task, events, boundaries), facts, boundaries, err)
@@ -359,9 +413,10 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	control, _ := backlog.ReadLifecycleProjection(project, "", task)
 	// Read the exact task's persisted policy. No role/name inference and no
 	// permission or current Activity association is changed by this display input.
-	operationalNative := ""
+	operationalNative, taskMarkdown := "", ""
 	if rows, valid := operationCanonicalRows(project); valid && len(rows[task]) == 1 {
-		if p, _, e := rolepolicy.Load(project, task, rows[task][0].RawMarkdown); e == nil && p != nil && p.Operational.Role == "controller" && p.Operational.AgentPath == "/root/controller" {
+		taskMarkdown = rows[task][0].RawMarkdown
+		if p, _, e := rolepolicy.Load(project, task, taskMarkdown); e == nil && p != nil && p.Operational.Role == "controller" && p.Operational.AgentPath == "/root/controller" {
 			operationalNative = p.Operational.NativeID
 		}
 	}
@@ -387,10 +442,13 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	snapshot, _ := control["snapshot"].(map[string]any)
 	revision := fmt.Sprintf("%d:%s|%d:%s|%s|%v|%v|%v", len(events), lastEvent, len(facts), lastFact, cached.checkedAt.Format(time.RFC3339Nano), snapshot["version"], snapshot["trust"], snapshot["source_revision"]) + "|" + string(observationRevision) + fmt.Sprint(observationErr) + fmt.Sprintf("|participation:%d", len(summary.Participation))
 	input := activity.WorkflowInput{ExecutionObservations: observations, TaskID: task, Events: events, Summary: summary, Facts: facts, Handoffs: cached.ledger.Handoffs, Assignments: cached.assignments, Control: control, Now: now}
+	input.HandoffRecords = cached.records
+	input.OperationalControllerNative = operationalNative
 	workflowResponseCache.Lock()
 	prior, found := workflowResponseCache.items[key]
 	workflowResponseCache.Unlock()
 	if found && prior.revision == revision && now.Sub(prior.at) < 2*time.Second {
+		input.ExecutionObservations = prior.executions
 		return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(project, task, prior.value, input, boundaries, boundaryErr))
 	}
 	hostProject := project
@@ -400,11 +458,14 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 		}
 	}
 	nativeProjects := readWorkflowNativeProjectProof(hostProject, task, operationalNative, observations, cached, now)
-	input.HandoffRecords = cached.records
-	input.OperationalControllerNative = operationalNative
+	input.ExecutionObservations = readWorkflowExecutionProof(hostProject, task, observations, cached, now)
 	input.SourceProject = hostProject
 	input.NativeProjectReceipts = nativeProjects
 	out := activity.SummarizeWorkflow(input)
+	if taskMarkdown != "" {
+		out.ReviewProgress = workflowReviewProgress(project, task, taskMarkdown, events, input.ExecutionObservations, out.Rows, now)
+		out.Reporting.IndependentReviewsObserved = out.ReviewProgress.CompletedCount
+	}
 	out.Snapshot["execution_evidence_source"] = "runtime_ledger_read_only"
 	if observationErr != nil {
 		out.Snapshot["execution_evidence_error"] = observationErr.Error()
@@ -433,7 +494,7 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 		}
 		delete(workflowResponseCache.items, oldestKey)
 	}
-	workflowResponseCache.items[key] = workflowResponseEntry{at: now, revision: revision, value: out}
+	workflowResponseCache.items[key] = workflowResponseEntry{at: now, revision: revision, value: out, executions: input.ExecutionObservations}
 	workflowResponseCache.Unlock()
 	return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(project, task, out, input, boundaries, boundaryErr))
 }

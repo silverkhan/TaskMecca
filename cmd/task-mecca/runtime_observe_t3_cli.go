@@ -23,8 +23,8 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 	session := f.String("session-id", "", "exact native CODEX_THREAD_ID")
 	agent := f.String("agent-id", "", "exact native runtime ID (Codex session ID)")
 	run := f.String("run-id", "", "optional expected current T3 run; rejects a changed run")
-	assignment := f.String("assignment", "", "exact canonical Worker assignment; Controller START integration")
-	task := f.String("task-id", "", "exact task from START")
+	assignment := f.String("assignment", "", "exact existing assignment for formal Worker or task-specific Controller collection")
+	task := f.String("task-id", "", "exact registered task for formal task collection")
 	worker := f.String("worker-path", "", "exact internal Worker path from START")
 	role := f.String("role", "", "formal collection role: controller, registrar or worker; never implementation authorization")
 	agentPath := f.String("agent-path", "", "exact assigned role path for formal collection")
@@ -148,6 +148,10 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "--handoff is only an existing formal Controller claim")
 		return 2
 	}
+	if formalMode && *role == "controller" && (*task == "" || *assignment == "") {
+		fmt.Fprintln(stderr, "Before task registration, use default runtime observe-t3 with exact thread/session/agent IDs and no formal role, task or assignment flags. Then use runtime bind <attempt-id> '' /root/controller. After registration, claim the exact task handoff. Formal Controller task collection requires the existing task and role assignment.")
+		return 2
+	}
 	if startMode && !(formalMode && *role == "registrar" && *assignment == "") && (*assignment == "" || *task == "" || (!formalMode && *worker == "") || *source == "" || *project == ".") {
 		fmt.Fprintln(stderr, "START integration requires explicit --project --assignment --task-id --worker-path --source-worktree")
 		return 2
@@ -162,7 +166,7 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 	}
 	if formalMode && *role == "registrar" && *assignment == "" && !*dry {
 		result, err := runtimeobs.ObserveT3RoleStart(runtimeobs.RoleStart{CanonicalProject: *project, SourceWorktree: *source, TaskID: *task, Role: *role, AgentPath: *agentPath, ParentThreadID: *parent, Selector: sel}, time.Now().UTC())
-		response := map[string]any{"verified": err == nil, "role_start": result, "role": "registrar", "activity_written": false, "implementation_authorized": false, "next_action": "Before registration, begin an exact current request/operation boundary and verify ACK. After registration, bind the exact task and report its current Registrar phase; never reconstruct past Activity."}
+		response := map[string]any{"verified": err == nil, "role_start": result, "role": "registrar", "activity_written": false, "implementation_authorized": false, "next_action": "Before registration, begin an exact current request/operation boundary and verify ACK. After registration, repeat formal observation with the exact registered --task-id and verify task binding before reporting the current Registrar phase. Never reconstruct past Activity."}
 		if err != nil {
 			response["collection_gap"] = err.Error()
 			writeT3Result(out, *asJSON, response)

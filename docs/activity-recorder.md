@@ -8,7 +8,7 @@ Activity Recorder complements the durable Lifecycle and Runtime ledgers. It reco
 - Actor attribution includes task, role, runtime agent ID, exact attempt and either Worker assignment or claimed Controller handoff.
 - `round=0` is initial work, `round=1..N` denotes subsequent rework. Round assignment is agent-reported and is **not yet automatically inferred from rejection evidence**.
 - `start`, `switch`, `stop` capture recorder timestamps. The prior activity is closed at the switch boundary. Missing stops are left open and do not accrue assumed active time.
-- Unsupported Registrar and Sub-Controller writes fail closed until role-specific authoritative bindings are available.
+- Registrar and Sub-Controller reports require their exact role-specific authoritative bindings.
 - Caller-provided phase names and timing transitions use `source=agent_report`, `confidence=inferred`. Runtime and dispatch/claim ledgers validate **attribution**, but same-OS-user CLI caller authentication is not cryptographic. Do not treat this as a hostile-process security boundary.
 
 ## One-call Decision-to-Activity reporting
@@ -39,6 +39,21 @@ or `review_needs_changes` records the review outcome. These are Activity
 facts only; they do not update canonical acceptance or backlog status.
 Unsupported phase names become `other` and require `--explanation`.
 A stable event ID can be retried without adding another measurement.
+
+Typed phase reports use `phase_participation`. A transition shows the
+previous phase and its observed report boundary. Elapsed time between these
+reports stays outside measured Activity. The Gantt distinguishes current
+open phases supported by the exact native attempt, observed phase switches,
+reported phase ends, verified execution ends with a missing phase-end
+report, and unverified ends. A verified native terminal bounds the display.
+An unverified end is shown at its reported start; a native observation alone
+extends participation only to its last observed boundary.
+
+Verify each role's collection ACK in the current task and exact attempt.
+Retry the same event ID when transport fails. Report the actual current
+phase after recovery and retain the earlier collection gap. See
+[T3 role collection](cli-t3-role-collection.md) for Controller and Registrar
+bootstrap and post-registration task linking.
 
 ## CLI examples
 
@@ -245,3 +260,25 @@ raw data accessible through locale switches.
 새 Activity 이벤트와 operation 경계의 `explanation_origin`은 호출자가 직접 제공한 문장이면 `written`, 지원 CLI가 만든 유형 문구면 `type_default`다. 같은 문장이라도 출처는 다르다. 예전 이벤트의 누락 필드는 미확인으로 남기며 재시도나 terminal 처리로 소급 생성하지 않는다. `contract apply`와 `runtime boundary record`는 선택적인 `--explanation` 및 `--language ko|en`을 전달한다. 증거·오류·코드 원문은 번역하거나 설명으로 바꾸지 않는다.
 
 native 시작·완료, 수집 관측, START relay, Activity 시작·종료는 서로 다른 경계다. native terminal은 열린 phase를 `abandon`으로 남길 수 있으나 단계 성공·실제 종료 보고를 만들지 않는다. native 완료보다 늦은 수집 도착은 측정 시간에 더하지 않는다. task 완료 이후 후처리는 `after_task_completion`으로 별도 표시하며 task 경과의 완료 경계를 늘리지 않는다. 이전 stop→start의 미세 공백은 보존하고 새 단계 전환에는 단일 `switch`를 사용한다.
+
+## Workflow review and revision evidence
+
+Keep an independent review report at the exact `review.report_file` declared
+by the task's Controller in `worker_metadata`. The report must live in a
+registered worktree of the same repository, separate from the implementation
+worktree. Publish a sibling JSON file with the task ID, reviewer native and
+attempt IDs, full `source_commit` (or `reviewed_source_commit`), `verdict`,
+and the Markdown hash in `report_sha256`. The Markdown should identify the
+full reviewed commit. The structured verdict supports `accepted`,
+`rejected` and `needs_changes` across report languages. New metadata can
+also include the full `review.source_commit` and `review.report_sha256`.
+A matching native observation and exact same-task role and report bindings
+are required. Duplicate material counts once.
+
+The review link time is when the Controller recorded the association. The
+evidence check time is when Workflow read the report. Neither supplies a
+review stop or duration. A linked implementation worktree's candidate shows
+its Git commit and commit time. Only a result for that exact commit applies
+to it. A DB verification start or result comes from the exact Worker's
+Activity report with `scope=db_integration` and that same full Git SHA.
+A reported pass remains distinct from the Controller's final acceptance.

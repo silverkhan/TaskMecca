@@ -19,6 +19,7 @@ type Segment struct {
     StartedAt time.Time `json:"started_at"`
     EndedAt time.Time `json:"ended_at"`
     DurationMillis int64 `json:"duration_ms"`
+    endAction Action
     RunEvidence *RunEvidence `json:"run_evidence,omitempty"`
     ProposedType string `json:"proposed_type,omitempty"`
     Explanation string `json:"explanation,omitempty"`
@@ -53,6 +54,15 @@ type Summary struct {
     UnknownMillis *int64 `json:"unknown_ms,omitempty"`
 }
 func actorKey(e Event)string{return string(e.Role)+"\x00"+e.AgentID+"\x00"+e.RuntimeAttemptID}
+// Legacy reports can omit these provenance fields. Conflicting explicit
+// identities cannot close each other's interval.
+func compatiblePhaseReports(start, end Event) bool {
+    compatible := func(a, b string) bool { return a == "" || b == "" || a == b }
+    return compatible(start.AssignmentID, end.AssignmentID) &&
+        compatible(start.HandoffID, end.HandoffID) &&
+        compatible(start.Provider, end.Provider) && compatible(start.SessionID, end.SessionID)
+}
+
 type activeSegment struct{event Event}
 
 // Summarize counts only intervals with observable start AND end boundaries.
@@ -83,7 +93,7 @@ func Summarize(task string, events []Event) Summary {
             if exists {out.InvalidTransitions++;continue}
             active[k]=activeSegment{event:e}
         case Abandon:
-            if !exists || e.OccurredAt.Before(current.event.OccurredAt){
+            if !exists || !compatiblePhaseReports(current.event, e) || e.OccurredAt.Before(current.event.OccurredAt){
                 out.InvalidTransitions++
                 continue
             }
@@ -94,12 +104,12 @@ func Summarize(task string, events []Event) Summary {
             out.UnmeasuredUpperBoundMillis+=e.OccurredAt.Sub(current.event.OccurredAt).Milliseconds()
             delete(active,k)
         case Switch,Stop:
-            if !exists || e.OccurredAt.Before(current.event.OccurredAt) {
+            if !exists || !compatiblePhaseReports(current.event, e) || e.OccurredAt.Before(current.event.OccurredAt) {
                 out.InvalidTransitions++
                 continue
             }
             duration:=e.OccurredAt.Sub(current.event.OccurredAt).Milliseconds()
-            segment:=Segment{TaskID:task,AgentID:current.event.AgentID,AttemptID:current.event.RuntimeAttemptID,Role:current.event.Role,Type:current.event.Type,Round:current.event.Round,StartedAt:current.event.OccurredAt,EndedAt:e.OccurredAt,DurationMillis:duration,RunEvidence:current.event.RunEvidence,ProposedType:current.event.ProposedType,Explanation:current.event.Explanation,ExplanationLanguage:current.event.ExplanationLanguage}
+            segment:=Segment{TaskID:task,AgentID:current.event.AgentID,AttemptID:current.event.RuntimeAttemptID,Role:current.event.Role,Type:current.event.Type,Round:current.event.Round,StartedAt:current.event.OccurredAt,EndedAt:e.OccurredAt,DurationMillis:duration,endAction:e.Action,RunEvidence:current.event.RunEvidence,ProposedType:current.event.ProposedType,Explanation:current.event.Explanation,ExplanationLanguage:current.event.ExplanationLanguage}
             if e.RunEvidence!=nil && e.RunEvidence.Result!="" {
                 if segment.RunEvidence==nil {copyRun:=*e.RunEvidence;segment.RunEvidence=&copyRun
                 }else{copyRun:=*segment.RunEvidence;copyRun.Result=e.RunEvidence.Result;segment.RunEvidence=&copyRun}

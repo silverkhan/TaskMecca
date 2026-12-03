@@ -6263,7 +6263,7 @@ function workflowTypeClass(type){return WORKFLOW_ACTIVITY_TYPES.includes(type)?t
 // Classify the schema's Activity kinds first. A familiar label on an execution
 // fact is not evidence of measured work; absent types on gaps are not unknown Activity.
 function workflowIntervalPresentation(interval){
-  if(['activity','activity_open'].includes(interval.kind))return {category:WORKFLOW_ACTIVITY_TYPES.includes(interval.type)?'known':'unknown',typeClass:workflowTypeClass(interval.type)};
+  if(['activity','activity_open','activity_unreported'].includes(interval.kind)||interval.scope==='phase_participation')return {category:WORKFLOW_ACTIVITY_TYPES.includes(interval.type)?'known':'unknown',typeClass:workflowTypeClass(interval.type)};
   const legacyFacts={execution_report:['unclassified_execution','registration_authorization'],handoff_review:['unclassified_review'],native_observed:['unclassified_execution']};
   if(legacyFacts[interval.kind]?.includes(interval.type)&&interval.measured!==true)return {category:'legacy_fact',typeClass:null};
   if(['execution_report','handoff_review','native_observed','registered','assigned','started','resumed','completed','registration_authorization'].includes(interval.kind))return {category:'fact',typeClass:null};
@@ -6308,14 +6308,17 @@ function workflowCurrentTypeLegend(wf,prefs,ko){
   const types=[...WORKFLOW_ACTIVITY_TYPES,'unknown'].filter(type=>present.has(type));
   const gapStates=new Set(rows.flatMap(row=>workflowParticipationGaps(wf,row,String(prefs.round)).map(gap=>gap.status)));
   const displayedKinds=new Set(rows.flatMap(row=>workflowRoundIntervals(row,prefs.round).map(interval=>interval.kind)));
-  if(displayedKinds.has('activity_open'))gapStates.add('open');
+  const phaseStates=new Set(rows.flatMap(row=>workflowRoundIntervals(row,prefs.round).map(interval=>interval.phase_status)).filter(Boolean));
+  if(rows.some(row=>workflowRoundIntervals(row,prefs.round).some(i=>i.kind==='activity_open'&&!i.phase_status)))gapStates.add('open');
   if([...displayedKinds].some(kind=>['execution_report','handoff_review','activity_unreported','operation_execution','operation_unreported'].includes(kind)))gapStates.add('execution');
+  const phaseLegend=Object.entries(WORKFLOW_PHASE_STATUS).filter(([status])=>phaseStates.has(status))
+    .map(([status,labels])=>'<li><i class="workflow-state-swatch workflow-state-'+(status==='current_open_phase'?'open':status==='missing_terminal_report'?'unreported':'execution')+'" aria-hidden="true"></i>'+esc(labels[ko?0:1])+'</li>').join('');
   const gapLegend=[['open','활동 종료 미확인','Activity end unverified'],['execution','실행 근거 · 활동 미측정','Execution evidence · Activity unmeasured'],['confirmed_wait','보고된 대기','Reported wait'],['unmeasured','기록 미측정 구간','Unmeasured gap']]
     .filter(([key])=>gapStates.has(key))
     .map(([key,kr,en])=>'<li><i class="workflow-state-swatch workflow-state-'+key+'" aria-hidden="true"></i>'+esc(workflowText(ko,kr,en))+'</li>').join('');
   const typeLegend=types.map(type=>'<li class="wf-type-'+type+'" data-workflow-legend-type="'+type+'">'+workflowTypeSwatch(type)+esc(type==='unknown'?workflowText(ko,'알 수 없는 유형','Unknown type'):workflowDisplayedType(type,ko,wf))+'</li>').join('');
   return (typeLegend?'<ul class="workflow-type-legend" data-workflow-type-legend aria-label="'+esc(workflowText(ko,'현재 회차의 활동 유형','Activity types in the selected rounds'))+'">'+typeLegend+'</ul>':'')+
-    (gapLegend?'<ul class="workflow-state-legend workflow-visible-states" aria-label="'+esc(workflowText(ko,'표시 중인 구간 상태','Visible interval states'))+'">'+gapLegend+'</ul>':'');
+    (gapLegend||phaseLegend?'<ul class="workflow-state-legend workflow-visible-states" aria-label="'+esc(workflowText(ko,'표시 중인 구간 상태','Visible interval states'))+'">'+phaseLegend+gapLegend+'</ul>':'');
 }
 function workflowTypeLegend(ko,wf,prefs){
   const reference='<ul class="workflow-type-reference">'+WORKFLOW_ACTIVITY_TYPES.map(type=>'<li class="wf-type-'+type+'" data-workflow-reference-type="'+type+'">'+workflowTypeSwatch(type)+esc(workflowDisplayedType(type,ko,wf))+'</li>').join('')+'</ul>';
@@ -6370,6 +6373,7 @@ function workflowMarkerLabel(marker,ko){
 }
 function workflowMarkerTime(value,ko){return value&&!String(value).startsWith('0001-01-01T00:00:00')&&Number.isFinite(Date.parse(value))?activityEventTime(value,ko):workflowText(ko,'시각 미확인','Time unverified');}
 function workflowMarkerNote(marker,ko){
+  if(marker.kind==='fact'&&marker.value.kind==='assigned'&&!marker.value.author_attempt_id&&marker.value.reason?.startsWith('Controller assignment author'))return workflowText(ko,'배정 사건의 Controller 실행 연결 미확인','Controller execution link for the assignment is unverified');
   if(marker.kind==='fact'&&marker.value.kind==='same_native_resumed')return workflowText(ko,'현재 재개를 관측한 시점입니다. 이전 native 종료 시각은 원천 근거이며, 그 사이를 활동이나 대기로 채우지 않습니다.','Current resume observation. The previous native end is source evidence; the intervening time is not inferred Activity or wait.');
   if(marker.kind==='fact')return workflowText(ko,'한 시점에 관측된 사실입니다. 작업 시간이 아닙니다.','An observed instant, not time spent working.');
   const status=marker.value.status;
@@ -6471,12 +6475,41 @@ function reviewPresentationDetail(p,ko,actor=null){
   const collectionText=p.context_support==='unsupported'?workflowText(ko,'이 역할에서는 지원하지 않음','Unsupported for this role'):p.context_support==='not_collected'?workflowText(ko,'미수집','Not collected'):null;
   return '<div class="review-presentation-detail"><p>'+esc(reviewPresentationSummary(p,ko))+'</p><dl><div><dt>'+esc(workflowText(ko,'검수 필요도','Review necessity'))+'</dt><dd>'+esc(reviewNecessityLabel(p.necessity,ko))+'</dd></div><div><dt>'+esc(workflowText(ko,'세션 세대','Session generation'))+'</dt><dd>'+esc(reviewGenerationLabel(p,ko))+'</dd></div><div><dt>'+esc(workflowText(ko,'컨텍스트 관측','Context observation'))+'</dt><dd>'+esc(collectionText||({unknown:workflowText(ko,'미확인','Unknown'),measured:workflowText(ko,'실측됨','Measured'),unmeasured:workflowText(ko,'미측정','Unmeasured')})[contextText]||contextText||workflowText(ko,'미확인','Unknown'))+'</dd></div><div><dt>'+esc(workflowText(ko,'공식 이름','Official name'))+'</dt><dd>'+esc(p.name_verified===true?p.official_name:workflowText(ko,'미확인','Unknown'))+'</dd></div></dl><details><summary>'+esc(workflowText(ko,'신원·연결·원본 근거','Identity, linkage and original evidence'))+'</summary><pre>'+esc(JSON.stringify(p,null,2))+'</pre></details></div>';
 }
-function workflowReviewSummary(wf,ko){
-  const map=reviewPresentationMap(wf),task=map?.task;
-  if((!task||task.necessity==='unknown')&&!(wf.rows||[]).some(row=>row.role==='reviewer')&&!Object.values(map?.by_attempt||{}).some(p=>p.purpose_verified===true&&p.purpose==='review'))return '';
-  const participants=(wf.current?.independent_reviews||[]).map(v=>'<li>'+esc((v.role==='worker'?workflowText(ko,'Worker · 독립 검수','Worker · independent review'):workflowText(ko,'독립 검수','Independent review'))+' · '+v.native_id+' · '+reviewStateLabel(v.state,ko))+'</li>').join('');
-  return '<div class="workflow-review-summary">'+(participants?'<ul>'+participants+'</ul>':'')+'<p>'+esc(workflowText(ko,'검수 필요도: ','Review necessity: ')+reviewNecessityLabel(task?.necessity,ko)+' · '+reviewStateLabel(task?.actual_state,ko))+'</p>'+(task?.reason?'<p>'+esc(reviewReasonLabel(task.reason,ko))+'</p>':'')+'<p class="review-presentation-note">'+esc(workflowText(ko,'구현·독립 검수·Controller 최종 수용은 별도 단계입니다. 검수 목적 표시는 저장된 역할이나 승인 권한을 바꾸지 않습니다. 세션 세대 G·검수 차수·작업 보완 회차는 서로 다릅니다.','Implementation, independent review and Controller acceptance are separate stages. Displayed review purpose does not change stored roles or authorization. Session generation G, review round and work correction round are separate.'))+'</p></div>';
+function workflowReviewProgress(wf,ko){
+  const p=wf.review_progress;
+  if(!p)return '';
+  const count=Number.isInteger(p.completed_count)?p.completed_count:null;
+  const actual=count===null?workflowText(ko,'검수 횟수 미확인','Review count unverified'):workflowText(ko,'확인된 완료 검수 '+count+'회',count+' verified completed review'+(count===1?'':'s'));
+  const revision=p.implementation;
+  const last=p.latest_reviewed;
+  const currentReview=p.current_revision_review;
+  const reviewState=currentReview?workflowText(ko,'최신 수정본 검수 실행 관측','Review execution observed for the latest revision')+' · '+workflowMarkerTime(currentReview.at,ko)+' · '+workflowText(ko,'연결된 실행 근거','Linked execution evidence'):workflowOutcome(p.current_revision_review_state,ko)||workflowText(ko,'최신 수정본 검수 미확인','Review of the latest revision unverified');
+  const db=p.db_verification;
+  const dbLabels={reported_started:['DB 검증 시작 보고됨','DB verification start reported'],reported_passed:['DB 검증 통과 보고됨','DB verification passed as reported'],reported_failed:['DB 검증 실패 보고됨','DB verification failed as reported'],reported_cancelled:['DB 검증 취소 보고됨','DB verification cancellation reported']};
+  const dbState=dbLabels[db?.status]?.[ko?0:1]||workflowText(ko,'DB 검증 미확인','DB verification unverified');
+  const revisionText=revision?revision.commit+' · '+workflowMarkerTime(revision.at,ko)+' · '+workflowText(ko,'연결된 구현 작업공간의 Git 커밋','Git commit in linked implementation worktree'):workflowText(ko,'미확인','Unverified');
+  const lastReviewed=last?last.commit+' · '+workflowOutcome(last.verdict,ko):workflowText(ko,'미확인','Unverified');
+  const reviews=(p.reviews||[]).map(r=>'<li><strong>'+esc(workflowOutcome(r.verdict,ko))+'</strong> <code>'+esc(r.commit)+'</code> · '+esc(Number.isFinite(r.duration_ms)?activityDisplayDuration(r.duration_ms,ko):workflowText(ko,'소요 시간 미측정','Duration unmeasured'))+
+    '<div><small>'+esc(workflowText(ko,'연결 기록','Report link')+' '+workflowMarkerTime(r.linked_at,ko)+' · '+r.decision_id)+'</small></div>'+
+    '<div><small>'+esc(workflowText(ko,'확인 시각','Evidence checked')+' '+workflowMarkerTime(r.verified_at,ko))+'</small></div></li>').join('');
+  return '<section class="workflow-review-summary" aria-label="'+esc(workflowText(ko,'검수와 수정본 근거','Review and revision evidence'))+'"><p><strong>'+esc(actual)+'</strong></p>'+
+    '<p>'+esc(workflowText(ko,'최신 수정본','Latest revision')+' · '+revisionText)+'</p>'+
+    '<p>'+esc(workflowText(ko,'마지막 검수 대상','Latest reviewed revision')+' · '+lastReviewed)+'</p>'+
+    '<p>'+esc(reviewState)+'</p><p>'+esc(dbState+(db?' · '+workflowMarkerTime(db.at,ko)+' · '+workflowText(ko,'Worker 활동 보고','Worker Activity report'):''))+'</p>'+
+    (reviews?'<ol>'+reviews+'</ol>':'')+'</section>';
 }
+function workflowReviewSummary(wf,ko){
+  const progress=workflowReviewProgress(wf,ko);
+  const map=reviewPresentationMap(wf),task=map?.task;
+  const participant=(wf.current?.independent_reviews||[]).map(v=>'<li>'+esc((v.role==='worker'?workflowText(ko,'Worker ','Worker '):workflowText(ko,'검수자 ','Reviewer '))+v.native_id+' '+reviewStateLabel(v.state,ko))+'</li>').join('');
+  const knownRequirement=task?.necessity&&task.necessity!=='unknown';
+  if(wf.review_progress?.status==='observed'){
+    return progress+(knownRequirement?'<div class="workflow-review-summary"><p>'+esc(workflowText(ko,'과제 검수 필요도 ','Task review requirement ')+reviewNecessityLabel(task.necessity,ko))+'</p>'+(task?.reason?'<p>'+esc(reviewReasonLabel(task.reason,ko))+'</p>':'')+'</div>':'');
+  }
+  if(!knownRequirement&&!(wf.rows||[]).some(row=>row.role==='reviewer')&&!Object.values(map?.by_attempt||{}).some(p=>p.purpose_verified===true&&p.purpose==='review'))return progress;
+  return progress+'<div class="workflow-review-summary">'+(participant?'<ul>'+participant+'</ul>':'')+'<p>'+esc(workflowText(ko,'과제 검수 필요도 ','Task review requirement ')+reviewNecessityLabel(task?.necessity,ko)+' · '+reviewStateLabel(task?.actual_state,ko))+'</p>'+(task?.reason?'<p>'+esc(reviewReasonLabel(task.reason,ko))+'</p>':'')+'<p class="review-presentation-note">'+esc(workflowText(ko,'구현·독립 검수·Controller 최종 수용은 별도 단계입니다. 검수 목적 표시는 저장된 역할이나 승인 권한을 바꾸지 않습니다.','Implementation, independent review, and final Controller acceptance are separate. Review purpose does not change stored role or acceptance authority.'))+'</p></div>';
+}
+
 function workflowAgentLabel(agent,ko){return workflowText(ko,'이름 미확인','Name unverified');}
 function workflowActorLabel(row,ko,presentation=null,compact=false){
   const role=activityDisplayRole(row.role,ko),storedName=row.display_name_source==='bound_runtime_agent_path'?row.display_name:row.session_display?.actor_name_source==='bound_runtime_agent_path'?row.session_display.actor_name:null;
@@ -6496,11 +6529,12 @@ function workflowActorLabel(row,ko,presentation=null,compact=false){
   return roleLabel+' · '+short;
 }
 function workflowPhaseLabel(value,ko){
+  if(['requirements','research','targeted_test','full_regression','build_check','handoff','recovery','other'].includes(value))return activityDisplayType(value,ko);
   const labels={reported_wait:['보고된 대기','Reported wait'],review_recovery:['검수 근거 확인 필요','Review evidence needs verification'],independent_review:['독립 검수','Independent review'],queued:['배정 대기','Queued'],dispatch_wait:['착수 확인 대기','Awaiting start'],implementation:['구현 중','Implementing'],execution_ended:['실행 종료 · 검토 대기','Execution ended · awaiting review'],rework:['수정 중','Correcting'],rework_requested:['수정 요청됨','Changes requested'],controller_review:['Controller 검토','Controller review'],finalizing:['완료 처리 중','Finalizing'],completed:['완료','Completed'],external_ci_wait:['외부 검증 대기','External verification'],user_decision_wait:['사용자 판단 대기','User decision'],wait_unclassified:['대기 사유 미확인','Wait reason unverified'],recovery:['실행 근거 확인 필요','Execution needs verification'],unknown:['처리 단계 미확인','Phase unverified']};
   return labels[value]?.[ko?0:1]||labels.unknown[ko?0:1];
 }
 function workflowActionLabel(value,ko){
-  const labels={resume_reported_operation:['대기 조건 확인 후 재개','Resume after wait condition'],verify_review_evidence:['검수 신원·소스 근거 확인','Verify review identity and source evidence'],await_independent_review:['독립 검수 보고 대기','Await independent review report'],assign_worker:['Worker 배정','Assign Worker'],confirm_worker_start:['실제 착수 확인','Confirm actual start'],implement_and_verify:['구현·검증 진행','Implement and verify'],review_report:['결과와 수용 기준 검토','Review result and criteria'],dispatch_correction:['수정 범위 인계','Hand off corrections'],finalize_backlog_and_external_result:['검증 결과·완료 기록 반영','Finalize verified result'],await_ci_result:['외부 검증 결과 확인','Check verification result'],user_decision:['사용자 판단 확인','Await user decision'],verify_wait_reason:['대기 근거 확인','Verify wait evidence'],verify_execution_evidence:['실행 근거 확인','Verify execution evidence'],none:['추가 실행 없음','No further execution']};
+  const labels={continue_actual_phase:['보고된 단계 진행','Continue reported phase'],resume_reported_operation:['대기 조건 확인 후 재개','Resume after wait condition'],verify_review_evidence:['검수 신원·소스 근거 확인','Verify review identity and source evidence'],await_independent_review:['독립 검수 보고 대기','Await independent review report'],assign_worker:['Worker 배정','Assign Worker'],confirm_worker_start:['실제 착수 확인','Confirm actual start'],implement_and_verify:['구현·검증 진행','Implement and verify'],review_report:['결과와 수용 기준 검토','Review result and criteria'],dispatch_correction:['수정 범위 인계','Hand off corrections'],finalize_backlog_and_external_result:['검증 결과·완료 기록 반영','Finalize verified result'],await_ci_result:['외부 검증 결과 확인','Check verification result'],user_decision:['사용자 판단 확인','Await user decision'],verify_wait_reason:['대기 근거 확인','Verify wait evidence'],verify_execution_evidence:['실행 근거 확인','Verify execution evidence'],none:['추가 실행 없음','No further execution']};
   return labels[value]?.[ko?0:1]||labels.verify_execution_evidence[ko?0:1];
 }
 function workflowReportedWaitSummary(current,ko){
@@ -6516,8 +6550,35 @@ function workflowTerminalLabel(interval,ko){
   const known=typeof source==='string'&&source.trim()&&source!=='unknown'&&Number.isFinite(Date.parse(at||''))&&(interval.end_evidence==='native_terminal'||typeof interval.runtime_terminal?.source==='string'&&Number.isFinite(Date.parse(interval.runtime_terminal?.observed_at||'')));
   return known?workflowText(ko,'실행 종료 관측','Execution end observed')+' ('+source+')':workflowText(ko,'실행 종료 근거 미확인','Execution end evidence unknown');
 }
-function workflowIntervalType(interval,ko){
-  const typeLabel=interval.purpose_verified===true&&interval.purpose==='review'?workflowText(ko,'독립 검수','Independent review'):activityDisplayType(interval.type,ko);
+const WORKFLOW_PHASE_STATUS={
+  current_open_phase:['단계 진행 중','Phase in progress'],
+  observed_phase_switch:['단계 전환 보고됨','Phase switch reported'],
+  reported_phase_end:['단계 종료 보고됨','Phase end reported'],
+  missing_terminal_report:['실행 종료 · 단계 종료 보고 누락','Execution ended · phase-end report missing'],
+  phase_end_unverified:['마지막 보고 단계 · 현재 상태 미확인','Last reported phase · current status unverified']
+};
+function workflowPhaseStatus(status,ko){return WORKFLOW_PHASE_STATUS[status]?.[ko?0:1]||'';}
+function workflowRowMeasurementReasons(row,ko){
+  const reasons={
+    phase_participation_only:['단계 참여만 보고됨','Phase participation reported'],
+    operation_unattributed:['과제별 작업 시간 귀속 미확인','Task-specific work time attribution unverified'],
+    operation_ack_unverified:['작업 경계 확인 응답 누락','Operation-boundary ACK unverified'],
+    execution_report_only:['실행 보고만 있음','Only execution reports available'],
+    review_report_only:['검토 결과 미측정','Review duration unmeasured'],
+    native_observation_only:['실행 경계만 관측됨','Only execution bounds observed'],
+    execution_unlinked:['보고자 실행 연결 미확인','Reporter execution link unverified'],
+    session_unlinked:['세션 연결 미확인','Session link unverified'],
+    shared_batch_operation:['여러 과제에 걸친 등록 작업','Registration work shared across tasks'],
+    collection_failed:['수집 실패','Collection failed'],
+    partially_measured:['일부 구간 미측정','Some intervals unmeasured'],
+    facts_only:['사건 시각만 관측됨','Only fact timestamps observed']
+  };
+  return (row.activity_measurement?.reasons||[]).map(reason=>workflowPhaseStatus(reason,ko)||reasons[reason]?.[ko?0:1]).filter(Boolean);
+}
+function workflowIntervalType(interval,ko,displayedType){
+  const typeLabel=displayedType||(interval.purpose_verified===true&&interval.purpose==='review'?workflowText(ko,'독립 검수','Independent review'):activityDisplayType(interval.type,ko));
+  const phase=workflowPhaseStatus(interval.phase_status,ko);
+  if(phase)return [interval.kind.startsWith('operation_')?workflowText(ko,'작업 보고','Operation report'):typeLabel,phase].join(' · ');
   if(interval.kind==='operation_unreported')return workflowText(ko,'operation 종료 보고 누락 · native 종료 관측 · Activity 미측정','Operation END missing · native end observed · Activity unmeasured');
   if(interval.kind==='operation_execution')return workflowText(ko,'공유 operation · Activity 미측정','Shared operation · Activity unmeasured');
   if(interval.kind==='execution_report')return interval.end?(interval.end_evidence==='native_terminal'?workflowTerminalLabel(interval,ko)+' · '+workflowText(ko,'활동 미측정','activity unmeasured'):workflowText(ko,'실행 보고 · 활동 미측정','Execution reported · activity unmeasured')):workflowText(ko,'시작만 관측 · 종료 미확인','Start observed · end unverified');
@@ -6557,7 +6618,7 @@ function workflowVisibleRange(view,ko,axis=null){
   return (date(view.start)+' · ')+workflowTimeLabel(view.start,view,ko)+' — '+(crossesDay?date(view.end)+' · ':'')+workflowTimeLabel(view.end,view,ko);
 }
 function workflowIntervalKey(row,interval){
-  const kind=['activity_open','activity_unreported'].includes(interval.kind)?'activity':interval.kind;
+  const kind=['activity_open','activity_unreported'].includes(interval.kind)||interval.scope==='phase_participation'?'activity':interval.kind;
   return JSON.stringify(interval.source_bounds?[row.id,interval.id,kind,interval.start]:[row.id,interval.id,kind]);
 }
 // Exact timestamps decide continuity/overlap; CSS geometry uses relative offsets.
@@ -6569,7 +6630,7 @@ function workflowTimeNS(value){
   return BigInt(Math.trunc(millis))*1000000n+(match?BigInt((match[2]||'').padEnd(9,'0')):0n);
 }
 function workflowIntervalBounds(interval,axisEnd){
-  const from=Date.parse(interval.start||''),point=!interval.end&&['execution_report','handoff_review'].includes(interval.kind),open=!interval.end&&!point;
+  const from=Date.parse(interval.start||''),point=!interval.end&&(['execution_report','handoff_review'].includes(interval.kind)||interval.phase_status==='phase_end_unverified'),open=!interval.end&&!point;
   return {from,to:interval.end?Date.parse(interval.end):point?from:Date.parse(axisEnd),point,open,fromNS:workflowTimeNS(interval.start),toNS:workflowTimeNS(interval.end|| (point?interval.start:axisEnd))};
 }
 function workflowSourceEntries(row,axisEnd,includeExecution=false){
@@ -6716,12 +6777,13 @@ function workflowPlotHTML(wf,prefs,ko,drawWindow=null){
     const {from,to}=workflowIntervalBounds(interval,axis.end);
     const {fromNS,toNS}=fragment;
     if(point?!drawnPoint(fromNS):!intersectsDraw(fromNS,toNS))return '';
-    const label=['activity','activity_open'].includes(interval.kind)&&WORKFLOW_ACTIVITY_TYPES.includes(interval.type)?workflowDisplayedType(interval.type,ko,wf,row):workflowIntervalType(interval,ko),outcome=workflowOutcome(interval.outcome,ko),key=workflowIntervalKey(row,interval);
-    const detail=[workflowActorLabel(row,ko),workflowIntervalRoundLabel(interval,row,ko),label,activityEventTime(interval.start,ko)+' — '+(interval.end?activityEventTime(interval.end,ko):workflowText(ko,'종료 미관측','End unobserved')),interval.measured?activityDisplayDuration(interval.duration_ms,ko):workflowText(ko,'활동 시간 미측정','Activity unmeasured'),toNS>fromNS?workflowText(ko,'짧은 구간은 최소 3px로 표시 · 원천 시각 유지','Short intervals use a 3px display minimum · source times preserved'):'',outcome].filter(Boolean).join(' · ');
+    const typed=workflowIntervalPresentation(interval).typeClass;
+    const label=typed&&typed!=='unknown'&&!interval.phase_status?workflowDisplayedType(interval.type,ko,wf,row):workflowIntervalType(interval,ko,typed&&typed!=='unknown'?workflowDisplayedType(interval.type,ko,wf,row):undefined),outcome=workflowOutcome(interval.outcome,ko),key=workflowIntervalKey(row,interval);
+    const detail=[workflowActorLabel(row,ko),workflowIntervalRoundLabel(interval,row,ko),label,activityEventTime(interval.start,ko)+(interval.end?' — '+activityEventTime(interval.end,ko):interval.phase_status?'':' — '+workflowText(ko,'종료 미관측','End unobserved')),interval.measured?activityDisplayDuration(interval.duration_ms,ko):workflowText(ko,'활동 시간 미측정','Activity unmeasured'),toNS>fromNS?workflowText(ko,'짧은 구간은 최소 3px로 표시 · 원천 시각 유지','Short intervals use a 3px display minimum · source times preserved'):'',outcome].filter(Boolean).join(' · ');
     const full=detail+'\n'+JSON.stringify({role:row.role,agent_id:row.agent_id,display_name:row.display_name,display_name_source:row.display_name_source,interval},null,2)+'\n'+workflowText(ko,'실행: ','Attempt: ')+(interval.attempt_id||'—')+'\n'+workflowText(ko,'배정: ','Assignment: ')+(interval.assignment_id||'—')+'\n'+workflowText(ko,'인계: ','Handoff: ')+(interval.handoff_id||'—')+(interval.evidence?'\n'+interval.evidence:'');
     const kind=['activity','activity_open','activity_unreported','execution_report','handoff_review','operation_execution','operation_unreported'].includes(interval.kind)?interval.kind:'execution_report';
     const height=18,total=run.toNS-run.fromNS,fragmentKey=workflowFragmentKey(key,fromNS);
-    return '<button type="button" class="workflow-interval wf-role-'+workflowRoleClass(row.role)+' wf-kind-'+kind+' wf-type-'+workflowTypeClass(interval.type)+(point?' workflow-fact-point wf-execution-point':'')+(prefs.selection?.key===fragmentKey?' is-selected':'')+'" data-workflow-type="'+esc(interval.type||'')+'" data-workflow-state="'+(kind==='activity_open'?'open':kind==='activity'?'measured':kind==='activity_unreported'?'unreported':'execution')+'" data-workflow-entry="'+esc(key)+'" data-workflow-fragment="'+esc(fragmentKey)+'"'+(['activity','activity_open'].includes(interval.kind)?' data-workflow-interval="'+esc(key)+'"':' data-workflow-execution="'+esc(key)+'"')+' data-workflow-start="'+from+'" data-workflow-end="'+to+'" data-workflow-source-start="'+esc(interval.start||'')+'" data-workflow-source-end="'+esc(interval.end||'')+'" data-workflow-relative-start="'+relative(fromNS)+'"'+(point?' data-workflow-point-time="'+relative(fromNS)+'"':'')+' data-workflow-relative-end="'+relative(toNS)+'" data-workflow-detail="'+esc(full)+'" data-workflow-summary="'+esc(detail)+'" data-workflow-title="'+esc(label+' · '+(interval.measured?activityDisplayDuration(interval.duration_ms,ko):workflowText(ko,'미측정','Unmeasured')))+'" data-workflow-fingerprint="'+esc(JSON.stringify([row.display_name,row.display_name_source,row.name_evidence,reviewRowPresentation(wf,row),interval]))+'" aria-label="'+esc(detail)+ '"'+(point?' style="left:'+pctNS(fromNS)+'%"':' style="left:'+(total?Number(fromNS-run.fromNS)/Number(total)*100:0)+'%;width:'+(total?Number(toNS-fromNS)/Number(total)*100:100)+'%;height:'+height+'px"')+'><span class="activity-timeline-duration-label">'+esc(label)+(interval.measured?' '+esc(activityDisplayDuration(interval.duration_ms,ko)):'')+'</span>'+(point?workflowPinShape:'')+'</button>';
+    return '<button type="button" class="workflow-interval wf-role-'+workflowRoleClass(row.role)+' wf-kind-'+kind+' wf-type-'+workflowTypeClass(interval.type)+(point?' workflow-fact-point wf-execution-point':'')+(prefs.selection?.key===fragmentKey?' is-selected':'')+'" data-workflow-type="'+esc(interval.type||'')+'" data-workflow-state="'+(interval.phase_status|| (kind==='activity_open'?'open':kind==='activity'?'measured':kind==='activity_unreported'?'unreported':'execution'))+'" data-workflow-entry="'+esc(key)+'" data-workflow-fragment="'+esc(fragmentKey)+'"'+(['activity','activity_open'].includes(interval.kind)?' data-workflow-interval="'+esc(key)+'"':' data-workflow-execution="'+esc(key)+'"')+' data-workflow-start="'+from+'" data-workflow-end="'+to+'" data-workflow-source-start="'+esc(interval.start||'')+'" data-workflow-source-end="'+esc(interval.end||'')+'" data-workflow-relative-start="'+relative(fromNS)+'"'+(point?' data-workflow-point-time="'+relative(fromNS)+'"':'')+' data-workflow-relative-end="'+relative(toNS)+'" data-workflow-detail="'+esc(full)+'" data-workflow-summary="'+esc(detail)+'" data-workflow-title="'+esc(label+' · '+(interval.measured?activityDisplayDuration(interval.duration_ms,ko):workflowText(ko,'미측정','Unmeasured')))+'" data-workflow-fingerprint="'+esc(JSON.stringify([row.display_name,row.display_name_source,row.name_evidence,reviewRowPresentation(wf,row),interval]))+'" aria-label="'+esc(detail)+ '"'+(point?' style="left:'+pctNS(fromNS)+'%"':' style="left:'+(total?Number(fromNS-run.fromNS)/Number(total)*100:0)+'%;width:'+(total?Number(toNS-fromNS)/Number(total)*100:100)+'%;height:'+height+'px"')+'><span class="activity-timeline-duration-label">'+esc(label)+(interval.measured?' '+esc(activityDisplayDuration(interval.duration_ms,ko)):'')+'</span>'+(point?workflowPinShape:'')+'</button>';
   };
   const hasCorrections=(wf.rounds||[]).some(round=>Number(round.number)>0)||rows.some(row=>workflowRowRounds(row).some(round=>Number(round)>0));
   const rowHTML=visible.slice(0,ACTIVITY_DETAIL_MAX_ROWS).map(row=>{
@@ -6732,8 +6794,11 @@ function workflowPlotHTML(wf,prefs,ko,drawWindow=null){
     const round=reviewRow?[reviewRoundLabel(presentation,ko),reviewStateLabel(presentation?.actual_state,ko).replace(ko?/^검수 /:/^Review /,''),wf.task_id||''].filter(Boolean).join(' · '):
       workflowRowRounds(row).filter(round=>hasCorrections||round!==0).map(round=>workflowRoundLabel(round,ko)).join(' · ');
     const measured=Number.isFinite(row.observed_activity_ms)?workflowText(ko,'활동 누적 ','Activity total ')+activityDisplayDuration(row.observed_activity_ms,ko):'';
-    const rowLabel=workflowActorLabel(row,ko,presentation,true),secondary=[round,measured].filter(Boolean).join(' · ');
-    const fullLabel=[rowLabel,secondary].filter(Boolean).join(' · '),detailTitle=workflowActorLabel(row,ko,presentation);
+    const reasons=workflowRowMeasurementReasons(row,ko);
+    const latestPhase=intervals.reduce((latest,i)=>i.phase_status&&(!latest||workflowTimeNS(i.start)>workflowTimeNS(latest.start))?i:latest,null);
+    const lastReport=latestPhase?workflowIntervalType(latestPhase,ko)+' · '+workflowMarkerTime(latestPhase.start,ko):'';
+    const rowLabel=workflowActorLabel(row,ko,presentation,true),secondary=[round,measured,lastReport,...reasons.filter(reason=>reason!==workflowPhaseStatus(latestPhase?.phase_status,ko))].filter(Boolean).join(' · ');
+    const fullLabel=[rowLabel,secondary].filter(Boolean).join(' · '),detailTitle=fullLabel;
     const label='<button type="button" class="workflow-row-label"'+(presentation||row.role==='reviewer'?' data-review-presentation':'')+' data-workflow-row-select="'+esc(row.id)+'" data-workflow-title="'+esc(detailTitle)+'" data-workflow-fingerprint="'+esc(JSON.stringify([row,presentation]))+'" aria-label="'+esc(fullLabel)+'"><i class="workflow-role-swatch wf-role-'+workflowRoleClass(row.role)+'"></i><span>'+esc(rowLabel)+(secondary?'<small>'+esc(secondary)+'</small>':'')+'</span></button>';
     const results=outcomes.length>1?'<span class="workflow-result-badge" data-workflow-row-outcome="mixed" data-workflow-result-count="'+outcomes.length+'" title="'+esc(outcomes.map(o=>workflowOutcome(o,ko)).join(' · '))+'">'+outcomes.length+'</span>':outcomes.map(o=>'<span class="workflow-result-badge" data-workflow-row-outcome="'+esc(o)+'" title="'+esc(workflowOutcome(o,ko))+'">'+esc(workflowOutcome(o,ko))+'</span>').join('');
     const slices=workflowSinglePaint(entries,workflowParticipationGaps(wf,row,selected),axis);
@@ -6784,11 +6849,11 @@ function workflowPlotHTML(wf,prefs,ko,drawWindow=null){
 function workflowExplanationOrigin(value,ko){
   if(value?.explanation_origin==='written')return workflowText(ko,'작성된 설명','Written explanation');
   if(value?.explanation_origin==='type_default')return workflowText(ko,'유형 기본 설명','Type default explanation');
-  return value?.explanation?.trim()?workflowText(ko,'설명 출처 미확인','Explanation origin unknown'):workflowText(ko,'작업 설명 미기록','Work description not recorded');
+  return typeof value?.explanation==='string'&&value.explanation.trim()?workflowText(ko,'설명 출처 미확인','Explanation origin unknown'):workflowText(ko,'작업 설명 미기록','Work description not recorded');
 }
 function workflowChartActor(row,verifiedRoles){
   return !(row.session_identity?.status==='unverified'&&verifiedRoles.has(row.role)&&row.agent_id?.startsWith('/')&&!(row.intervals||[]).length&&
-    (row.role_facts||[]).length>0&&(row.role_facts||[]).every(f=>['lifecycle_ledger','controller_report','registrar_report'].includes(f.source)));
+    (row.role_facts||[]).length>0&&(row.role_facts||[]).every(f=>['lifecycle_ledger','controller','controller_report','registrar_report'].includes(f.source)));
 }
 function workflowMissingActorAttribution(row){return row?.session_identity?.status==='unverified'&&!(row.intervals||[]).length&&(row.role_facts||[]).length>0&&(row.role_facts||[]).every(f=>!f.attempt_id);}
 function workflowRecordTime(start,end,ko){
@@ -6816,11 +6881,11 @@ function workflowRowSummary(row,ko,selected='all',wf=null){
   const totals=[facts.length+' '+workflowText(ko,'관측 사건','observed facts'),intervals.length+' '+workflowText(ko,'활동·실행 구간','activity and execution intervals'),
     gaps.length+' '+workflowText(ko,'참여 전후·미측정 구간','participation and unmeasured bounds')];
   const hasMeasurement=Number.isFinite(row.observed_activity_ms);
-  const partial=hasMeasurement&&(intervals.some(i=>['activity_open','activity_unreported','operation_unreported'].includes(i.kind))||gaps.some(m=>['unmeasured','native_observed','collection_failed'].includes(m.value.status)));
+  const partial=hasMeasurement&&(row.activity_measurement?.status==='partial'||intervals.some(i=>['activity_open','activity_unreported','operation_unreported'].includes(i.kind))||gaps.some(m=>['unmeasured','native_observed','collection_failed'].includes(m.value.status)));
   const measurement=hasMeasurement?workflowText(ko,'측정 활동 ','Measured Activity ')+activityDisplayDuration(row.observed_activity_ms,ko)+(partial?' · '+workflowMeasurementLabel('partial',ko):''):
     workflowMeasurementLabel('not_recorded',ko);
   const attribution=workflowMissingActorAttribution(row)?'<p>'+esc(workflowText(ko,'보고자 attempt/native가 원천에 없어 검증된 세션과 분리된 사건입니다.','This fact is separate from verified sessions because its source has no reporter attempt/native.'))+'</p>':'';
-  return '<p class="workflow-brief">'+esc(workflowText(ko,'이 세션의 기록 현황','This session’s recorded scope'))+'</p><p>'+esc(totals.join(' · '))+'</p><p>'+esc(measurement)+'</p>'+attribution+
+  return '<p class="workflow-brief">'+esc(workflowText(ko,'이 세션의 기록 현황','This session’s recorded scope'))+'</p><p>'+esc(totals.join(' · '))+'</p><p>'+esc([measurement,...workflowRowMeasurementReasons(row,ko)].join(' · '))+'</p>'+attribution+
     (row.participation?'<div class="workflow-role-participation">'+esc(workflowText(ko,'관측 참여 범위','Observed participation bounds'))+workflowRecordTime(row.participation.start,row.participation.end,ko)+'</div>':'')+
     (items?'<ul class="workflow-role-records">'+items+'</ul>':'')+workflowSessionDisplayDetail(row,ko);
 }
@@ -6848,7 +6913,7 @@ function workflowFloatingContent(row,interval,marker,ko,presentation=null,select
   const field=(label,value)=>'<div><dt>'+esc(label)+'</dt><dd>'+esc(value)+'</dd></div>';
   const badges=[row?workflowActorLabel(row,ko,presentation):workflowText(ko,'전체 미측정 경계','Unmeasured bounds'),row?(interval?workflowIntervalRoundLabel(interval,row,ko):marker?.kind==='fact'?workflowRoundLabel(Object.hasOwn(marker.value,'round')?marker.value.round:row.round,ko):workflowRowRoundLabel(row,ko)):'',workflowOutcome(interval?.outcome,ko)].filter(Boolean);
   let facts='';
-  if(interval)facts=field(workflowText(ko,'시작','Start'),activityEventTime(interval.start,ko))+field(workflowText(ko,'종료','End'),interval.end?activityEventTime(interval.end,ko):workflowText(ko,'종료 미관측','End unobserved'));
+  if(interval)facts=field(workflowText(ko,'시작','Start'),activityEventTime(interval.start,ko))+field(workflowText(ko,'종료','End'),interval.end?activityEventTime(interval.end,ko):workflowPhaseStatus(interval.phase_status,ko)||workflowText(ko,'종료 미관측','End unobserved'));
   if(interval?.measured)facts+=field(workflowText(ko,'측정 시간','Measured duration'),activityDisplayDuration(interval.duration_ms,ko));
   const roundEvidence=interval?workflowIntervalRoundEvidence(interval,ko):'';
   if(marker){
@@ -6857,9 +6922,10 @@ function workflowFloatingContent(row,interval,marker,ko,presentation=null,select
   }
   if(interval?.runtime_terminal?.source_at)facts+=field(workflowText(ko,'native 종료 · 원천 시각','Native end · source time'),workflowMarkerTime(interval.runtime_terminal.source_at,ko))+field(workflowText(ko,'native 종료 · 관측 도착','Native end · observation arrival'),workflowMarkerTime(interval.runtime_terminal.observed_at,ko));
   if(marker?.kind==='fact'&&marker.value.kind==='same_native_resumed'){const v=marker.value;facts+=field(workflowText(ko,'이전 native 종료 · 원천 시각','Previous native end · source time'),workflowMarkerTime(v.source_at,ko))+field(workflowText(ko,'이전 실행','Previous attempt'),v.previous_attempt_id||workflowText(ko,'미확인','Unverified'))+field(workflowText(ko,'현재 실행','Current attempt'),v.attempt_id||workflowText(ko,'미확인','Unverified'));}
-  let note=marker?workflowMarkerNote(marker,ko):interval&&!interval.end?workflowText(ko,'종료가 확인되지 않았습니다. 현재 실행 중이라는 뜻은 아닙니다.','The end is unverified; this does not prove it is running now.'):'';
+  let note=marker?workflowMarkerNote(marker,ko):interval&&!interval.end?(interval.phase_status==='current_open_phase'?workflowText(ko,'현재 단계가 보고되었으며 아직 실측 시간은 없습니다.','The current phase is reported and no measured duration is available.'):workflowText(ko,'종료가 확인되지 않았습니다. 현재 실행 중이라는 뜻은 아닙니다.','The end is unverified; this does not prove it is running now.')):'';
   if(workflowMissingActorAttribution(row))note+=(note?' ':'')+workflowText(ko,'이 사건의 보고자 attempt/native가 원천에 없습니다. 검증된 Controller 세션과 합치지 않았습니다.','This fact has no reporter attempt/native in its source. It was not merged with a verified Controller session.');
-  if(interval&&['operation_execution','execution_report','handoff_review'].includes(interval.kind))note+=(note?' ':'')+workflowText(ko,'보고된 실행 범위입니다. 업무에 배정된 활동 시간으로 측정하지 않습니다.','These are reported execution bounds. They do not measure Activity attributed to this task.');
+  if(interval?.scope==='phase_participation'&&interval.end&&interval.kind==='execution_report')note+=(note?' ':'')+workflowText(ko,'보고 사이의 경과는 참여 근거이며 실측 작업 시간에서 제외됩니다.','Elapsed time between reports provides participation evidence and is excluded from measured Activity.');
+  else if(interval&&['operation_execution','execution_report','handoff_review'].includes(interval.kind))note+=(note?' ':'')+workflowText(ko,'보고된 실행 범위입니다. 업무에 배정된 활동 시간으로 측정하지 않습니다.','These are reported execution bounds. They do not measure Activity attributed to this task.');
   if(interval&&['operation_unreported','activity_unreported'].includes(interval.kind))note+=(note?' ':'')+workflowText(ko,'단계 종료 보고가 없습니다. 표시된 끝은 관측된 실행 경계이며 STOP 또는 END 보고가 아닙니다.','The phase end was not reported. The displayed end is an execution boundary, and no STOP or END report was received.');
   const previous=row?.session_identity?.attempts?.find(a=>a.attempt_id===interval?.attempt_id)?.previous_claim;
   if(previous)note+=(note?' ':'')+(previous.basis==='validated_append_only_claim_chain_same_verified_native'
@@ -7303,7 +7369,7 @@ function workflowMetricsBody(payload,taskID){
   const snapshot=wf.control_snapshot||{},trust=snapshot.trust||'pending',sourceIssue=payload._client_error||snapshot.execution_evidence_error||snapshot.handoff_error||snapshot.error||'',stale=['stale','error','pending'].includes(trust),checked=snapshot.validated_at||snapshot.handoff_checked_at||wf.computed_at;
   const observation=workflowMeasurementLabel(status,ko)+(coverage==null?'':' '+coverage.toFixed(1)+'%');
   const elapsed=metricRows[0][2],unknown=metricRows[3][2];
-  const summary='<div class="workflow-context"><div class="workflow-context-line"><strong>'+esc(current.processing_role==='reviewer'&&current.phase==='controller_review'?workflowText(ko,'검수 단계','Review phase'):workflowPhaseLabel(current.phase,ko))+'</strong>'+(!completed?'<span>'+esc(actor)+'</span>':'')+'<span>'+esc(workflowRoundLabel(current.round,ko))+'</span><span>'+esc(workflowText(ko,'전체 ','Total ')+elapsed)+'</span></div>'+(!completed?'<p class="workflow-next">'+esc(workflowText(ko,'다음: ','Next: ')+workflowActionLabel(current.next_action,ko))+'</p>':'')+'<p class="workflow-quality" data-measurement-status="'+esc(status)+'"><span>'+esc(observation)+'</span><span>'+esc(workflowText(ko,'활동 미측정 ','Unmeasured activity ')+unknown)+'</span></p></div>'+workflowReportedWaitSummary(current,ko)+(reopened?'<p class="workflow-reopened">'+esc(workflowText(ko,'이전 완료 후 재개 · ','Resumed after completion · ')+activityEventTime(completionHistory.at(-1),ko))+'</p>':'')+(sourceIssue?'<p class="workflow-source-warning" role="status">'+esc(workflowText(ko,'갱신 실패 · 마지막 확인 결과를 표시합니다. 새로고침으로 재시도하세요.','Refresh failed · last verified result retained. Refresh to retry.'))+'</p>':stale?'<p class="workflow-source-note">'+esc(workflowText(ko,trust==='pending'?'원천 확인 전 · 확인 가능한 기록 기준':'원천이 오래됐습니다 · 마지막 확인 결과',trust==='pending'?'Source pending · available records':'Stale source · last verified result'))+'</p>':'');
+  const summary='<div class="workflow-context"><div class="workflow-context-line"><strong>'+esc(current.processing_role==='reviewer'&&current.phase==='controller_review'?workflowText(ko,'검수 단계','Review phase'):workflowPhaseLabel(current.phase_reported_type||current.phase,ko))+'</strong>'+(current.phase_status?'<span>'+esc(workflowPhaseStatus(current.phase_status,ko)+(current.phase_reported_at?' · '+workflowMarkerTime(current.phase_reported_at,ko):''))+'</span>':'')+(!completed?'<span>'+esc(actor)+'</span>':'')+'<span>'+esc(workflowRoundLabel(current.round,ko))+'</span><span>'+esc(workflowText(ko,'전체 ','Total ')+elapsed)+'</span></div>'+(!completed?'<p class="workflow-next">'+esc(workflowText(ko,'다음: ','Next: ')+workflowActionLabel(current.next_action,ko))+'</p>':'')+'<p class="workflow-quality" data-measurement-status="'+esc(status)+'"><span>'+esc(observation)+'</span><span>'+esc(workflowText(ko,'활동 미측정 ','Unmeasured activity ')+unknown)+'</span></p></div>'+workflowReportedWaitSummary(current,ko)+(reopened?'<p class="workflow-reopened">'+esc(workflowText(ko,'이전 완료 후 재개 · ','Resumed after completion · ')+activityEventTime(completionHistory.at(-1),ko))+'</p>':'')+(sourceIssue?'<p class="workflow-source-warning" role="status">'+esc(workflowText(ko,'갱신 실패 · 마지막 확인 결과를 표시합니다. 새로고침으로 재시도하세요.','Refresh failed · last verified result retained. Refresh to retry.'))+'</p>':stale?'<p class="workflow-source-note">'+esc(workflowText(ko,trust==='pending'?'원천 확인 전 · 확인 가능한 기록 기준':'원천이 오래됐습니다 · 마지막 확인 결과',trust==='pending'?'Source pending · available records':'Stale source · last verified result'))+'</p>':'');
   const controls='<div class="workflow-controls"><div class="workflow-zoom-buttons" role="group" aria-label="'+esc(workflowText(ko,'시간축 확대','Timeline zoom'))+'"><span class="workflow-zoom-label">'+esc(workflowText(ko,'시간축 확대','Timeline zoom'))+'</span><button id="workflowZoomOut" type="button" aria-label="'+esc(workflowText(ko,'시간축 축소','Zoom out'))+'" title="'+esc(workflowText(ko,'축소 (−)','Zoom out (−)'))+'">−</button><button id="workflowZoomIn" type="button" aria-label="'+esc(workflowText(ko,'시간축 확대','Zoom in'))+'" title="'+esc(workflowText(ko,'확대 (+)','Zoom in (+)'))+'">+</button><button id="workflowFit" type="button" title="'+esc(workflowText(ko,'전체 기간 보기 (Home)','Fit full period (Home)'))+'">'+esc(workflowText(ko,'전체 보기','Fit all'))+'</button></div><label class="workflow-round-filter"><span class="sr-only">'+esc(workflowText(ko,'업무 회차','Work round'))+'</span><select id="activityDetailRound"><option value="all"'+(selected==='all'?' selected':'')+'>'+esc(workflowText(ko,'모든 회차','All rounds'))+'</option>'+roundValues.map(n=>'<option value="'+n+'"'+(selected===String(n)?' selected':'')+'>'+esc(workflowRoundLabel(n,ko))+'</option>').join('')+(rows.some(r=>workflowRowRounds(r).some(n=>n==null))?'<option value="unknown"'+(selected==='unknown'?' selected':'')+'>'+esc(workflowRoundLabel(null,ko))+'</option>':'')+'</select></label><button type="button" id="activityDetailRefresh">'+esc(workflowText(ko,'새로고침','Refresh'))+'</button></div>';
   const timeline=validAxis?'<div id="workflowTimelineViewport" class="workflow-timeline-scroll" tabindex="0" aria-label="'+esc(workflowText(ko,'작업 시간축. 가로 드래그로 이동, Ctrl 휠이나 두 손가락으로 확대·축소, Shift 드래그로 구간 확대. 더블클릭 또는 +와 −로 확대 축소, 화살표로 이동, Home으로 전체 보기.','Workflow timeline. Drag to pan, Ctrl-wheel or pinch to zoom, Shift-drag to zoom a range. Double-click or +/− to zoom, arrows to pan, Home to fit.'))+'"><div class="workflow-timeline-canvas" data-axis-start="'+esc(axis.start)+'" data-axis-end="'+esc(axis.end)+'" data-view-start="'+view.start+'" data-view-end="'+view.end+'">'+workflowPlotHTML(wf,prefs,ko)+'</div><div class="workflow-edge-fade workflow-edge-left" data-workflow-fade="left" aria-hidden="true"'+(!edges.left?' hidden':'')+'></div><div class="workflow-edge-fade workflow-edge-right" data-workflow-fade="right" aria-hidden="true"'+(!edges.right?' hidden':'')+'></div></div><div class="workflow-chart-footer"><div class="workflow-pan-row">'+workflowPanButton('left',ko,!edges.left)+'<span class="workflow-navigation-help"><span class="workflow-pointer-help">'+esc(workflowText(ko,'드래그로 이동 · Ctrl+휠로 확대 · Shift+드래그로 구간 확대','Drag to pan · Shift-drag to zoom a range'))+'</span><span class="workflow-touch-help">'+esc(workflowText(ko,'탭하여 구간 선택 · 가로로 밀어 이동 · 두 손가락으로 확대·축소','Tap to select · swipe to pan · pinch to zoom'))+'</span></span>'+workflowPanButton('right',ko,!edges.right)+'</div><output id="workflowVisibleRange" class="workflow-visible-range" aria-label="'+esc(workflowText(ko,'보이는 시간 범위','Visible time range'))+'">'+esc(view?workflowVisibleRange(view,ko,axis):'—')+'</output></div>':'<p class="workflow-empty">'+esc(workflowText(ko,'시작·종료 경계를 확인할 수 없어 시간축을 그리지 않았습니다.','Time axis unavailable without verified bounds.'))+'</p>';
   const roundDetail='<p class="workflow-round-explanation">'+esc(workflowText(ko,'최초 작업과 보완차수는 같은 업무의 검토·수정 과정입니다. 재개나 새 업무를 뜻하지 않습니다.','Initial work and correction rounds describe review and corrections within this task, not resumed sessions or new scope.'))+'</p><details class="workflow-disclosure" id="workflowRoundDetails"><summary>'+esc(workflowText(ko,'회차와 검토·수정 관계','Rounds, reviews and corrections'))+' <span>'+rounds.length+'</span></summary><ol class="workflow-round-list">'+rounds.map(r=>'<li><strong>'+esc(workflowRoundLabel(r.number,ko))+'</strong><span>'+esc(activityEventTime(r.started_at,ko))+'</span>'+(r.reason?'<p>'+esc(r.reason)+'</p>':'<p>'+esc(workflowText(ko,'등록 또는 실제 활동 보고에 연결된 최초 작업입니다.','Initial work linked to registration or a real activity report.'))+'</p>')+(r.verification_results?.length?'<small>'+esc(workflowText(ko,'검증 결과: ','Verification: ')+r.verification_results.map(v=>workflowOutcome(v,ko)||v).join(' · '))+'</small>':'')+'<details><summary>'+esc(workflowText(ko,'연결 근거','Linked evidence'))+'</summary><pre>'+esc(JSON.stringify({basis:r.basis,previous_round:r.previous_round,handoff:r.handoff_id,assignment_ids:r.assignment_ids,attempt_ids:r.attempt_ids,handoff_ids:r.handoff_ids,commits:r.commits},null,2))+'</pre></details></li>').join('')+'</ol></details>';

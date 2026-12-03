@@ -840,6 +840,9 @@ func run(args []string) int {
 			if len(positional)>6 { event.EvidenceRef=positional[6] }
 			if len(positional)>7 { event.AssignmentID=positional[7] }
 			if len(positional)>8 { event.AttemptID=positional[8] }
+			if event.Kind=="assigned" && event.Actor=="/root/controller" && (event.AssignmentID=="" || event.AttemptID=="") {
+				fmt.Fprintln(os.Stderr,"Assignment provenance: pass the recipient assignment ID followed by the Controller's exact observed attempt ID. A legacy record without both may remain unlinked.")
+			}
 			if event.Kind=="completed" {
 				if mutationErr:=verifyStaffControllerWrite(root,event.TaskID,"closure",event.Actor,event.AttemptID,time.Now()); mutationErr!=nil { fmt.Fprintln(os.Stderr,mutationErr); return 1 }
 			}
