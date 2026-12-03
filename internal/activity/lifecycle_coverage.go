@@ -14,6 +14,7 @@ type LifecycleFact struct {
     TaskID string `json:"task_id"`
     Kind string `json:"kind"`
     OccurredAt time.Time `json:"occurred_at"`
+    RecordedAt time.Time `json:"-"`
     EvidenceSource string `json:"evidence_source,omitempty"`
     Actor string `json:"actor,omitempty"`
     AssignmentID string `json:"assignment_id,omitempty"`

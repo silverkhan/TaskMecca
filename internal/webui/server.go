@@ -1747,7 +1747,7 @@ func handler(project, root, version, instanceID, controlToken string, restartCh 
 		w.Header().Set("Cache-Control", "no-store")
 		readMS := time.Since(readStarted).Seconds() * 1000
 		summaryStarted := time.Now()
-		lifeEvidence, lifeErr := loadActivityLifecycle(project)
+		lifeEvidence, lifeErr := loadActivityLifecycle(project, time.Now().UTC())
 		if lifeErr != nil {
 			writeJSON(w, map[string]any{"error": lifeErr.Error()}, http.StatusInternalServerError)
 			return
@@ -1777,6 +1777,7 @@ func handler(project, root, version, instanceID, controlToken string, restartCh 
 			return
 		}
 		readStarted := time.Now()
+		now := readStarted.UTC()
 		rows, err := (activity.Ledger{Project: project}).ListCached(taskID)
 		if err != nil {
 			writeJSON(w, map[string]any{"error": err.Error()}, http.StatusInternalServerError)
@@ -1785,16 +1786,16 @@ func handler(project, root, version, instanceID, controlToken string, restartCh 
 		w.Header().Set("Cache-Control", "no-store")
 		readMS := time.Since(readStarted).Seconds() * 1000
 		summaryStarted := time.Now()
-		lifecycle, findings, lifeErr := readActivityLifecycle(project, taskID)
+		lifecycle, findings, lifeErr := readActivityLifecycleAt(project, taskID, now)
 		if lifeErr != nil {
 			writeJSON(w, map[string]any{"error": lifeErr.Error()}, http.StatusInternalServerError)
 			return
 		}
-		report := activityReadPayload(project, taskID, rows, lifecycle, findings)
+		report := activityReadPayload(project, taskID, rows, lifecycle, findings, now)
 		// Runtime evidence scans are opt-in; normal Activity reads retain their
 		// lightweight ledger-only path. A failure never replaces valid data.
 		if r.URL.Query().Get("runtime_diagnostic") == "1" {
-			diagnostic, diagnosticErr := readActivityRuntimeDiagnostic(project, taskID, rows)
+			diagnostic, diagnosticErr := readActivityRuntimeDiagnostic(project, taskID, workflowActivityAt(rows, now), now)
 			if diagnosticErr != nil {
 				report["runtime_diagnostic_error"] = diagnosticErr.Error()
 			} else {

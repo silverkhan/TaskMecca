@@ -713,6 +713,16 @@ func (a *accumulator) finish(limit int, now time.Time) (Attempt, []LedgerFinding
 }
 
 func BuildLedger(project string, recentLimit int, now time.Time) (Ledger, error) {
+	return buildLedger(project, recentLimit, now, false)
+}
+
+// BuildLedgerAsOf folds only observations already recorded at the cutoff.
+// A later binding, state, or correction cannot overwrite earlier evidence.
+func BuildLedgerAsOf(project string, recentLimit int, now time.Time) (Ledger, error) {
+	return buildLedger(project, recentLimit, now, true)
+}
+
+func buildLedger(project string, recentLimit int, now time.Time, asOf bool) (Ledger, error) {
 	out := Ledger{Version: 1, GeneratedAt: now.UTC().Format(time.RFC3339Nano), JournalPath: ExecutionRootPath(project), Attempts: []Attempt{}, Findings: []LedgerFinding{}}
 	files, err := executionEventFiles(project)
 	if err != nil {
@@ -723,11 +733,21 @@ func BuildLedger(project string, recentLimit int, now time.Time) (Ledger, error)
 	// Each request still recomputes time-dependent state from the current clock.
 	stamps, stampsOK := executionFileFingerprints(files)
 	accs, parsedFindings, cached := cachedExecutionAccumulators(project, stamps, stampsOK)
+	if asOf && cached {
+		for _, accumulator := range accs {
+			at, err := time.Parse(time.RFC3339Nano, accumulator.attempt.LastObservedAt)
+			if err != nil || at.After(now) {
+				cached = false
+				break
+			}
+		}
+	}
 	if cached {
 		out.Findings = append(out.Findings, parsedFindings...)
 	} else {
 		accs = map[string]*accumulator{}
 		seen := map[string]bool{}
+		completeFold := true
 		for _, path := range files {
 			file, openErr := os.Open(path)
 			if openErr != nil {
@@ -753,6 +773,13 @@ func BuildLedger(project string, recentLimit int, now time.Time) (Ledger, error)
 						Message:  fmt.Sprintf("%s line %d is invalid JSON: %v", filepath.Base(path), line, err),
 					})
 					continue
+				}
+				if asOf {
+					at, err := time.Parse(time.RFC3339Nano, e.ObservedAt)
+					if err != nil || at.After(now) {
+						completeFold = false
+						continue
+					}
 				}
 				if e.EventID == "" {
 					e.EventID = eventIDFor(e)
@@ -783,7 +810,7 @@ func BuildLedger(project string, recentLimit int, now time.Time) (Ledger, error)
 
 		// A concurrent hook may append or rotate a journal while it is read.
 		// Never cache such a partial fold; the next request will read it afresh.
-		if stampsOK {
+		if stampsOK && completeFold {
 			freshFiles, listErr := executionEventFiles(project)
 			freshStamps, freshOK := executionFileFingerprints(freshFiles)
 			if listErr == nil && freshOK && sameExecutionFileFingerprints(stamps, freshStamps) {

@@ -13,7 +13,7 @@ import (
 // reviewers. The formal gate and this display apply the same role and scope
 // checks. Unrelated tasks are only inspected for a reused reviewer native.
 func workflowReviewIndependence(ctx stdcontext.Context, project, task string, links []rolepolicy.WorkflowReviewLink, local []runtimeobs.Attempt, taskEvents []activity.Event, now time.Time) func(rolepolicy.WorkflowReviewLink, runtimeobs.Attempt) (bool, bool) {
-	ledger, err := runtimeobs.BuildLedger(project, 0, now)
+	ledger, err := runtimeobs.BuildLedgerAsOf(project, 0, now)
 	if err == nil {
 		for _, f := range ledger.Findings {
 			if f.Code == "invalid_event_line" {
@@ -107,7 +107,7 @@ func workflowReviewIndependence(ctx stdcontext.Context, project, task string, li
 func workflowImplementationEvents(events []activity.Event, now time.Time, tasks map[string]bool) []runtimeobs.ImplementationObservation {
 	observations := make([]runtimeobs.ImplementationObservation, 0)
 	for _, e := range events {
-		if e.Type == activity.Implementation && !e.OccurredAt.After(now) && (tasks == nil || tasks[e.TaskID]) {
+		if e.Type == activity.Implementation && !e.OccurredAt.After(now) && !e.RecordedAt.After(now) && (tasks == nil || tasks[e.TaskID]) {
 			observations = append(observations, runtimeobs.ImplementationObservation{
 				TaskID: e.TaskID, Type: string(e.Type), AttemptID: e.RuntimeAttemptID, AgentID: e.AgentID, AssignmentID: e.AssignmentID})
 		}

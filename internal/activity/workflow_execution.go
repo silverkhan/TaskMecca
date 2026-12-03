@@ -14,7 +14,7 @@ import (
 // never scans provider sessions, repairs bindings, appends events or takes a
 // monitor lock. A missing/stale Control Tower snapshot cannot hide terminal evidence.
 func ReadWorkflowExecutions(project, task string, now time.Time) ([]runtimeobs.Attempt, error) {
-	ledger, err := runtimeobs.BuildLedger(project, 0, now)
+	ledger, err := runtimeobs.BuildLedgerAsOf(project, 0, now)
 	if err != nil {
 		return nil, err
 	}

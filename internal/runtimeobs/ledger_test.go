@@ -412,3 +412,40 @@ func TestRepeatedDispatchBindingIsIdempotent(t *testing.T) {
 		t.Fatalf("retry changed binding: first=%+v repeated=%+v", first, repeated)
 	}
 }
+
+func TestLedgerAsOfPreservesEarlierBindingAndState(t *testing.T) {
+	project := t.TempDir()
+	base := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	for _, event := range []ExecutionEvent{
+		{EventKind: "state", ObservedAt: base.Format(time.RFC3339Nano), AttemptID: "run", SessionID: "native",
+			RuntimeAgentID: "native", Provider: "codex", State: StateRunning, EvidenceSource: EvidenceHook, ObservationQuality: QualityObserved},
+		{EventKind: "binding", ObservedAt: base.Add(time.Second).Format(time.RFC3339Nano), AttemptID: "run",
+			TaskID: "A-1", AgentPath: "/root/controller/worker", BindingSource: "explicit",
+			EvidenceSource: EvidenceManualBinding, ObservationQuality: QualityAuthoritative},
+		{EventKind: "state", ObservedAt: base.Add(2*time.Second).Format(time.RFC3339Nano), AttemptID: "run",
+			State: StateCompleted, Terminal: true, EvidenceSource: EvidenceHook, ObservationQuality: QualityObserved},
+	} {
+		if err := AppendExecutionEvent(project, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		at time.Duration
+		bound, terminal bool
+	}{
+		{0, false, false},
+		{2*time.Second, true, true},
+		{time.Second, true, false},
+		{0, false, false},
+		{2*time.Second, true, true},
+	} {
+		got, err := BuildLedgerAsOf(project, 0, base.Add(tc.at))
+		if err != nil || len(got.Attempts) != 1 {
+			t.Fatalf("time %s: ledger=%+v err=%v", tc.at, got, err)
+		}
+		a := got.Attempts[0]
+		if (a.BindingState == BindingBound) != tc.bound || a.Terminal != tc.terminal {
+			t.Fatalf("time %s: attempt=%+v", tc.at, a)
+		}
+	}
+}

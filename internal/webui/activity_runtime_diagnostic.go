@@ -130,11 +130,11 @@ func summarizeActivityRuntimeEvidence(taskID string, attempts []runtimeobs.Attem
     return out
 }
 
-func readActivityRuntimeDiagnostic(project,taskID string,events []activity.Event)(ActivityRuntimeDiagnostic,error){
-    ledger,err:=runtimeobs.BuildLedger(project,10,time.Now().UTC())
+func readActivityRuntimeDiagnostic(project,taskID string,events []activity.Event, now time.Time)(ActivityRuntimeDiagnostic,error){
+    ledger,err:=runtimeobs.BuildLedgerAsOf(project,10,now)
     if err!=nil{return ActivityRuntimeDiagnostic{},err}
     out:=summarizeActivityRuntimeEvidence(taskID,ledger.Attempts,events)
-    out.CheckedAt=time.Now().UTC().Format(time.RFC3339Nano)
+    out.CheckedAt=now.Format(time.RFC3339Nano)
     out.RuntimeFindings=len(ledger.Findings)
     out.HookStatuses=[]ActivityHookConfigStatus{
         activityHookConfiguration(project,"codex"),activityHookConfiguration(project,"claude"),

@@ -15,7 +15,7 @@ const workflowVerdictCommitRef = "(?:`" + workflowVerdictSHA + "`|" + workflowVe
 
 var (
 	workflowVerdictLabel              = regexp.MustCompile("(?i)^(" + workflowVerdictEmphasis + "?)(" + workflowVerdictLabelName + ")(" + workflowVerdictEmphasis + "?)\\s*" + workflowVerdictSeparator + "(" + workflowVerdictEmphasis + "?)")
-	workflowVerdictLabelOnly          = regexp.MustCompile("(?i)^" + workflowVerdictLabelToken + "\\s*[:：]?$")
+	workflowVerdictLabelOnly          = regexp.MustCompile("(?i)^(" + workflowVerdictEmphasis + "?)" + workflowVerdictLabelName + "(" + workflowVerdictEmphasis + "?)\\s*[:：]?(" + workflowVerdictEmphasis + "?)$")
 	workflowVerdictValueLine          = regexp.MustCompile("^(" + workflowVerdictValue + ")(?:[.]|입니다[.]?)?$")
 	workflowVerdictDecoratedValue     = regexp.MustCompile("^(" + workflowVerdictEmphasis + ")(" + workflowVerdictValue + ")(" + workflowVerdictEmphasis + ")((?:[.]|입니다[.]?)?)$")
 	workflowVerdictReviewTitle        = regexp.MustCompile("^#[#]{0,5} [A-Z]+-[0-9]+ (?:[[:alpha:] ]*(?:review|Review)|[가-힣 ]*검수) [—–] (.+)$")
@@ -28,8 +28,12 @@ var (
 	workflowVerdictContextToken = regexp.MustCompile(`\b` + workflowVerdictValue + `\b`)
 	workflowVerdictBold         = regexp.MustCompile("^\\*\\*(?:(?i:(?:review |final )?verdict)(?: [—–])? |(?:[A-Z]+-[0-9]+ )?(?:독립 )?(?:검수 )?(?:판정|결과)(?:은|는) )(" +
 		workflowVerdictValue + "|`" + workflowVerdictValue + "`)(?:입니다)?[.]?\\*\\*(?: .*)?$")
-	workflowVerdictWithContext = regexp.MustCompile("^(" + workflowVerdictValue + ")[.] (.*)$")
-	workflowVerdictControl     = regexp.MustCompile(`(?i)(?:^|[.!?;]\s+)(?:` + workflowVerdictLabelToken + `\s*` + workflowVerdictSeparator + `|(?:I |we )(?:withdraw|retract|revoke)\b|(?:the )?(?:previous |prior )?(?:verdict|acceptance|approval) (?:is |was )?(?:withdrawn|retracted|revoked|pending|superseded)\b|(?:판정|수용|승인)(?:을|를|은|는)? (?:철회|보류))`)
+	workflowVerdictWithContext      = regexp.MustCompile("^(" + workflowVerdictValue + ")[.] (.*)$")
+	workflowVerdictWithdrawal       = `(?:I |we )?(?:withdraw|retract|revoke)\b|(?:(?:the |my |our )?(?:previous |prior )?(?:verdict|acceptance|approval)) (?:is |was )?(?:withdrawn|retracted|revoked|pending|superseded)\b|(?:판정|수용|승인)(?:을|를|은|는)? (?:철회|보류)`
+	workflowVerdictControl          = regexp.MustCompile(`(?i)(?:^|[.!?;]\s+)(?:` + workflowVerdictLabelToken + `\s*` + workflowVerdictSeparator + `|(?:` + workflowVerdictEmphasis + `)?(?:` + workflowVerdictWithdrawal + `))`)
+	workflowVerdictWithdrawn        = regexp.MustCompile(`(?i)^(?:` + workflowVerdictWithdrawal + `)`)
+	workflowVerdictInlineWithdrawal = regexp.MustCompile(`(?i)[.!?;]\s+(?:` + workflowVerdictWithdrawal + `)`)
+	workflowVerdictDecoration       = regexp.MustCompile(workflowVerdictEmphasis)
 
 	workflowVerdictTarget = regexp.MustCompile("(?i)(?:^|[.!?;]\\s+|\\bfor )(?:target|reviewed(?: product)?(?: source)? commit|exact reviewed product commit|exact commit|fixed product/source commit)[ :]+(`?" + workflowVerdictSHA + "`?)(?:\\b|`)")
 	workflowVerdictBullet = regexp.MustCompile(`^(?:#{1,6}|[-+*]|[0-9]+[.)])\s+`)
@@ -52,7 +56,18 @@ func WorkflowVerdictAgreement(publication, expected string) (found, agrees bool)
 		if strings.HasPrefix(line, ReviewMarker) {
 			continue
 		}
-		if heading := workflowVerdictBullet.ReplaceAllString(line, ""); workflowVerdictLabelOnly.MatchString(heading) {
+		plain := workflowVerdictBullet.ReplaceAllString(line, "")
+		// Withdrawal evidence is semantic. Markdown can decorate any
+		// part of the sentence, including the verb itself. Ignore that
+		// decoration for disqualification, never to establish acceptance.
+		control := workflowVerdictDecoration.ReplaceAllString(plain, "")
+		if workflowVerdictWithdrawn.MatchString(control) || workflowVerdictInlineWithdrawal.MatchString(control) {
+			return true, false
+		}
+		if label := workflowVerdictLabelOnly.FindStringSubmatch(plain); label != nil {
+			if (label[2] != "" && label[3] != "") || label[1] != label[2]+label[3] {
+				return true, false
+			}
 			for i+1 < len(lines) && strings.TrimSpace(lines[i+1]) == "" {
 				i++
 			}
@@ -69,7 +84,11 @@ func WorkflowVerdictAgreement(publication, expected string) (found, agrees bool)
 				sentence = workflowVerdictBullet.ReplaceAllString(sentence, "")
 				value, declaration = workflowVerdictLine(sentence)
 			}
-			if !declaration && !workflowVerdictControl.MatchString(sentence) {
+			control := workflowVerdictDecoration.ReplaceAllString(sentence, "")
+			if workflowVerdictWithdrawn.MatchString(control) {
+				return true, false
+			}
+			if !declaration && !workflowVerdictControl.MatchString(control) {
 				continue
 			}
 			if value != expected {

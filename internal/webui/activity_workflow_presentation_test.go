@@ -296,7 +296,7 @@ func TestA99ActualAssignedWorkerPurposeSourceAndCurrentProjection(t *testing.T) 
 		t.Fatal("source Activity absent from actual workflow API")
 	}
 	w := activity.Workflow{TaskID: "A-1", Current: activity.WorkflowCurrent{Phase: "implementation", NextAction: "implement_and_verify"}, Snapshot: map[string]any{}, Rows: []activity.WorkflowRow{}}
-	projected := attachReviewerPresentation(project, "A-1", w)
+	projected := attachReviewerPresentation(project, "A-1", w, time.Now().UTC())
 	if projected.Current.Phase != "independent_review" || projected.Current.NextAction != "await_independent_review" {
 		t.Fatal("review regressed into implementation", projected.Current)
 	}
@@ -315,7 +315,7 @@ func TestA102ClaimHistoryReadFailsClosed(t *testing.T) {
 			if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
 				t.Fatal(e)
 			}
-			raw := []byte("{\"handoff_id\":\"unit\",\"record_kind\":\"prepared\"}\n")
+			raw := []byte("{\"handoff_id\":\"unit\",\"record_kind\":\"prepared\",\"observed_at\":\"2026-01-01T00:00:00Z\"}\n")
 			if mode == "malformed" {
 				raw = append(raw, []byte("{broken\n")...)
 			}
@@ -338,7 +338,7 @@ func TestA102ClaimHistoryReadFailsClosed(t *testing.T) {
 					}
 				}
 			}
-			got := readWorkflowClaimRecords(p)
+			got := readWorkflowClaimRecords(p, time.Now().UTC())
 			if (mode == "valid") != (len(got) == 1) {
 				t.Fatalf("%s: %+v", mode, got)
 			}

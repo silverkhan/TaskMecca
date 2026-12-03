@@ -16,16 +16,32 @@ func JournalPath(project string) string {
 	return filepath.Join(project, "_task_mecca", ".runtime", "handoffs", "events.jsonl")
 }
 func BuildLedger(project string, now time.Time) (Ledger, error) {
+	return buildLedger(project, now, false)
+}
+
+// BuildLedgerAsOf replays handoff transitions only through the cutoff.
+// The next excluded timestamp lets a caller bound cache reuse.
+func BuildLedgerAsOf(project string, now time.Time) (Ledger, time.Time, error) {
+	return buildLedgerBefore(project, now, true)
+}
+
+func buildLedger(project string, now time.Time, asOf bool) (Ledger, error) {
+	ledger, _, err := buildLedgerBefore(project, now, asOf)
+	return ledger, err
+}
+
+func buildLedgerBefore(project string, now time.Time, asOf bool) (Ledger, time.Time, error) {
+	var next time.Time
 	out := Ledger{
 		Version: 1, GeneratedAt: now.UTC().Format(time.RFC3339Nano),
 		JournalPath: JournalPath(project), Handoffs: map[string]Handoff{}, Findings: []Finding{},
 	}
 	f, err := os.Open(out.JournalPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return out, nil
+		return out, next, nil
 	}
 	if err != nil {
-		return out, err
+		return out, next, err
 	}
 	defer f.Close()
 
@@ -45,6 +61,19 @@ func BuildLedger(project string, now time.Time) (Ledger, error) {
 				Message: fmt.Sprintf("handoff journal line %d is invalid JSON: %v", line, err),
 			})
 			continue
+		}
+		if asOf {
+			at, err := time.Parse(time.RFC3339Nano, record.ObservedAt)
+			if err != nil {
+				out.Findings = append(out.Findings, Finding{Severity: "warning", Code: "invalid_record_time", HandoffID: record.HandoffID, Message: "handoff record has no parseable observation time"})
+				continue
+			}
+			if at.After(now) {
+				if next.IsZero() || at.Before(next) {
+					next = at
+				}
+				continue
+			}
 		}
 		if strings.TrimSpace(record.HandoffID) == "" {
 			out.Findings = append(out.Findings, Finding{
@@ -147,7 +176,7 @@ func BuildLedger(project string, now time.Time) (Ledger, error) {
 		out.Handoffs[record.HandoffID] = row
 	}
 	if err := scanner.Err(); err != nil {
-		return out, err
+		return out, next, err
 	}
 	for id, row := range out.Handoffs {
 		row.DeliveryStatus = "not_confirmed"
@@ -163,5 +192,5 @@ func BuildLedger(project string, now time.Time) (Ledger, error) {
 		}
 		return out.Findings[i].Code < out.Findings[j].Code
 	})
-	return out, nil
+	return out, next, nil
 }

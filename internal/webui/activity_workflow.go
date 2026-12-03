@@ -31,10 +31,54 @@ import (
 // This exact payload constructor is shared by the ordinary product Activity
 // endpoint and the source-proven isolated read-only endpoint. Neither route
 // invents a fixture workflow or substitutes a custom timeline renderer.
-func activityReadPayload(project, task string, events []activity.Event, facts []activity.LifecycleFact, findings int) map[string]any {
+func activityReadPayload(project, task string, events []activity.Event, facts []activity.LifecycleFact, findings int, now time.Time) map[string]any {
 	boundaries, boundaryErr := runtimeobs.ReadOperationBoundaries(project)
+	events = workflowActivityAt(events, now)
+	boundaries = workflowBoundariesAt(boundaries, now)
 	summary := activity.SummarizeWithOperationSources(task, events, boundaries)
-	return map[string]any{"task_id": task, "events": events, "summary": summary, "test_report": activity.SummarizeTests(summary.Segments), "review_report": activity.SummarizeReviews(events, summary.Segments), "lifecycle_coverage": activity.SummarizeLifecycle(task, facts, summary.Segments), "lifecycle_findings": findings, "workflow": readActivityWorkflowFrom(project, task, events, summary, facts, boundaries, boundaryErr)}
+	return map[string]any{"task_id": task, "events": events, "summary": summary, "test_report": activity.SummarizeTests(summary.Segments), "review_report": activity.SummarizeReviews(events, summary.Segments), "lifecycle_coverage": activity.SummarizeLifecycle(task, facts, summary.Segments), "lifecycle_findings": findings, "workflow": readActivityWorkflowFrom(project, task, events, summary, facts, boundaries, boundaryErr, now)}
+}
+
+func workflowActivityAt(events []activity.Event, now time.Time) []activity.Event {
+	out := make([]activity.Event, 0, len(events))
+	for _, e := range events {
+		if !e.OccurredAt.After(now) && !e.RecordedAt.After(now) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func workflowBoundariesAt(boundaries []runtimeobs.OperationBoundary, now time.Time) []runtimeobs.OperationBoundary {
+	var out []runtimeobs.OperationBoundary
+	for _, b := range boundaries {
+		if !b.ObservedAt.After(now) && (b.SourceAt == nil || !b.SourceAt.After(now)) {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func workflowAssignmentsAt(assignments []runtimeobs.Assignment, now time.Time) []runtimeobs.Assignment {
+	var out []runtimeobs.Assignment
+	for _, a := range assignments {
+		if at, err := time.Parse(time.RFC3339Nano, a.AssignedAt); err == nil && !at.After(now) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func workflowControlAt(control map[string]any, now time.Time) map[string]any {
+	snapshot, _ := control["snapshot"].(map[string]any)
+	computed, _ := snapshot["computed_at"].(string)
+	validated, _ := snapshot["validated_at"].(string)
+	at, err := time.Parse(time.RFC3339Nano, computed)
+	checked, _ := time.Parse(time.RFC3339Nano, validated)
+	if err == nil && !at.After(now) && !checked.After(now) {
+		return control
+	}
+	return map[string]any{"snapshot": map[string]any{"trust": "pending"}}
 }
 
 func collectionReadRequest(project, backlogPath string, r *http.Request) bool {
@@ -128,6 +172,7 @@ func collectionReadHandler(project, root, version string) (http.Handler, error) 
 		w.Header().Set("X-Task-Mecca-Collection", "isolated-readonly")
 		switch r.URL.Path {
 		case "/api/activity":
+			now := time.Now().UTC()
 			task := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("task")))
 			if task == "" {
 				write(w, map[string]any{"error": "task query required"}, http.StatusBadRequest)
@@ -138,12 +183,12 @@ func collectionReadHandler(project, root, version string) (http.Handler, error) 
 				write(w, map[string]any{"error": err.Error()}, 500)
 				return
 			}
-			facts, findings, err := readActivityLifecycle(project, task)
+			facts, findings, err := readActivityLifecycleAt(project, task, now)
 			if err != nil {
 				write(w, map[string]any{"error": err.Error()}, 500)
 				return
 			}
-			write(w, activityReadPayload(project, task, events, facts, findings), 200)
+			write(w, activityReadPayload(project, task, events, facts, findings, now), 200)
 		case "/api/backlog/tasks":
 			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 			size, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
@@ -215,15 +260,16 @@ var workflowResponseCache = struct {
 }{items: map[string]workflowResponseEntry{}}
 
 type workflowHandoffCacheEntry struct {
-	assignments []runtimeobs.Assignment
-	at          time.Time
-	checkedAt   time.Time
-	ledger      handoffjournal.Ledger
-	records     []handoffjournal.Record
-	err         error
+	assignments  []runtimeobs.Assignment
+	at           time.Time
+	checkedAt    time.Time
+	nextRecordAt time.Time
+	ledger       handoffjournal.Ledger
+	records      []handoffjournal.Record
+	err          error
 }
 
-func readWorkflowClaimRecords(project string) []handoffjournal.Record {
+func readWorkflowClaimRecords(project string, now time.Time) []handoffjournal.Record {
 	path := handoffjournal.JournalPath(project)
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 32<<20 {
@@ -249,7 +295,9 @@ func readWorkflowClaimRecords(project string) []handoffjournal.Record {
 		if json.Unmarshal(scanner.Bytes(), &row) != nil || row.HandoffID == "" {
 			return nil
 		}
-		records = append(records, row)
+		if at, err := time.Parse(time.RFC3339Nano, row.ObservedAt); err == nil && !at.After(now) {
+			records = append(records, row)
+		}
 	}
 	if scanner.Err() != nil {
 		return nil
@@ -284,7 +332,8 @@ func (entry workflowResponseEntry) eligibleAt(now time.Time) bool {
 }
 
 func (entry workflowHandoffCacheEntry) eligibleAt(now time.Time) bool {
-	return !entry.at.IsZero() && !entry.at.After(now) && !entry.checkedAt.After(now)
+	return !entry.at.IsZero() && !entry.at.After(now) && !entry.checkedAt.After(now) &&
+		(entry.nextRecordAt.IsZero() || now.Before(entry.nextRecordAt))
 }
 
 func loadWorkflowHandoffs(project string, now time.Time) workflowHandoffCacheEntry {
@@ -308,16 +357,17 @@ func loadWorkflowHandoffs(project string, now time.Time) workflowHandoffCacheEnt
 		break
 	}
 
-	ledger, err := handoffjournal.BuildLedger(project, now)
+	ledger, nextRecordAt, err := handoffjournal.BuildLedgerAsOf(project, now)
 	assignments, assignmentErr := runtimeobs.ListAssignments(project)
 	if assignmentErr != nil {
 		assignments = nil
 	}
-	next := workflowHandoffCacheEntry{at: now, checkedAt: now, ledger: ledger, records: readWorkflowClaimRecords(project), assignments: assignments, err: err}
+	next := workflowHandoffCacheEntry{at: now, checkedAt: now, nextRecordAt: nextRecordAt, ledger: ledger, records: readWorkflowClaimRecords(project, now), assignments: assignments, err: err}
 	if err != nil && cached.eligibleAt(now) {
 		next.ledger = cached.ledger
 		next.records = cached.records
 		next.at = cached.at
+		next.nextRecordAt = cached.nextRecordAt
 	}
 	workflowHandoffCache.Lock()
 	if latest, exists := workflowHandoffCache.projects[project]; !exists || !now.Before(latest.checkedAt) {
@@ -433,14 +483,23 @@ func readWorkflowExecutionProof(project, task string, observations []runtimeobs.
 }
 
 func readActivityWorkflow(project, task string, events []activity.Event, _ activity.Summary, facts []activity.LifecycleFact) activity.Workflow {
+	now := time.Now().UTC()
 	boundaries, err := runtimeobs.ReadOperationBoundaries(project)
-	return readActivityWorkflowFrom(project, task, events, activity.SummarizeWithOperationSources(task, events, boundaries), facts, boundaries, err)
+	boundaries = workflowBoundariesAt(boundaries, now)
+	events = workflowActivityAt(events, now)
+	eligible := make([]activity.LifecycleFact, 0, len(facts))
+	for _, f := range facts {
+		if !f.OccurredAt.After(now) && !f.RecordedAt.After(now) {
+			eligible = append(eligible, f)
+		}
+	}
+	return readActivityWorkflowFrom(project, task, events, activity.SummarizeWithOperationSources(task, events, boundaries), eligible, boundaries, err, now)
 }
 
-func readActivityWorkflowFrom(project, task string, events []activity.Event, summary activity.Summary, facts []activity.LifecycleFact, boundaries []runtimeobs.OperationBoundary, boundaryErr error) activity.Workflow {
-	now := time.Now().UTC()
+func readActivityWorkflowFrom(project, task string, events []activity.Event, summary activity.Summary, facts []activity.LifecycleFact, boundaries []runtimeobs.OperationBoundary, boundaryErr error, now time.Time) activity.Workflow {
 	cached := loadWorkflowHandoffs(project, now)
 	control, _ := backlog.ReadLifecycleProjection(project, "", task)
+	control = workflowControlAt(control, now)
 	// Read the exact task's persisted policy. No role/name inference and no
 	// permission or current Activity association is changed by this display input.
 	operationalNative, taskMarkdown := "", ""
@@ -474,7 +533,7 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	}
 	snapshot, _ := control["snapshot"].(map[string]any)
 	revision := fmt.Sprintf("%d:%s|%d:%s|%s|%v|%v|%v", len(events), lastEvent, len(facts), lastFact, cached.checkedAt.Format(time.RFC3339Nano), snapshot["version"], snapshot["trust"], snapshot["source_revision"]) + "|" + string(observationRevision) + fmt.Sprint(observationErr) + fmt.Sprintf("|participation:%d|%s", len(summary.Participation), operationalNative)
-	input := activity.WorkflowInput{ExecutionObservations: observations, TaskID: task, Events: events, Summary: summary, Facts: facts, Handoffs: cached.ledger.Handoffs, Assignments: cached.assignments, Control: control, Now: now}
+	input := activity.WorkflowInput{ExecutionObservations: observations, TaskID: task, Events: events, Summary: summary, Facts: facts, Handoffs: cached.ledger.Handoffs, Assignments: workflowAssignmentsAt(cached.assignments, now), Control: control, Now: now}
 	input.HandoffRecords = cached.records
 	input.OperationalControllerNative = operationalNative
 	workflowResponseCache.Lock()
@@ -482,7 +541,7 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	workflowResponseCache.Unlock()
 	if found && prior.revision == revision && prior.eligibleAt(now) {
 		input.ExecutionObservations = prior.executions
-		return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(project, task, prior.value, input, boundaries, boundaryErr))
+		return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(project, task, prior.value, input, boundaries, boundaryErr), now)
 	}
 	hostProject := project
 	if canonical := os.Getenv("TASK_MECCA_COLLECTION_SOURCE_PROJECT"); canonical != "" {
@@ -537,15 +596,15 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 		workflowResponseCache.items[key] = workflowResponseEntry{at: now, revision: revision, value: out, executions: input.ExecutionObservations, contract: contractscope.Fingerprint(taskMarkdown), reviewChecks: reviewChecks}
 	}
 	workflowResponseCache.Unlock()
-	return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(project, task, out, input, boundaries, boundaryErr))
+	return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(project, task, out, input, boundaries, boundaryErr), now)
 }
 
-func attachReviewerPresentation(project, task string, w activity.Workflow) activity.Workflow {
+func attachReviewerPresentation(project, task string, w activity.Workflow, now time.Time) activity.Workflow {
 	cloned := map[string]any{}
 	for k, v := range w.Snapshot {
 		cloned[k] = v
 	}
-	presentation := readReviewerPresentation(project, task, nil)
+	presentation := readReviewerPresentationAt(project, task, nil, now)
 	cloned["reviewer_presentation"] = presentation
 	w.Snapshot = cloned
 	return activity.ApplyReviewPurpose(w, presentation)
@@ -553,12 +612,16 @@ func attachReviewerPresentation(project, task string, w activity.Workflow) activ
 
 // Persisted reads only: no provider refresh, monitor, mutation or timing edits.
 func readReviewerPresentation(project, task string, existing *runtimeobs.Ledger) activity.ReviewerPresentation {
+	return readReviewerPresentationAt(project, task, existing, time.Now().UTC())
+}
+
+func readReviewerPresentationAt(project, task string, existing *runtimeobs.Ledger, now time.Time) activity.ReviewerPresentation {
 	var ledger runtimeobs.Ledger
 	var err error
 	if existing != nil {
 		ledger = *existing
 	} else {
-		ledger, err = runtimeobs.BuildLedger(project, 0, time.Now().UTC())
+		ledger, err = runtimeobs.BuildLedgerAsOf(project, 0, now)
 	}
 	policies := map[string]*rolepolicy.Policy{}
 	verified := map[string]activity.ReviewerPresentationEntry{}
@@ -572,11 +635,11 @@ func readReviewerPresentation(project, task string, existing *runtimeobs.Ledger)
 	}
 	rows, _ := operationCanonicalRows(project)
 	assignments, assignmentErr := runtimeobs.ListAssignments(project)
+	assignments = workflowAssignmentsAt(assignments, now)
 	identities := []rolepolicy.Identity{}
 	for _, a := range ledger.Attempts {
 		identities = append(identities, rolepolicy.Identity{AttemptID: a.AttemptID, NativeID: a.SessionID, RuntimeAgentID: a.RuntimeAgentID, Provider: a.Provider, AgentPath: a.AgentPath, TaskID: a.TaskID, Bound: a.BindingState == runtimeobs.BindingBound, Observed: runtimeobs.HasObservedExecution(a)})
 	}
-	now := time.Now().UTC()
 	ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 500*time.Millisecond)
 	defer cancel()
 	var implementationIndex *runtimeobs.ImplementationHistoryIndex

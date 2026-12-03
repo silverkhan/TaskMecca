@@ -24,13 +24,22 @@ var activityLifeCache=struct{
 // not on the critical backlog-detail HTML path. Repeated panel reads within the
 // TTL avoid reopening every lifecycle event file.
 func readActivityLifecycle(project,task string)([]activity.LifecycleFact,int,error){
-    item,err:=loadActivityLifecycle(project)
-    if err!=nil{return nil,0,err}
-    return item.byTask[task],item.findings,nil
+    return readActivityLifecycleAt(project,task,time.Now().UTC())
 }
 
-func loadActivityLifecycle(project string)(activityLifecycleEvidence,error){
-    now:=time.Now().UTC()
+func readActivityLifecycleAt(project,task string, now time.Time)([]activity.LifecycleFact,int,error){
+    item,err:=loadActivityLifecycle(project,now)
+    if err!=nil{return nil,0,err}
+    var facts []activity.LifecycleFact
+    for _,fact:=range item.byTask[task]{
+        if !fact.OccurredAt.After(now)&&!fact.RecordedAt.After(now){
+            facts=append(facts,fact)
+        }
+    }
+    return facts,item.findings,nil
+}
+
+func loadActivityLifecycle(project string,now time.Time)(activityLifecycleEvidence,error){
     activityLifeCache.Lock()
     if item,ok:=activityLifeCache.projects[project];ok&&workflowCacheFresh(now,item.at,activityLifecycleTTL){
         activityLifeCache.Unlock()
@@ -43,8 +52,10 @@ func loadActivityLifecycle(project string)(activityLifecycleEvidence,error){
     for _,e:=range scan.Events{
         when,parseErr:=time.Parse(time.RFC3339Nano,e.OccurredAt)
         if parseErr!=nil{continue}
+        recorded,err:=time.Parse(time.RFC3339Nano,e.RecordedAt)
+        if e.RecordedAt!=""&&err!=nil{continue}
         byTask[e.TaskID]=append(byTask[e.TaskID],activity.LifecycleFact{
-            EventID:e.EventID,TaskID:e.TaskID,Kind:e.Kind,OccurredAt:when,EvidenceSource:e.EvidenceSource,Actor:e.Actor,AssignmentID:e.AssignmentID,AttemptID:e.AttemptID,
+            EventID:e.EventID,TaskID:e.TaskID,Kind:e.Kind,OccurredAt:when,RecordedAt:recorded,EvidenceSource:e.EvidenceSource,Actor:e.Actor,AssignmentID:e.AssignmentID,AttemptID:e.AttemptID,
         })
     }
     snapshot:=activityLifecycleEvidence{at:now,byTask:byTask,findings:len(scan.Findings)}
