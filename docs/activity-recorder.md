@@ -264,21 +264,28 @@ native 시작·완료, 수집 관측, START relay, Activity 시작·종료는 �
 ## Workflow review and revision evidence
 
 Keep an independent review report at the exact `review.report_file` declared
-by the task's Controller in `worker_metadata`. The report must live in a
-registered worktree of the same repository, separate from the implementation
-worktree. Publish a sibling JSON file with the task ID, reviewer native and
-attempt IDs, full `source_commit` (or `reviewed_source_commit`), `verdict`,
-and the Markdown hash in `report_sha256`. The Markdown should identify the
-full reviewed commit. The structured verdict supports `accepted`,
-`rejected` and `needs_changes` across report languages. New metadata can
-also include the full `review.source_commit` and `review.report_sha256`.
+by task `worker_metadata`. The official route uses the completed provider
+turn's `TASK_MECCA_REVIEW` declaration. Workflow verifies the report SHA,
+the same task and bound reviewer, the implementation native, and the frozen
+Git source hashes. Keep the report in a registered separate worktree, the
+canonical task handoff archive, or the exact task and attempt review-state
+directory. An explicit full `review.source_commit` disambiguates source.
+
+For existing typed companion reports, Workflow matches the declared Markdown
+and sibling JSON by the task, reviewer native and attempt, full source
+commit, verdict, and Markdown SHA. Historical visibility requires either
+a Controller decision that pins this report hash or the exact completed
+native turn publishing the linked report and outcome. Outcome tokens are
+`accepted`, `rejected` and `needs_changes`. Multiple records for one
+attempt count once. Separate attempts can have the same Markdown hash.
 A matching native observation and exact same-task role and report bindings
 are required. Duplicate material counts once.
 
-The review link time is when the Controller recorded the association. The
-evidence check time is when Workflow read the report. Neither supplies a
-review stop or duration. A linked implementation worktree's candidate shows
-its Git commit and commit time. Only a result for that exact commit applies
+The review link time records the Controller association. The result evidence
+time comes from verified publication or native terminal evidence and orders
+known results. The evidence check time records the read itself. Review
+duration requires verified Activity boundaries. A linked implementation
+worktree shows the latest Git commit within the task scope and its commit time. Only a result for that exact commit applies
 to it. A DB verification start or result comes from the exact Worker's
 Activity report with `scope=db_integration` and that same full Git SHA.
 A reported pass remains distinct from the Controller's final acceptance.

@@ -3,6 +3,7 @@ package webui
 import (
 	stdcontext "context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -98,5 +99,102 @@ func TestWorkflowDBVerificationMatchesCurrentRevisionAndActor(t *testing.T) {
 	start.AssignmentID = "foreign"
 	if result := check(start, other); result != nil {
 		t.Fatalf("foreign assignment linked: %+v", result)
+	}
+}
+
+func TestWorkflowReviewHistoryOrdersPublicationsAndKeepsScopedRevision(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+			"-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}, args...)...)
+		stamp := now.Add(-time.Minute).Format(time.RFC3339)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_DATE="+stamp, "GIT_COMMITTER_DATE="+stamp)
+		raw, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, raw)
+		}
+		return strings.TrimSpace(string(raw))
+	}
+	write := func(path string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(root, "init", "-q")
+	git(root, "commit", "--allow-empty", "-qm", "base")
+	impl := filepath.Join(root, "impl")
+	git(root, "worktree", "add", "-qb", "product", impl)
+	write(filepath.Join(impl, "task.go"), []byte("package fixture\n"))
+	git(impl, "add", "task.go")
+	git(impl, "commit", "-qm", "task revision")
+	revision := git(impl, "rev-parse", "HEAD")
+	write(filepath.Join(impl, "unrelated.md"), []byte("unrelated\n"))
+	git(impl, "add", "unrelated.md")
+	git(impl, "commit", "-qm", "unrelated")
+	if revision == git(impl, "rev-parse", "HEAD") {
+		t.Fatal("fixture did not create unrelated head")
+	}
+	task, raw := "Z-123", "# Z-123 Workflow fixture\n"
+	dir := filepath.Join(root, "_task_mecca", "data", "contract_decisions", "events")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("검수 완료. 대상 커밋 " + revision + "\n")
+	digest := fmt.Sprintf("%x", sha256.Sum256(body))
+	bound := func(path, native, run string) runtimeobs.Attempt {
+		return runtimeobs.Attempt{TaskID: task, AttemptID: run, AgentPath: path, RuntimeAgentID: native, SessionID: native,
+			BindingState: runtimeobs.BindingBound, BindingEvidence: map[string]string{"assignment_id": "assignment-" + run},
+			StateEvidenceSource: runtimeobs.EvidenceHook, StateObservationQuality: runtimeobs.QualityObserved}
+	}
+	worker := bound("/root/controller/worker", "worker-native", "worker-run")
+	attempts := []runtimeobs.Attempt{worker}
+	for i, reviewer := range []string{"reviewa", "reviewb"} {
+		a := bound("/root/controller/"+reviewer, reviewer+"-native", reviewer+"-run")
+		attempts = append(attempts, a)
+		worktree := filepath.Join(root, reviewer)
+		git(root, "worktree", "add", "--detach", "--no-checkout", worktree, revision)
+		path := filepath.Join(worktree, "REPORT.md")
+		write(path, body)
+		write(filepath.Join(worktree, "REPORT.json"), []byte(fmt.Sprintf(`{"task_id":%q,"reviewer_attempt":%q,"reviewer_native":%q,"source_commit":%q,"verdict":"accepted","report_sha256":%q}`,
+			task, a.AttemptID, a.RuntimeAgentID, revision, digest)))
+		p := rolepolicy.Policy{SchemaVersion: 1, Method: "worker", Workspace: impl, Scope: []string{"task.go"},
+			Implementation: rolepolicy.Owner{Role: "worker", AgentPath: worker.AgentPath, NativeID: worker.RuntimeAgentID},
+			Operational:    rolepolicy.Owner{Role: "controller", AgentPath: "/root/controller"},
+			Reviewer:       rolepolicy.Owner{Role: "worker", AgentPath: a.AgentPath, NativeID: a.RuntimeAgentID},
+			Review:         &rolepolicy.Review{AttemptID: a.AttemptID, ReportFile: path, SourceWorkspace: impl, ReportSHA256: digest}}
+		for _, suffix := range []string{"", "-duplicate"} {
+			id := reviewer + suffix
+			at := now.Add(time.Duration(i-2) * time.Second)
+			if suffix != "" {
+				at = at.Add(100 * time.Millisecond)
+			}
+			b, err := json.Marshal(map[string]any{"event_id": id, "task_id": task, "kind": "worker_metadata", "actor": "/root/controller",
+				"evidence": "Fixture publication", "base_sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(rolepolicy.DecisionScopeRaw(raw)))),
+				"recorded_at": at, "worker_metadata": p})
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(filepath.Join(dir, id+".json"), b)
+		}
+	}
+	early := workflowReviewProgress(root, task, raw, nil, attempts, nil, now.Add(-1500*time.Millisecond))
+	if early.CompletedCount == nil || *early.CompletedCount != 1 || early.LatestReviewed.AttemptID != "reviewa-run" {
+		t.Fatalf("later publication leaked before cutoff: %+v", early)
+	}
+	final := workflowReviewProgress(root, task, raw, nil, attempts, nil, now)
+	if final.CompletedCount == nil || *final.CompletedCount != 2 || final.LatestReviewed.AttemptID != "reviewb-run" {
+		t.Fatalf("identical reports collapsed distinct attempts or duplicates inflated results: %+v", final)
+	}
+	if final.Implementation == nil || final.Implementation.Commit != revision || final.ReviewState != "accepted" {
+		t.Fatalf("unrelated HEAD caused the reviewed implementation to disappear: %+v", final)
+	}
+	if final.Reviews[0].DurationMillis != nil || final.Reviews[0].ResultObservedAt.Equal(final.Reviews[0].VerifiedAt) {
+		t.Fatalf("published result fabricated work time or read clock: %+v", final.Reviews[0])
 	}
 }

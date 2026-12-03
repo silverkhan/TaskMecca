@@ -174,6 +174,35 @@ func readCodexRPC(reader *bufio.Reader, wantedID float64) (codexRPCMessage, erro
 	}
 }
 
+func readCodexRPCBounded(reader *bufio.Reader, wantedID float64, remaining int) (codexRPCMessage, error) {
+	for {
+		var line []byte
+		for {
+			part, err := reader.ReadSlice('\n')
+			remaining -= len(part)
+			if remaining < 0 {
+				return codexRPCMessage{}, fmt.Errorf("Codex response exceeds workflow read budget")
+			}
+			line = append(line, part...)
+			if err == bufio.ErrBufferFull {
+				continue
+			}
+			if err != nil {
+				return codexRPCMessage{}, err
+			}
+			break
+		}
+		var msg codexRPCMessage
+		if json.Unmarshal(line, &msg) != nil || msg.ID != wantedID {
+			continue
+		}
+		if len(msg.Error) > 0 && string(msg.Error) != "null" {
+			return msg, fmt.Errorf("%s", strings.TrimSpace(string(msg.Error)))
+		}
+		return msg, nil
+	}
+}
+
 func ResolveCodexThreadMetadata(ctx context.Context, sessionID string) (CodexThreadMetadata, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return CodexThreadMetadata{}, errors.New("session_id is required")

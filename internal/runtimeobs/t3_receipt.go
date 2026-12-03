@@ -393,6 +393,19 @@ func ReadT3HistoricalExecution(sel T3Selector, now time.Time) (T3Receipt, error)
 	return store.read(sel, true, now)
 }
 
+// ReadT3WorkflowTerminal verifies one exact historical episode with the
+// caller's bounded read budget. It never appends an execution observation.
+func ReadT3WorkflowTerminal(ctx context.Context, sel T3Selector, now time.Time) (T3Receipt, error) {
+	if sel.RunID == "" || sel.NativeAttemptID == "" {
+		return T3Receipt{}, errors.New("exact historical run and native attempt required")
+	}
+	store, err := localT3Store()
+	if err != nil {
+		return T3Receipt{}, err
+	}
+	return store.withContext(ctx).read(sel, true, now)
+}
+
 // ReadT3WorkflowExecution checks the current projection and, when the
 // episode has since been superseded, its exact historical terminal.
 func ReadT3WorkflowExecution(ctx context.Context, sel T3Selector, now time.Time) (T3Receipt, error) {

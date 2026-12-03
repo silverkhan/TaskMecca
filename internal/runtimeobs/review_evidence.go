@@ -137,48 +137,158 @@ func ReadNativeReview(ctx context.Context, a Attempt, task, reportSHA string, no
 	return nativeReviewFromThread(raw, a.SessionID, task, reportSHA, a.AttemptID)
 }
 
+// ReadWorkflowNativeReview is display evidence only. The caller separately
+// verifies the attempt's terminal clock, report and frozen Git source.
+func ReadWorkflowNativeReview(ctx context.Context, a Attempt, task, reportSHA string, terminal time.Time) (rolepolicy.ReviewStatement, error) {
+	raw, err := readWorkflowNativeThread(ctx, a, task)
+	if err != nil {
+		return rolepolicy.ReviewStatement{}, err
+	}
+	return workflowNativeReviewFromThread(raw, a, task, reportSHA, terminal)
+}
+
+func readWorkflowNativeThread(ctx context.Context, a Attempt, task string) ([]byte, error) {
+	identity := PolicyIdentity(a)
+	if !identity.Bound || !identity.Observed || a.Provider != "codex" ||
+		a.SessionID != a.RuntimeAgentID || a.TaskID != task {
+		return nil, errors.New("review_native_identity_unverified_or_unsupported")
+	}
+	c, err := openCodexMetadata(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.close()
+	const maxThreadResponseBytes = 16 << 20
+	c.seq++
+	if err := json.NewEncoder(c.stdin).Encode(map[string]any{"id": c.seq, "method": "thread/read",
+		"params": map[string]any{"threadId": a.SessionID, "includeTurns": true}}); err != nil {
+		return nil, err
+	}
+	msg, err := readCodexRPCBounded(c.reader, float64(c.seq), maxThreadResponseBytes)
+	return msg.Result, err
+}
+
+type workflowNativeTurn struct {
+	ID          string `json:"id"`
+	Status      string `json:"status"`
+	StartedAt   *int64 `json:"startedAt"`
+	CompletedAt *int64 `json:"completedAt"`
+	Items       []struct {
+		Type  string `json:"type"`
+		Text  string `json:"text"`
+		Phase string `json:"phase"`
+	} `json:"items"`
+}
+
+func workflowFinalTurn(a Attempt, terminal time.Time, turn workflowNativeTurn) bool {
+	if turn.Status != "completed" {
+		return false
+	}
+	if a.StateEvidenceSource != EvidenceT3 {
+		return a.TurnID != "" && turn.ID == a.TurnID
+	}
+	r := a.NativeReceipt
+	if r == nil || turn.StartedAt == nil || turn.CompletedAt == nil {
+		return false
+	}
+	start, err := time.Parse(time.RFC3339Nano, r.StartedAt)
+	return err == nil && start.Unix() == *turn.StartedAt && terminal.Unix() == *turn.CompletedAt
+}
+
+func workflowNativeFinalStatements(raw []byte, a Attempt, terminal time.Time) ([]string, error) {
+	var payload struct {
+		Thread struct {
+			ID    string               `json:"id"`
+			Turns []workflowNativeTurn `json:"turns"`
+		} `json:"thread"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil || payload.Thread.ID != a.SessionID {
+		return nil, errors.New("review_native_readback_mismatch")
+	}
+	var answers []string
+	for _, turn := range payload.Thread.Turns {
+		if workflowFinalTurn(a, terminal, turn) {
+			for _, item := range turn.Items {
+				if item.Type == "agentMessage" && item.Phase == "final_answer" {
+					answers = append(answers, item.Text)
+				}
+			}
+		}
+	}
+	return answers, nil
+}
+
+func workflowNativeReviewFromThread(raw []byte, a Attempt, task, reportSHA string, terminal time.Time) (rolepolicy.ReviewStatement, error) {
+	answers, err := workflowNativeFinalStatements(raw, a, terminal)
+	if err != nil {
+		return rolepolicy.ReviewStatement{}, err
+	}
+	return nativeReviewDeclaration(answers, task, reportSHA, a.AttemptID)
+}
+
+// VerifyLegacyWorkflowReviewPublication checks that the exact completed Codex
+// episode published the declared report, commit and verdict. The typed
+// sidecar and Markdown hash are separately checked by the caller.
+func VerifyLegacyWorkflowReviewPublication(ctx context.Context, a Attempt, task, path, commit, verdict string, terminal time.Time) bool {
+	raw, err := readWorkflowNativeThread(ctx, a, task)
+	if err != nil {
+		return false
+	}
+	answers, err := workflowNativeFinalStatements(raw, a, terminal)
+	if err != nil || len(commit) < 8 {
+		return false
+	}
+	count := 0
+	for _, answer := range answers {
+		if (strings.Contains(answer, "]("+path+")") || strings.Contains(answer, "]("+path+"#")) &&
+			strings.Contains(answer, commit[:8]) && strings.Contains(answer, verdict) {
+			count++
+		}
+	}
+	return count == 1
+}
+
 func nativeReviewFromThread(raw []byte, native, task, reportSHA, attempt string) (rolepolicy.ReviewStatement, error) {
 	var payload struct {
 		Thread struct {
-			ID    string `json:"id"`
-			Turns []struct {
-				Status string `json:"status"`
-				Items  []struct {
-					Type  string `json:"type"`
-					Text  string `json:"text"`
-					Phase string `json:"phase"`
-				} `json:"items"`
-			} `json:"turns"`
+			ID    string               `json:"id"`
+			Turns []workflowNativeTurn `json:"turns"`
 		} `json:"thread"`
 	}
 	var result rolepolicy.ReviewStatement
-	if e := json.Unmarshal(raw, &payload); e != nil {
-		return result, e
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return result, err
 	}
 	if payload.Thread.ID != native {
 		return result, errors.New("review_native_readback_mismatch")
 	}
-	count := 0
+	var answers []string
 	for _, turn := range payload.Thread.Turns {
 		if turn.Status != "completed" {
 			continue
 		}
 		for _, item := range turn.Items {
-			if item.Type != "agentMessage" || item.Phase != "final_answer" {
+			if item.Type == "agentMessage" && item.Phase == "final_answer" {
+				answers = append(answers, item.Text)
+			}
+		}
+	}
+	return nativeReviewDeclaration(answers, task, reportSHA, attempt)
+}
+
+func nativeReviewDeclaration(answers []string, task, reportSHA, attempt string) (rolepolicy.ReviewStatement, error) {
+	var result rolepolicy.ReviewStatement
+	count := 0
+	for _, answer := range answers {
+		for _, line := range strings.Split(answer, "\n") {
+			raw, ok := strings.CutPrefix(line, rolepolicy.ReviewMarker)
+			if !ok {
 				continue
 			}
-			for _, line := range strings.Split(item.Text, "\n") {
-				if !strings.HasPrefix(line, rolepolicy.ReviewMarker) {
-					continue
-				}
-				var s rolepolicy.ReviewStatement
-				if e := json.Unmarshal([]byte(strings.TrimPrefix(line, rolepolicy.ReviewMarker)), &s); e != nil {
-					continue
-				}
-				if s.TaskID == task && s.ReportSHA256 == reportSHA && s.ReviewerAttemptID == attempt {
-					result = s
-					count++
-				}
+			var s rolepolicy.ReviewStatement
+			if json.Unmarshal([]byte(raw), &s) == nil && s.TaskID == task && s.ReportSHA256 == reportSHA && s.ReviewerAttemptID == attempt {
+				result = s
+				count++
 			}
 		}
 	}

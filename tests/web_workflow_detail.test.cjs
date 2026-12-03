@@ -110,7 +110,8 @@ test('reported phases carry the same status in the chart, detail and popup in bo
 test('a newer revision has its own review and DB state alongside verified historical outcomes',()=>{
   const a=page(),wf=fixture.payload().workflow;
   const old='a'.repeat(40),next='b'.repeat(40),time=wf.axis.start;
-  const report={commit:old,verdict:'needs_changes',decision_id:'review-link',linked_at:time,verified_at:time};
+  const report={commit:old,verdict:'needs_changes',decision_id:'review-link',linked_at:time,verified_at:time,
+    result_observed_at:time,result_time_source:'native_terminal'};
   wf.review_progress={status:'observed',completed_count:1,reviews:[report],latest_reviewed:report,
     implementation:{commit:next,at:time},current_revision_review_state:'unknown'};
   for(const [ko,verified,unknown,unmeasured] of [
@@ -121,6 +122,8 @@ test('a newer revision has its own review and DB state alongside verified histor
     assert.ok(html.includes(verified));
     assert.ok(html.includes(unknown));
     assert.ok(html.includes(unmeasured));
+    assert.ok(html.includes(ko?'결과 근거 시각':'Result evidence time'));
+    assert.ok(html.includes(ko?'검증된 실행 종료':'Verified execution end'));
     assert.ok(html.indexOf(next)<html.indexOf(old));
     assert.doesNotMatch(html,/검수 상태 미확인|Review state unverified/);
   }

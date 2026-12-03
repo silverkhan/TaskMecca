@@ -3,6 +3,7 @@ package runtimeobs
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/silverkhan/TaskMecca/internal/rolepolicy"
 )
@@ -33,5 +34,37 @@ func TestA78NativeReviewRequiresActualFinalAssistantResult(t *testing.T) {
 				t.Fatal("unproven review accepted")
 			}
 		})
+	}
+}
+
+func TestWorkflowNativeReviewRejectsFinalInAnotherTurn(t *testing.T) {
+	start := time.Date(2026, 12, 3, 1, 0, 0, 125000000, time.UTC)
+	end := start.Add(time.Minute)
+	a := Attempt{SessionID: "reviewer", AttemptID: "review-attempt", StateEvidenceSource: EvidenceT3,
+		NativeReceipt: &T3Receipt{StartedAt: start.Format(time.RFC3339Nano)}}
+	statement := rolepolicy.ReviewStatement{TaskID: "A-111", ReviewerAttemptID: a.AttemptID, ReportSHA256: "report-hash", Result: "needs_changes"}
+	body, err := json.Marshal(statement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marshal := func(completion int64, kind string) []byte {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{"thread": map[string]any{"id": a.SessionID, "turns": []any{
+			map[string]any{"status": "completed", "startedAt": start.Unix(), "completedAt": completion, "items": []any{
+				map[string]any{"type": kind, "phase": "final_answer", "text": rolepolicy.ReviewMarker + string(body)},
+			}},
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	if got, err := workflowNativeReviewFromThread(marshal(end.Unix(), "agentMessage"), a, statement.TaskID, statement.ReportSHA256, end); err != nil || got.Result != statement.Result {
+		t.Fatalf("exact completed declaration rejected: %+v %v", got, err)
+	}
+	for _, raw := range [][]byte{marshal(end.Unix()+1, "agentMessage"), marshal(end.Unix(), "userMessage")} {
+		if got, err := workflowNativeReviewFromThread(raw, a, statement.TaskID, statement.ReportSHA256, end); err == nil {
+			t.Fatalf("foreign final accepted: %+v", got)
+		}
 	}
 }

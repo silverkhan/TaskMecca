@@ -205,6 +205,7 @@ type workflowResponseEntry struct {
 	revision   string
 	value      activity.Workflow
 	executions []runtimeobs.Attempt
+	contract   string
 }
 
 var workflowResponseCache = struct {
@@ -463,7 +464,11 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	input.NativeProjectReceipts = nativeProjects
 	out := activity.SummarizeWorkflow(input)
 	if taskMarkdown != "" {
-		out.ReviewProgress = workflowReviewProgress(project, task, taskMarkdown, events, input.ExecutionObservations, out.Rows, now)
+		var priorProgress *activity.WorkflowReviewProgress
+		if prior.contract == contractscope.Fingerprint(taskMarkdown) {
+			priorProgress = prior.value.ReviewProgress
+		}
+		out.ReviewProgress = workflowReviewProgress(project, task, taskMarkdown, events, input.ExecutionObservations, out.Rows, now, priorProgress)
 		out.Reporting.IndependentReviewsObserved = out.ReviewProgress.CompletedCount
 	}
 	out.Snapshot["execution_evidence_source"] = "runtime_ledger_read_only"
@@ -494,7 +499,7 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 		}
 		delete(workflowResponseCache.items, oldestKey)
 	}
-	workflowResponseCache.items[key] = workflowResponseEntry{at: now, revision: revision, value: out, executions: input.ExecutionObservations}
+	workflowResponseCache.items[key] = workflowResponseEntry{at: now, revision: revision, value: out, executions: input.ExecutionObservations, contract: contractscope.Fingerprint(taskMarkdown)}
 	workflowResponseCache.Unlock()
 	return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(project, task, out, input, boundaries, boundaryErr))
 }
