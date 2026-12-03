@@ -227,3 +227,22 @@ func TestA98OutboxDetectsValidJSONContentCorruption(t *testing.T) {
 		t.Fatal("corrupt receipt overwritten by retry")
 	}
 }
+
+func TestCollectionReceiptReadErrorRespectsReadableEnvelopeTime(t *testing.T) {
+	project := t.TempDir()
+	path := CollectionOutboxPath(project)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 3, 0, 56, 39, 0, time.UTC)
+	malformed := `{"at":"2026-12-03T00:56:39Z","boundary":"malformed"}` + "\n"
+	if err := os.WriteFile(path, []byte(malformed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, cutoff := range []time.Time{at.Add(-time.Nanosecond), at} {
+		receipts, err := ReadCollectionReceiptsAsOf(project, cutoff)
+		if len(receipts) != 0 || (err != nil) != cutoff.Equal(at) {
+			t.Fatalf("cutoff %s: receipts=%v, error=%v", cutoff, receipts, err)
+		}
+	}
+}

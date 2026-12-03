@@ -185,6 +185,16 @@ func collectionPathSafe(project string) error {
 }
 
 func ReadCollectionReceipts(project string) ([]CollectionReceipt, error) {
+	return readCollectionReceipts(project, time.Time{})
+}
+
+// ReadCollectionReceiptsAsOf excludes later envelopes before validating them.
+// Records without a usable timestamp still surface as unreadable evidence.
+func ReadCollectionReceiptsAsOf(project string, cutoff time.Time) ([]CollectionReceipt, error) {
+	return readCollectionReceipts(project, cutoff)
+}
+
+func readCollectionReceipts(project string, cutoff time.Time) ([]CollectionReceipt, error) {
 	if err := collectionPathSafe(project); err != nil {
 		return nil, err
 	}
@@ -202,7 +212,24 @@ func ReadCollectionReceipts(project string) ([]CollectionReceipt, error) {
 	s.Buffer(make([]byte, 4096), 2<<20)
 	for line := 1; s.Scan(); line++ {
 		var r CollectionReceipt
-		if err := json.Unmarshal(s.Bytes(), &r); err != nil || validateCollectionReceipt(r) != nil || r.ID != collectionReceiptID(r) {
+		err := json.Unmarshal(s.Bytes(), &r)
+		if !cutoff.IsZero() {
+			at := r.At
+			if err != nil {
+				// A malformed payload may still have a readable receipt time.
+				var envelope struct {
+					At time.Time `json:"at"`
+				}
+				if json.Unmarshal(s.Bytes(), &envelope) == nil {
+					at = envelope.At
+				}
+			}
+			if at.After(cutoff) || (err == nil && r.Boundary != nil &&
+				(r.Boundary.ObservedAt.After(cutoff) || (r.Boundary.SourceAt != nil && r.Boundary.SourceAt.After(cutoff)))) {
+				continue
+			}
+		}
+		if err != nil || validateCollectionReceipt(r) != nil || r.ID != collectionReceiptID(r) {
 			failures = append(failures, fmt.Errorf("invalid collection receipt line %d", line))
 			continue
 		}

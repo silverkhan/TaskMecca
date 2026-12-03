@@ -533,6 +533,18 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	}
 	snapshot, _ := control["snapshot"].(map[string]any)
 	revision := fmt.Sprintf("%d:%s|%d:%s|%s|%v|%v|%v", len(events), lastEvent, len(facts), lastFact, cached.checkedAt.Format(time.RFC3339Nano), snapshot["version"], snapshot["trust"], snapshot["source_revision"]) + "|" + string(observationRevision) + fmt.Sprint(observationErr) + fmt.Sprintf("|participation:%d|%s", len(summary.Participation), operationalNative)
+	receipts, receiptErr := runtimeobs.ReadCollectionReceiptsAsOf(project, now)
+	// Crossing an ACK cutoff or reading a newly persisted receipt must
+	// invalidate response reuse even when the operation rows are unchanged.
+	sourceIDs := make([]string, 0, len(boundaries)+len(receipts))
+	for _, b := range boundaries {
+		sourceIDs = append(sourceIDs, b.ID)
+	}
+	for _, r := range receipts {
+		sourceIDs = append(sourceIDs, r.ID)
+	}
+	revision += "|" + workflowReviewHash([]byte(strings.Join(sourceIDs, "\x00"))) + fmt.Sprint(boundaryErr, receiptErr)
+
 	input := activity.WorkflowInput{ExecutionObservations: observations, TaskID: task, Events: events, Summary: summary, Facts: facts, Handoffs: cached.ledger.Handoffs, Assignments: workflowAssignmentsAt(cached.assignments, now), Control: control, Now: now}
 	input.HandoffRecords = cached.records
 	input.OperationalControllerNative = operationalNative
@@ -541,7 +553,7 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	workflowResponseCache.Unlock()
 	if found && prior.revision == revision && prior.eligibleAt(now) {
 		input.ExecutionObservations = prior.executions
-		return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(project, task, prior.value, input, boundaries, boundaryErr), now)
+		return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(task, prior.value, input, boundaries, boundaryErr, receipts, receiptErr), now)
 	}
 	hostProject := project
 	if canonical := os.Getenv("TASK_MECCA_COLLECTION_SOURCE_PROJECT"); canonical != "" {
@@ -596,7 +608,7 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 		workflowResponseCache.items[key] = workflowResponseEntry{at: now, revision: revision, value: out, executions: input.ExecutionObservations, contract: contractscope.Fingerprint(taskMarkdown), reviewChecks: reviewChecks}
 	}
 	workflowResponseCache.Unlock()
-	return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(project, task, out, input, boundaries, boundaryErr), now)
+	return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(task, out, input, boundaries, boundaryErr, receipts, receiptErr), now)
 }
 
 func attachReviewerPresentation(project, task string, w activity.Workflow, now time.Time) activity.Workflow {

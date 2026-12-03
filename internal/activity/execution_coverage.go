@@ -2,6 +2,7 @@ package activity
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -404,20 +405,99 @@ func operationMeasurement(start, end, registration runtimeobs.OperationBoundary,
 
 func ReadExecutionCoverage(project, task string, w Workflow) ExecutionCoverage {
 	rows, err := runtimeobs.ReadOperationBoundaries(project)
-	return readExecutionCoverage(project, task, w, rows, err)
+	now := w.ComputedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	receipts, receiptErr := runtimeobs.ReadCollectionReceiptsAsOf(project, now)
+	return readExecutionCoverage(task, w, rows, err, receipts, receiptErr, now)
 }
 
-func readExecutionCoverage(project, task string, w Workflow, rows []runtimeobs.OperationBoundary, err error) ExecutionCoverage {
+type collectionResolution struct {
+	status            string
+	at                time.Time
+	ambiguous         bool
+	timestampConflict bool
+}
+
+func collectionResolutions(receipts []runtimeobs.CollectionReceipt, rows []runtimeobs.OperationBoundary) map[string]collectionResolution {
+	boundaries := map[string]runtimeobs.OperationBoundary{}
+	for _, row := range rows {
+		boundaries["boundary:"+row.ID] = row
+	}
+	resolutions := map[string]collectionResolution{}
+	first := map[string]runtimeobs.CollectionReceipt{}
+	for _, receipt := range receipts {
+		key := receipt.Key
+		state := resolutions[key]
+		if original, exists := first[key]; exists {
+			state.ambiguous = state.ambiguous || original.RequestID != receipt.RequestID ||
+				!reflect.DeepEqual(original.Activity, receipt.Activity) ||
+				(original.Boundary == nil) != (receipt.Boundary == nil)
+		} else {
+			first[key] = receipt
+		}
+		if row, exists := boundaries[key]; exists {
+			b := receipt.Boundary
+			if b == nil || receipt.RequestID != row.RequestID || receipt.At.Before(b.ObservedAt) {
+				state.ambiguous = true
+			} else {
+				copy := *b
+				if receipt.Status != "ack" {
+					// A retry may propose a new observation timestamp.
+					// Only the final ACK must repeat the durable source time.
+					copy.ObservedAt = row.ObservedAt
+				}
+				state.ambiguous = state.ambiguous || !reflect.DeepEqual(copy, row)
+			}
+		}
+		switch {
+		case state.at.IsZero() || receipt.At.After(state.at):
+			state.status, state.at, state.timestampConflict = receipt.Status, receipt.At, false
+		case receipt.At.Equal(state.at) && receipt.Status != state.status:
+			state.timestampConflict = true
+		}
+		resolutions[key] = state
+	}
+	return resolutions
+}
+
+func (r collectionResolution) statusAtCutoff() string {
+	if r.ambiguous || r.timestampConflict {
+		return "unverified"
+	}
+	return r.status
+}
+
+func readExecutionCoverage(task string, w Workflow, rows []runtimeobs.OperationBoundary, err error, records []runtimeobs.CollectionReceipt, readErr error, now time.Time) ExecutionCoverage {
+	eligible := make([]runtimeobs.OperationBoundary, 0, len(rows))
+	for _, b := range rows {
+		if !b.ObservedAt.After(now) && (b.SourceAt == nil || !b.SourceAt.After(now)) {
+			eligible = append(eligible, b)
+		}
+	}
+	rows = eligible
 	out := BuildExecutionCoverage(task, rows, w, err)
-	receipts, readErr := runtimeobs.ReadCollectionReceipts(project)
+	receipts := make([]runtimeobs.CollectionReceipt, 0, len(records))
+	seen := map[string]bool{}
+	for _, r := range records {
+		if seen[r.ID] {
+			continue
+		}
+		seen[r.ID] = true
+		receipts = append(receipts, r)
+	}
+	resolutions := collectionResolutions(receipts, rows)
+	ackStatus := func(key string) string {
+		return resolutions[key].statusAtCutoff()
+	}
+
 	if readErr != nil {
 		out.CollectionErrors = append(out.CollectionErrors, readErr.Error())
 		out.Items = append(out.Items, ExecutionCoverageItem{ID: "collection-outbox-read", Category: "collection_failure", Role: "unknown", Reason: readErr.Error(), Scope: "collection_delivery"})
 	}
 	links := map[string]map[string]bool{}
 	operationLinks := map[operationIdentity]map[string]bool{}
-	latest := map[string]string{}
-	resolved := map[string]time.Time{}
 	for _, b := range rows {
 		if b.RequestID != "" && links[b.RequestID] == nil {
 			links[b.RequestID] = map[string]bool{}
@@ -433,18 +513,15 @@ func readExecutionCoverage(project, task string, w Workflow, rows []runtimeobs.O
 			operationLinks[key][id] = true
 		}
 	}
-	for _, r := range receipts {
-		latest[r.Key] = r.Status
-		if r.Status == "ack" || r.Status == "failed" {
-			resolved[r.Key] = r.At
-		}
-	}
 	for i := range out.Items {
 		if b := out.Items[i].Boundary; b != nil {
-			out.Items[i].ACKStatus = latest["boundary:"+b.ID]
+			out.Items[i].ACKStatus = ackStatus("boundary:" + b.ID)
 			item := &out.Items[i]
-			if item.MeasurementScope != "" && (item.ACKStatus != "ack" || latest["boundary:"+item.EndBoundaryID] != "ack" ||
-				(item.RegistrationLinkID != "" && latest["boundary:"+item.RegistrationLinkID] != "ack")) {
+			if readErr != nil && item.ACKStatus == "ack" {
+				item.ACKStatus = "unverified"
+			}
+			if item.MeasurementScope != "" && (item.ACKStatus != "ack" || ackStatus("boundary:"+item.EndBoundaryID) != "ack" ||
+				(item.RegistrationLinkID != "" && ackStatus("boundary:"+item.RegistrationLinkID) != "ack")) {
 				item.MeasurementScope = ""
 				item.MeasurementIssue = "operation_ack_unverified"
 			}
@@ -452,7 +529,7 @@ func readExecutionCoverage(project, task string, w Workflow, rows []runtimeobs.O
 	}
 	for _, r := range receipts {
 		requestObservation := r.Status == "pending" && r.Boundary == nil && r.Activity == nil
-		if r.Status == "ack" || (r.Status == "pending" && latest[r.Key] != "pending" && !requestObservation) {
+		if r.Status == "ack" || (r.Status == "pending" && ackStatus(r.Key) != "pending" && ackStatus(r.Key) != "unverified" && !requestObservation) {
 			continue
 		}
 		if task != "" && !(r.RequestID != "" && links[r.RequestID][task]) {
@@ -476,8 +553,8 @@ func readExecutionCoverage(project, task string, w Workflow, rows []runtimeobs.O
 			item.Scope = "request_delivery_status"
 			item.OperationID = r.Key
 			item.Reason = "Request preparation observed before authoritative native/task identity. Later task links are associations; delivery status is not measured work."
-			if end, ok := resolved[r.Key]; ok {
-				item.End = &end
+			if state := resolutions[r.Key]; readErr == nil && (state.statusAtCutoff() == "ack" || state.statusAtCutoff() == "failed") && !state.at.Before(r.At) {
+				item.End = &state.at
 			}
 		}
 		if r.Activity != nil {
@@ -497,7 +574,7 @@ func readExecutionCoverage(project, task string, w Workflow, rows []runtimeobs.O
 		if r.Status == "failed" {
 			item.Category = "collection_failure"
 			item.Reason = r.Error
-			if latest[r.Key] == "ack" {
+			if readErr == nil && ackStatus(r.Key) == "ack" {
 				item.Scope = "collection_delivery_recovered"
 				item.Reason += "; later delivery acknowledged; original failure retained"
 			}
@@ -520,11 +597,19 @@ func readExecutionCoverage(project, task string, w Workflow, rows []runtimeobs.O
 // reporting slice before enrichment so shared workflow-cache values stay pure.
 func AttachExecutionCoverage(project, task string, w Workflow, input WorkflowInput) Workflow {
 	rows, err := runtimeobs.ReadOperationBoundaries(project)
-	return AttachExecutionCoverageFrom(project, task, w, input, rows, err)
+	if input.Now.IsZero() {
+		input.Now = w.ComputedAt
+	}
+	if input.Now.IsZero() {
+		input.Now = time.Now().UTC()
+	}
+	receipts, receiptErr := runtimeobs.ReadCollectionReceiptsAsOf(project, input.Now)
+	return AttachExecutionCoverageFrom(task, w, input, rows, err, receipts, receiptErr)
 }
 
-func AttachExecutionCoverageFrom(project, task string, w Workflow, input WorkflowInput, rows []runtimeobs.OperationBoundary, err error) Workflow {
-	detail := readExecutionCoverage(project, task, w, rows, err)
+func AttachExecutionCoverageFrom(task string, w Workflow, input WorkflowInput, rows []runtimeobs.OperationBoundary, err error, receipts []runtimeobs.CollectionReceipt, receiptErr error) Workflow {
+	detail := readExecutionCoverage(task, w, rows, err, receipts, receiptErr, input.Now)
+
 	w.Reporting.Roles = append([]RoleReportingCoverage(nil), w.Reporting.Roles...)
 	byRole := map[string][]ExecutionCoverageItem{}
 	for _, item := range detail.Items {

@@ -399,16 +399,16 @@ func TestA98CoverageRetainsRecoveredFailureAndSeparatesPostTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, status := range []string{"pending", "failed", "ack"} {
+	for i, status := range []string{"pending", "failed", "ack"} {
 		problem := ""
 		if status == "failed" {
 			problem = "original write failure"
 		}
-		if _, err := runtimeobs.RecordCollectionReceipt(p, runtimeobs.BoundaryCollectionReceipt(b, status, problem, now)); err != nil {
+		if _, err := runtimeobs.RecordCollectionReceipt(p, runtimeobs.BoundaryCollectionReceipt(b, status, problem, now.Add(time.Duration(i)*time.Microsecond))); err != nil {
 			t.Fatal(err)
 		}
 	}
-	coverage := ReadExecutionCoverage(p, "T", Workflow{Axis: WorkflowAxis{End: &end}, Rows: []WorkflowRow{}})
+	coverage := ReadExecutionCoverage(p, "T", Workflow{ComputedAt: now.Add(time.Second), Axis: WorkflowAxis{End: &end}, Rows: []WorkflowRow{}})
 	if len(coverage.Items) != 1 || coverage.Items[0].Category != "collection_failure" || coverage.Items[0].Scope != "after_task_completion" || coverage.Items[0].DurationMillis != nil {
 		t.Fatal("failure hidden or measured", coverage)
 	}
@@ -775,6 +775,93 @@ func TestB5WorkflowJoinsRegistrarOperationToExactHandoffActor(t *testing.T) {
 			if v.Measured || v.DurationMillis != nil {
 				t.Fatalf("operation counted as Activity: %+v", v)
 			}
+		}
+	}
+}
+
+func TestExecutionCoverageUsesReceiptClockBeforeAttribution(t *testing.T) {
+	project := t.TempDir()
+	base := time.Date(2026, 12, 2, 23, 0, 0, 0, time.UTC)
+	start := runtimeobs.OperationBoundary{
+		Key: "start", OperationID: "op", Provider: "codex", Role: "worker", NativeID: "native", AttemptID: "attempt",
+		ThreadID: "thread", Kind: "start", Phase: "targeted_test", Source: "current_native_boundary",
+		TaskIDs: []string{"T"}, AssignmentID: "assignment", MeasurementScope: "task", Evidence: "test",
+	}
+	end := start
+	end.Key, end.Kind = "end", "end"
+	for i, b := range []*runtimeobs.OperationBoundary{&start, &end} {
+		row, err := runtimeobs.PrepareOperationBoundary(*b, base.Add(time.Duration(i)*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		*b = row
+	}
+	ack := end.ObservedAt.Add(10 * time.Millisecond)
+	failed := ack.Add(time.Second)
+	record := func(r runtimeobs.CollectionReceipt) {
+		t.Helper()
+		if _, err := runtimeobs.RecordCollectionReceipt(project, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record(runtimeobs.BoundaryCollectionReceipt(start, "ack", "", base))
+	record(runtimeobs.BoundaryCollectionReceipt(end, "pending", "", end.ObservedAt))
+	receipt := runtimeobs.BoundaryCollectionReceipt(end, "ack", "", ack)
+	record(receipt)
+	record(receipt) // Exact duplicate delivery leaves one proof.
+	record(runtimeobs.BoundaryCollectionReceipt(end, "failed", "later append failed", failed))
+	// Same-time opposing states are ambiguous regardless of file order.
+	record(runtimeobs.BoundaryCollectionReceipt(end, "ack", "", failed))
+	retry := end
+	retry.ObservedAt = failed.Add(time.Second)
+	record(runtimeobs.BoundaryCollectionReceipt(retry, "pending", "", retry.ObservedAt))
+	record(runtimeobs.BoundaryCollectionReceipt(end, "ack", "", retry.ObservedAt.Add(time.Millisecond)))
+
+	for _, tc := range []struct {
+		label    string
+		now      time.Time
+		measured bool
+		failures int
+	}{
+		{"pre-ack", ack.Add(-time.Nanosecond), false, 0},
+		{"equal-ack", ack, true, 0},
+		{"conflicting", failed, false, 1},
+		{"pending-retry", retry.ObservedAt, false, 1},
+		{"exact-ack-retry", retry.ObservedAt.Add(time.Millisecond), true, 1},
+		{"reverse-to-pre-ack", ack.Add(-time.Nanosecond), false, 0},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			records, err := runtimeobs.ReadCollectionReceiptsAsOf(project, tc.now)
+			got := readExecutionCoverage("T", Workflow{}, []runtimeobs.OperationBoundary{start, end}, nil, records, err, tc.now)
+			failures, measured := 0, false
+			for _, item := range got.Items {
+				if item.Category == "collection_failure" {
+					failures++
+				}
+				if item.MeasurementScope == "task" {
+					measured = true
+					if item.DurationMillis == nil || *item.DurationMillis != 1000 {
+						t.Fatalf("receipt latency changed operation duration: %+v", item)
+					}
+				}
+			}
+			if failures != tc.failures || measured != tc.measured {
+				t.Fatalf("failures=%d measured=%v: %+v", failures, measured, got)
+			}
+		})
+	}
+
+	// A syntactically valid receipt for a different boundary payload must
+	// never satisfy its key, even at a later observation time.
+	wrong := end
+	wrong.AssignmentID = "other-assignment"
+	foreignAt := retry.ObservedAt.Add(time.Second)
+	record(runtimeobs.BoundaryCollectionReceipt(wrong, "ack", "", foreignAt))
+	receipts, err := runtimeobs.ReadCollectionReceiptsAsOf(project, foreignAt)
+	got := readExecutionCoverage("T", Workflow{}, []runtimeobs.OperationBoundary{start, end}, nil, receipts, err, foreignAt)
+	for _, item := range got.Items {
+		if item.MeasurementScope == "task" {
+			t.Fatal("incompatible acknowledgment verified", item)
 		}
 	}
 }
