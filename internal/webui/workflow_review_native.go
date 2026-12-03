@@ -139,7 +139,7 @@ func workflowHashGitOutput(cmd *exec.Cmd) string {
 }
 
 func workflowNativeReviewResult(ctx stdcontext.Context, project, task string, link rolepolicy.WorkflowReviewLink, roots []string,
-	attempt runtimeobs.Attempt, terminal, now time.Time, prior activity.WorkflowReviewResult) *activity.WorkflowReviewResult {
+	attempt runtimeobs.Attempt, terminal time.Time, files workflowReviewFiles) *activity.WorkflowReviewResult {
 	if terminal.IsZero() {
 		return nil
 	}
@@ -156,30 +156,24 @@ func workflowNativeReviewResult(ctx stdcontext.Context, project, task string, li
 			return nil
 		}
 	}
-	root := workflowOfficialReportRoot(project, task, attempt.AttemptID, r.ReportFile, roots)
-	if root == "" || root == p.Workspace {
+	digest := files.digest
+	if digest == "" || (r.ReportSHA256 != "" && r.ReportSHA256 != digest) {
 		return nil
-	}
-	body, err := rolepolicy.ReadWorkflowReport(root, r.ReportFile)
-	if err != nil {
-		return nil
-	}
-	sum := sha256.Sum256(body)
-	digest := hex.EncodeToString(sum[:])
-	if r.ReportSHA256 != "" && r.ReportSHA256 != digest {
-		return nil
-	}
-	if prior.EvidenceSource == "native_review_declaration" && prior.AttemptID == attempt.AttemptID &&
-		prior.NativeID == attempt.RuntimeAgentID && prior.ReportSHA256 == digest && prior.ResultObservedAt.Equal(terminal) {
-		return &prior
 	}
 	statement, err := runtimeobs.ReadWorkflowNativeReview(ctx, attempt, task, digest, terminal)
 	if err != nil || !workflowReviewResultKind(statement.Result) || statement.ImplementationNativeID != p.Implementation.NativeID {
 		return nil
 	}
+	if !files.companionMissing {
+		var companion workflowReviewReport
+		if !workflowDecodeReviewCompanion(files.companion, &companion) || companion.Verdict != statement.Result ||
+			!workflowMarkdownVerdict(files.markdown, statement.Result) {
+			return nil
+		}
+	}
 	candidates := []string{r.SourceCommit}
 	if r.SourceCommit == "" {
-		candidates = workflowCommitToken.FindAllString(string(body), 33)
+		candidates = workflowCommitToken.FindAllString(string(files.markdown), 33)
 		if len(candidates) > 32 {
 			return nil
 		}

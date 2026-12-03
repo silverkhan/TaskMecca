@@ -68,3 +68,28 @@ func TestWorkflowNativeReviewRejectsFinalInAnotherTurn(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkflowNativeLegacyVerdictIsExplicit(t *testing.T) {
+	for _, line := range []string{
+		"Verdict: not accepted.",
+		"The report previously said accepted.",
+		"Verdict: accepted or needs_changes",
+		"Verdict: accepted\n판정: needs_changes",
+		"Verdict: **accepted** followed by text",
+	} {
+		if workflowFinalVerdict(line+"\n\n[Report](/fixture/REPORT.md)", "accepted") {
+			t.Errorf("ambiguous native verdict trusted: %q", line)
+		}
+	}
+	for _, line := range []string{
+		"**Verdict: accepted.**",
+		"**Verdict:** **accepted**",
+		"판정: **accepted**.",
+		"검수 결과는 **accepted**입니다.",
+		"**accepted — `887408dd`의 이전 P1 해소를 확인했습니다.**",
+	} {
+		if !workflowFinalVerdict(line+"\n\n[Report](/fixture/REPORT.md)", "accepted") {
+			t.Errorf("explicit native verdict lost: %q", line)
+		}
+	}
+}

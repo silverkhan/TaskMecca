@@ -12,17 +12,17 @@ import (
 // Reuse one prefiltered execution and Activity snapshot across all linked
 // reviewers. The formal gate and this display apply the same role and scope
 // checks. Unrelated tasks are only inspected for a reused reviewer native.
-func workflowReviewIndependence(ctx stdcontext.Context, project, task string, links []rolepolicy.WorkflowReviewLink, local []runtimeobs.Attempt, taskEvents []activity.Event, now time.Time) func(rolepolicy.WorkflowReviewLink, runtimeobs.Attempt) bool {
+func workflowReviewIndependence(ctx stdcontext.Context, project, task string, links []rolepolicy.WorkflowReviewLink, local []runtimeobs.Attempt, taskEvents []activity.Event, now time.Time) func(rolepolicy.WorkflowReviewLink, runtimeobs.Attempt) (bool, bool) {
 	ledger, err := runtimeobs.BuildLedger(project, 0, now)
 	if err == nil {
 		for _, f := range ledger.Findings {
 			if f.Code == "invalid_event_line" {
-				return func(rolepolicy.WorkflowReviewLink, runtimeobs.Attempt) bool { return false }
+				return func(rolepolicy.WorkflowReviewLink, runtimeobs.Attempt) (bool, bool) { return false, true }
 			}
 		}
 	}
 	if err != nil {
-		return func(rolepolicy.WorkflowReviewLink, runtimeobs.Attempt) bool { return false }
+		return func(rolepolicy.WorkflowReviewLink, runtimeobs.Attempt) (bool, bool) { return false, true }
 	}
 	natives := map[string]bool{}
 	for _, l := range links {
@@ -48,38 +48,54 @@ func workflowReviewIndependence(ctx stdcontext.Context, project, task string, li
 		var err error
 		events, err = (activity.Ledger{Project: project}).ListCached("")
 		if err != nil {
-			return func(rolepolicy.WorkflowReviewLink, runtimeobs.Attempt) bool { return false }
+			return func(rolepolicy.WorkflowReviewLink, runtimeobs.Attempt) (bool, bool) { return false, true }
 		}
 	}
 	foreign[task] = true
 	index := runtimeobs.IndexImplementationHistory(attempts, workflowImplementationEvents(events, now, foreign))
-	policies := map[string]*rolepolicy.Policy{}
-	checks := map[string]bool{}
-	return func(link rolepolicy.WorkflowReviewLink, a runtimeobs.Attempt) bool {
-		key := rolepolicy.PolicyDigest(&link.Policy) + "\x00" + a.RuntimeAgentID
-		if ok, seen := checks[key]; seen {
-			return ok
+	type policyRead struct {
+		policy   *rolepolicy.Policy
+		retained bool
+		err      error
+	}
+	type check struct {
+		independent bool
+		incomplete  bool
+	}
+	policies := map[string]policyRead{}
+	checks := map[string]check{}
+	load := func(id string) policyRead {
+		if read, ok := policies[id]; ok {
+			return read
 		}
+		var read policyRead
+		if read.err = ctx.Err(); read.err == nil {
+			var raw string
+			raw, read.err = rolepolicy.TaskMarkdown(project, id)
+			if read.err == nil {
+				read.policy, read.retained, read.err = rolepolicy.ReadWorkflowReviewHistoryPolicy(ctx, project, id, raw, now)
+			}
+		}
+		policies[id] = read
+		return read
+	}
+	return func(link rolepolicy.WorkflowReviewLink, a runtimeobs.Attempt) (bool, bool) {
+		key := rolepolicy.PolicyDigest(&link.Policy) + "\x00" + a.RuntimeAgentID
+		if result, seen := checks[key]; seen {
+			return result.independent, result.incomplete
+		}
+		incomplete := false
 		history, err := index.ForPolicy(task, &link.Policy, func(id string) (*rolepolicy.Policy, error) {
-			if p := policies[id]; p != nil {
-				return p, nil
+			read := load(id)
+			incomplete = incomplete || read.err != nil
+			if read.retained {
+				return read.policy, nil
 			}
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			raw, err := rolepolicy.TaskMarkdown(project, id)
-			if err != nil {
-				return nil, err
-			}
-			p, err := rolepolicy.ReadWorkflowRolePolicy(ctx, project, id, raw, now)
-			if err == nil && p != nil {
-				policies[id] = p
-			}
-			return p, err
+			return read.policy, read.err
 		})
 		ok := err == nil && rolepolicy.ValidateImplementationHistory(task, runtimeobs.PolicyIdentity(a), history) == nil
-		checks[key] = ok
-		return ok
+		checks[key] = check{independent: ok, incomplete: incomplete}
+		return ok, incomplete
 	}
 }
 

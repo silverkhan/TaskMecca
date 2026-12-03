@@ -266,3 +266,40 @@ func TestWorkflowReviewHistoryOrdersPublicationsAndKeepsScopedRevision(t *testin
 	}
 
 }
+
+func TestWorkflowLinkedReviewVerdictAgreement(t *testing.T) {
+	commit := strings.Repeat("a", 40)
+	attempt := runtimeobs.Attempt{AttemptID: "review-attempt", RuntimeAgentID: "review-native"}
+	link := rolepolicy.WorkflowReviewLink{Policy: rolepolicy.Policy{
+		Reviewer: rolepolicy.Owner{NativeID: attempt.RuntimeAgentID},
+		Review:   &rolepolicy.Review{AttemptID: attempt.AttemptID, SourceCommit: commit},
+	}}
+	for _, tc := range []struct {
+		label, declaration, companion string
+		want                          bool
+	}{
+		{"english", "Verdict: accepted. Reviewed commit " + commit, `"verdict":"accepted"`, true},
+		{"korean", "검수 결과: **accepted**", `"verdict":"accepted"`, true},
+		{"heading", "# Z-123 최종 후속 검수 — accepted", `"verdict":"accepted"`, true},
+		{"same explicit verdicts", "# Z-123 Independent review — accepted\nVerdict: **accepted** for exact commit `" + commit + "`. The test passed.", `"verdict":"accepted"`, true},
+		{"contradiction on same line", "Verdict: accepted. Reviewed commit " + commit + ". Verdict: not accepted.", `"verdict":"accepted"`, false},
+		{"negated", "Verdict: not accepted. Reviewed commit " + commit, `"verdict":"accepted"`, false},
+		{"prose", "There was an accepted verdict on a different revision.", `"verdict":"accepted"`, false},
+		{"ambiguous", "Verdict: accepted or needs_changes", `"verdict":"accepted"`, false},
+		{"conflicting declarations", "Verdict: accepted\n판정: needs_changes", `"verdict":"accepted"`, false},
+		{"conflicting companion", "Verdict: accepted", `"verdict":"needs_changes"`, false},
+		{"duplicate companion", "Verdict: accepted", `"verdict":"needs_changes","Verdict":"accepted"`, false},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			body := []byte(tc.declaration + "\nReviewed commit " + commit + "\n")
+			digest := workflowReviewHash(body)
+			link.Policy.Review.ReportSHA256 = digest
+			raw := fmt.Sprintf(`{"task_id":"Z-123","reviewer_attempt":"review-attempt","reviewer_native":"review-native","source_commit":%q,"report_sha256":%q,%s}`,
+				commit, digest, tc.companion)
+			result := workflowTypedReviewResult("Z-123", link, workflowReviewFiles{markdown: body, companion: []byte(raw), digest: digest, typedRoot: true}, attempt)
+			if (result != nil) != tc.want {
+				t.Fatalf("verdict result = %+v, want verified=%v", result, tc.want)
+			}
+		})
+	}
+}

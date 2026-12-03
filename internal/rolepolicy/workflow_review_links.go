@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -33,6 +34,8 @@ type workflowDecisionIndex struct {
 	byTask   map[string][]decision
 	files    map[string]decision
 	bad      map[string]bool
+	complete bool
+	dirty    map[string]bool
 }
 
 var errWorkflowDecisionIncomplete = errors.New("workflow decision discovery incomplete")
@@ -62,7 +65,7 @@ func workflowDecisionIndexFor(project string) *workflowDecisionIndex {
 			}
 		}
 	}
-	index := &workflowDecisionIndex{byTask: map[string][]decision{}, files: map[string]decision{}, bad: map[string]bool{}}
+	index := &workflowDecisionIndex{byTask: map[string][]decision{}, files: map[string]decision{}, bad: map[string]bool{}, dirty: map[string]bool{}}
 	if len(workflowDecisionCache.projects) < 32 {
 		workflowDecisionCache.projects[project] = index
 	} else {
@@ -75,17 +78,25 @@ func workflowDecisionIndexFor(project string) *workflowDecisionIndex {
 // bounded batches and publish usable rows as discovered. A broken unrelated
 // file marks coverage incomplete while leaving valid task rows available.
 func workflowDecisions(ctx context.Context, project, task string) ([]decision, error) {
+	items, _, err := workflowDecisionSnapshot(ctx, project, task)
+	return items, err
+}
+
+// A completed scan establishes a basis for the history of a specific task.
+// While discovering new names, the unchanged basis can revalidate a prior
+// result. A known changed or unreadable task decision invalidates that basis.
+func workflowDecisionSnapshot(ctx context.Context, project, task string) ([]decision, bool, error) {
 	dir := filepath.Join(project, "_task_mecca", "data", "contract_decisions", "events")
 	info, err := os.Stat(dir)
 	if os.IsNotExist(err) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	index := workflowDecisionIndexFor(project)
 	if !index.mu.TryLock() {
-		return nil, errWorkflowDecisionIncomplete
+		return nil, false, errWorkflowDecisionIncomplete
 	}
 	defer func() {
 		if index.evicted && index.cursor != nil {
@@ -97,7 +108,7 @@ func workflowDecisions(ctx context.Context, project, task string) ([]decision, e
 	if index.cursor == nil && !info.ModTime().Equal(index.modified) {
 		f, err := os.Open(dir)
 		if err != nil {
-			return append([]decision(nil), index.byTask[task]...), err
+			return nil, false, err
 		}
 		index.modified, index.cursor, index.seen = info.ModTime(), f, map[string]bool{}
 	}
@@ -114,7 +125,7 @@ func workflowDecisions(ctx context.Context, project, task string) ([]decision, e
 				index.cursor.Close()
 				index.cursor = nil
 				index.modified = time.Time{}
-				return append([]decision(nil), index.byTask[task]...), err
+				return nil, false, err
 			}
 			name := names[0]
 			if filepath.Ext(name) != ".json" {
@@ -131,21 +142,12 @@ func workflowDecisions(ctx context.Context, project, task string) ([]decision, e
 			index.cursor.Close()
 			index.cursor = nil
 			if !info.ModTime().Equal(index.modified) {
-				return append([]decision(nil), index.byTask[task]...), errWorkflowDecisionIncomplete
+				return nil, false, errWorkflowDecisionIncomplete
 			}
-			for name, d := range index.files {
-				if index.seen[name] {
-					continue
-				}
-				delete(index.files, name)
-				if d.TaskID != "" {
-					items := index.byTask[d.TaskID]
-					for i := range items {
-						if items[i].EventID == d.EventID {
-							index.byTask[d.TaskID] = append(items[:i], items[i+1:]...)
-							break
-						}
-					}
+			for name := range index.files {
+				if !index.seen[name] {
+					index.replace(name, decision{})
+					delete(index.files, name)
 				}
 			}
 			for name := range index.bad {
@@ -166,11 +168,27 @@ func workflowDecisions(ctx context.Context, project, task string) ([]decision, e
 			retried++
 		}
 	}
+	// A directory's modification time only tracks directory entries.
+	// Re-read the explicitly indexed decisions for this task to detect
+	// modifications, replacements and removals even mid-discovery.
 	items := append([]decision(nil), index.byTask[task]...)
-	if index.cursor != nil || len(index.bad) > 0 {
-		return items, errWorkflowDecisionIncomplete
+	const maxScopedDecisions = 1024
+	if len(items) > maxScopedDecisions {
+		return nil, false, errWorkflowDecisionIncomplete
 	}
-	return items, nil
+	for _, d := range items {
+		if ctx.Err() != nil {
+			return nil, false, errWorkflowDecisionIncomplete
+		}
+		index.read(project, dir, d.EventID+".json")
+	}
+	items = append(items[:0], index.byTask[task]...)
+	if index.cursor != nil || len(index.bad) > 0 {
+		return items, index.complete && !index.dirty[task], errWorkflowDecisionIncomplete
+	}
+	index.complete = true
+	clear(index.dirty)
+	return items, false, nil
 }
 
 func (index *workflowDecisionIndex) read(project, dir, name string) {
@@ -178,17 +196,36 @@ func (index *workflowDecisionIndex) read(project, dir, name string) {
 	raw, err := readDecisionFile(project, filepath.Join(dir, name))
 	if err != nil || json.Unmarshal(raw, &d) != nil {
 		index.bad[name] = true
+		index.replace(name, decision{})
 		return
 	}
 	delete(index.bad, name)
-	useful := d.Kind == "worker_metadata" || (d.Kind == "supplement" && strings.Contains(d.Text, Fence)) ||
-		d.PolicyKey == "implementation-role-exception"
+	useful := d.Kind == "worker_metadata" || (d.Kind == "supplement" && strings.Contains(d.Text, Fence)) || d.PolicyKey == "implementation-role-exception"
 	if !useful || d.EventID+".json" != name {
 		d = decision{}
 	}
-	index.files[name] = d
-	if d.TaskID != "" {
-		index.byTask[d.TaskID] = append(index.byTask[d.TaskID], d)
+	index.replace(name, d)
+}
+
+func (index *workflowDecisionIndex) replace(name string, next decision) {
+	previous, exists := index.files[name]
+	if exists && reflect.DeepEqual(previous, next) {
+		return
+	}
+	if previous.TaskID != "" {
+		index.dirty[previous.TaskID] = true
+		items := index.byTask[previous.TaskID]
+		for i := range items {
+			if items[i].EventID == previous.EventID {
+				index.byTask[previous.TaskID] = append(items[:i], items[i+1:]...)
+				break
+			}
+		}
+	}
+	index.files[name] = next
+	if next.TaskID != "" {
+		index.dirty[next.TaskID] = true
+		index.byTask[next.TaskID] = append(index.byTask[next.TaskID], next)
 	}
 }
 
@@ -230,22 +267,35 @@ func ReadWorkflowReviewLinks(ctx context.Context, project, task, raw string, now
 // ReadWorkflowRolePolicy uses the same fold as Load with the read-only
 // index. Incomplete discovery cannot prove an independent reviewer.
 func ReadWorkflowRolePolicy(ctx context.Context, project, task, raw string, now time.Time) (*Policy, error) {
-	events, err := workflowDecisions(ctx, project, task)
+	policy, _, err := ReadWorkflowReviewHistoryPolicy(ctx, project, task, raw, now)
 	if err != nil {
 		return nil, err
+	}
+	return policy, nil
+}
+
+// ReadWorkflowReviewHistoryPolicy exposes an unchanged scoped basis only for
+// revalidating prior review results. The caller must preserve incomplete status.
+func ReadWorkflowReviewHistoryPolicy(ctx context.Context, project, task, raw string, now time.Time) (*Policy, bool, error) {
+	events, retained, discoveryErr := workflowDecisionSnapshot(ctx, project, task)
+	if discoveryErr != nil && !retained {
+		return nil, false, discoveryErr
 	}
 	eligible := events[:0]
 	for _, event := range events {
 		at, err := time.Parse(time.RFC3339Nano, event.RecordedAt)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !at.After(now) {
 			eligible = append(eligible, event)
 		}
 	}
 	p, _, err := loadRolePolicy(raw, eligible)
-	return p, err
+	if err != nil {
+		return nil, false, err
+	}
+	return p, retained, discoveryErr
 }
 
 // ReadWorkflowReport reads one explicitly declared, bounded regular file in a
@@ -265,12 +315,18 @@ func ReadWorkflowReport(worktree, path string) ([]byte, error) {
 	}
 	defer f.Close()
 	const limit = 1 << 20
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+	before, err := f.Stat()
+	if err != nil || !before.Mode().IsRegular() || before.Size() > limit {
 		return nil, os.ErrInvalid
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if len(data) > limit {
+	if err != nil {
+		return nil, err
+	}
+	after, err := f.Stat()
+	if err != nil || int64(len(data)) != before.Size() || before.Size() != after.Size() ||
+		!before.ModTime().Equal(after.ModTime()) {
 		return nil, os.ErrInvalid
 	}
-	return data, err
+	return data, nil
 }

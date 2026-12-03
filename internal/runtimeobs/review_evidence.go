@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -282,12 +281,9 @@ func VerifyLegacyWorkflowReviewPublication(ctx context.Context, a Attempt, task,
 	return count == 1
 }
 
-var workflowNativeVerdictToken = regexp.MustCompile(`\b(?:accepted|rejected|needs_changes)\b`)
-
 func workflowFinalVerdict(answer, expected string) bool {
 	first, _, _ := strings.Cut(strings.TrimSpace(answer), "\n\n")
-	verdicts := workflowNativeVerdictToken.FindAllString(first, -1)
-	return len(verdicts) == 1 && verdicts[0] == expected
+	return rolepolicy.WorkflowVerdictMatches(first, expected)
 }
 
 func nativeReviewFromThread(raw []byte, native, task, reportSHA, attempt string) (rolepolicy.ReviewStatement, error) {

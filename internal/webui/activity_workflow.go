@@ -201,11 +201,12 @@ func collectionReadHandler(project, root, version string) (http.Handler, error) 
 }
 
 type workflowResponseEntry struct {
-	at         time.Time
-	revision   string
-	value      activity.Workflow
-	executions []runtimeobs.Attempt
-	contract   string
+	at           time.Time
+	revision     string
+	value        activity.Workflow
+	executions   []runtimeobs.Attempt
+	contract     string
+	reviewChecks workflowReviewChecks
 }
 
 var workflowResponseCache = struct {
@@ -466,12 +467,15 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	input.SourceProject = hostProject
 	input.NativeProjectReceipts = nativeProjects
 	out := activity.SummarizeWorkflow(input)
+	var reviewChecks workflowReviewChecks
 	if taskMarkdown != "" {
 		var priorProgress *activity.WorkflowReviewProgress
+		var priorChecks workflowReviewChecks
 		if prior.contract == contractscope.Fingerprint(taskMarkdown) {
 			priorProgress = prior.value.ReviewProgress
+			priorChecks = prior.reviewChecks
 		}
-		out.ReviewProgress = workflowReviewProgress(project, task, taskMarkdown, events, input.ExecutionObservations, out.Rows, now, priorProgress)
+		out.ReviewProgress, reviewChecks = workflowReviewProgressFrom(project, task, taskMarkdown, events, input.ExecutionObservations, out.Rows, now, priorProgress, priorChecks, true)
 		out.Reporting.IndependentReviewsObserved = out.ReviewProgress.CompletedCount
 	}
 	out.Snapshot["execution_evidence_source"] = "runtime_ledger_read_only"
@@ -491,18 +495,19 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 		out.Measurement.Status = "conflict"
 	}
 	workflowResponseCache.Lock()
-	if len(workflowResponseCache.items) >= 64 {
-		oldestKey := ""
-		var oldest time.Time
-		for id, v := range workflowResponseCache.items {
-			if oldestKey == "" || v.at.Before(oldest) {
-				oldestKey = id
-				oldest = v.at
+	if latest, exists := workflowResponseCache.items[key]; !exists || latest.at.Before(now) {
+		if !exists && len(workflowResponseCache.items) >= 64 {
+			oldestKey := ""
+			var oldest time.Time
+			for id, v := range workflowResponseCache.items {
+				if oldestKey == "" || v.at.Before(oldest) {
+					oldestKey, oldest = id, v.at
+				}
 			}
+			delete(workflowResponseCache.items, oldestKey)
 		}
-		delete(workflowResponseCache.items, oldestKey)
+		workflowResponseCache.items[key] = workflowResponseEntry{at: now, revision: revision, value: out, executions: input.ExecutionObservations, contract: contractscope.Fingerprint(taskMarkdown), reviewChecks: reviewChecks}
 	}
-	workflowResponseCache.items[key] = workflowResponseEntry{at: now, revision: revision, value: out, executions: input.ExecutionObservations, contract: contractscope.Fingerprint(taskMarkdown)}
 	workflowResponseCache.Unlock()
 	return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(project, task, out, input, boundaries, boundaryErr))
 }
