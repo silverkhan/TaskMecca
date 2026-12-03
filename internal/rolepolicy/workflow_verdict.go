@@ -7,26 +7,32 @@ import (
 
 const workflowVerdictValue = "(?:accepted|rejected|needs_changes)"
 const workflowVerdictSHA = "[0-9a-f]{8,64}"
-const workflowVerdictFormatted = "(?:" + workflowVerdictValue + "|\\*\\*" + workflowVerdictValue + "\\*\\*|`" + workflowVerdictValue + "`)"
+const workflowVerdictEmphasis = "(?:\\*{1,3}|_{1,3}|`)"
+const workflowVerdictLabelName = "(?:(?:my |our |the )?(?:(?:final |review )?verdict|review (?:outcome|result))|(?:최종 )?(?:검수 (?:판정|결과)|판정)|결과)"
+const workflowVerdictLabelToken = workflowVerdictEmphasis + "?" + workflowVerdictLabelName + workflowVerdictEmphasis + "?"
+const workflowVerdictSeparator = "(?:[:：—–]|is\\b|was\\b|은|는)"
 const workflowVerdictCommitRef = "(?:`" + workflowVerdictSHA + "`|" + workflowVerdictSHA + ")"
 
 var (
-	workflowVerdictLabel              = regexp.MustCompile("(?i)^(?:(?:final |review )?verdict|(?:최종 )?검수 판정|(?:최종 )?검수 결과|(?:최종 )?판정|결과)\\s*[:：]")
-	workflowVerdictValueLine          = regexp.MustCompile("^(" + workflowVerdictFormatted + ")(?:[.]|입니다[.]?)?$")
+	workflowVerdictLabel              = regexp.MustCompile("(?i)^(" + workflowVerdictEmphasis + "?)(" + workflowVerdictLabelName + ")(" + workflowVerdictEmphasis + "?)\\s*" + workflowVerdictSeparator + "(" + workflowVerdictEmphasis + "?)")
+	workflowVerdictLabelOnly          = regexp.MustCompile("(?i)^" + workflowVerdictLabelToken + "\\s*[:：]?$")
+	workflowVerdictValueLine          = regexp.MustCompile("^(" + workflowVerdictValue + ")(?:[.]|입니다[.]?)?$")
+	workflowVerdictDecoratedValue     = regexp.MustCompile("^(" + workflowVerdictEmphasis + ")(" + workflowVerdictValue + ")(" + workflowVerdictEmphasis + ")((?:[.]|입니다[.]?)?)$")
 	workflowVerdictReviewTitle        = regexp.MustCompile("^#[#]{0,5} [A-Z]+-[0-9]+ (?:[[:alpha:] ]*(?:review|Review)|[가-힣 ]*검수) [—–] (.+)$")
 	workflowVerdictKorean             = regexp.MustCompile("^(?:`" + workflowVerdictSHA + "` )?검수 (?:판정|결과)(?:은|는) (.+)$")
 	workflowVerdictKoreanNeedsChanges = regexp.MustCompile(`^(?:독립 )?검수 결과는 수정 필요\((needs_changes)\)입니다[.]?$`)
 	workflowVerdictKoreanCommit       = regexp.MustCompile("^검수 완료\\((" + workflowVerdictValue + ")\\)[.] 대상 커밋 `?" + workflowVerdictSHA + "`?[.]?$")
 	workflowVerdictNativeCommit       = regexp.MustCompile("^\\*\\*(" + workflowVerdictValue + ") [—–] `" + workflowVerdictSHA + "`의 이전 P[0-9]+ 해소를 확인했습니다[.]\\*\\*$")
-	workflowVerdictEnglishCommit      = regexp.MustCompile("^(" + workflowVerdictFormatted + ")(?:[.] (?:Reviewed commit|Exact reviewed product commit:) | for (?:exact|fixed product/source|reviewed) commit )" +
+	workflowVerdictEnglishCommit      = regexp.MustCompile("^(" + workflowVerdictValue + ")(?:[.] (?:Reviewed commit|Exact reviewed product commit:) | for (?:exact|fixed product/source|reviewed) commit )" +
 		workflowVerdictCommitRef + "(?: [(]parent " + workflowVerdictCommitRef + "[)])?(?:[.](?: (.*))?)?$")
 	workflowVerdictContextToken = regexp.MustCompile(`\b` + workflowVerdictValue + `\b`)
 	workflowVerdictBold         = regexp.MustCompile("^\\*\\*(?:(?i:(?:review |final )?verdict)(?: [—–])? |(?:[A-Z]+-[0-9]+ )?(?:독립 )?(?:검수 )?(?:판정|결과)(?:은|는) )(" +
-		workflowVerdictFormatted + ")(?:입니다)?[.]?\\*\\*(?: .*)?$")
-	workflowVerdictWithContext = regexp.MustCompile("^(" + workflowVerdictFormatted + ")[.] (.*)$")
-	workflowVerdictControl     = regexp.MustCompile(`(?i)(?:^|[.!?;]\s+)(?:\*\*)?(?:(?:(?:final |review )?verdict|review (?:outcome|result)|(?:최종 )?검수 (?:판정|결과)|(?:최종 )?판정)\s*(?:[:：—–]|is\b|was\b|은|는)|(?:I |we )(?:withdraw|retract|revoke)\b|(?:the )?(?:previous |prior )?(?:verdict|acceptance|approval) (?:is |was )?(?:withdrawn|retracted|revoked|pending|superseded)\b|(?:판정|수용|승인)(?:을|를|은|는)? (?:철회|보류))`)
-	workflowVerdictTarget      = regexp.MustCompile("(?i)(?:^|[.!?;]\\s+|\\bfor )(?:target|reviewed(?: product)?(?: source)? commit|exact reviewed product commit|exact commit|fixed product/source commit)[ :]+(`?" + workflowVerdictSHA + "`?)(?:\\b|`)")
-	workflowVerdictBullet      = regexp.MustCompile(`^(?:#{1,6}|[-+*]|[0-9]+[.)])\s+`)
+		workflowVerdictValue + "|`" + workflowVerdictValue + "`)(?:입니다)?[.]?\\*\\*(?: .*)?$")
+	workflowVerdictWithContext = regexp.MustCompile("^(" + workflowVerdictValue + ")[.] (.*)$")
+	workflowVerdictControl     = regexp.MustCompile(`(?i)(?:^|[.!?;]\s+)(?:` + workflowVerdictLabelToken + `\s*` + workflowVerdictSeparator + `|(?:I |we )(?:withdraw|retract|revoke)\b|(?:the )?(?:previous |prior )?(?:verdict|acceptance|approval) (?:is |was )?(?:withdrawn|retracted|revoked|pending|superseded)\b|(?:판정|수용|승인)(?:을|를|은|는)? (?:철회|보류))`)
+
+	workflowVerdictTarget = regexp.MustCompile("(?i)(?:^|[.!?;]\\s+|\\bfor )(?:target|reviewed(?: product)?(?: source)? commit|exact reviewed product commit|exact commit|fixed product/source commit)[ :]+(`?" + workflowVerdictSHA + "`?)(?:\\b|`)")
+	workflowVerdictBullet = regexp.MustCompile(`^(?:#{1,6}|[-+*]|[0-9]+[.)])\s+`)
 )
 
 // WorkflowVerdictMatches requires an explicit affirmative declaration and
@@ -40,9 +46,21 @@ func WorkflowVerdictMatches(publication, expected string) bool {
 // the verdict when prose makes no declaration. Explicit conflicting or
 // withdrawn declarations still require resolution.
 func WorkflowVerdictAgreement(publication, expected string) (found, agrees bool) {
-	for _, line := range strings.Split(publication, "\n") {
-		line = strings.TrimSpace(line)
+	lines := strings.Split(publication, "\n")
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
 		if strings.HasPrefix(line, ReviewMarker) {
+			continue
+		}
+		if heading := workflowVerdictBullet.ReplaceAllString(line, ""); workflowVerdictLabelOnly.MatchString(heading) {
+			for i+1 < len(lines) && strings.TrimSpace(lines[i+1]) == "" {
+				i++
+			}
+			if i+1 == len(lines) || workflowVerdictValueOf(strings.TrimSpace(lines[i+1])) != expected {
+				return true, false
+			}
+			i++
+			found = true
 			continue
 		}
 		for _, sentence := range workflowVerdictSentences(line) {
@@ -93,33 +111,44 @@ func WorkflowVerdictTargetAgrees(publication, commit string) bool {
 }
 
 func workflowVerdictLine(line string) (string, bool) {
-	label := strings.TrimPrefix(line, "**")
-	if prefix := workflowVerdictLabel.FindStringIndex(label); prefix != nil {
-		value := label[prefix[1]:]
-		if strings.HasPrefix(line, "**") {
-			if strings.HasPrefix(value, "**") {
-				value = strings.TrimPrefix(value, "**")
-			} else if strings.HasSuffix(value, "**") {
-				value = strings.TrimSuffix(value, "**")
-			} else {
+	// Archived declarations may close emphasis immediately after the
+	// verdict and then continue with an unformatted explanatory sentence.
+	if match := workflowVerdictBold.FindStringSubmatch(line); match != nil {
+		return workflowVerdictValueOf(match[1]), true
+	}
+	if match := workflowVerdictLabel.FindStringSubmatchIndex(line); match != nil {
+		open, close, after := line[match[2]:match[3]], line[match[6]:match[7]], line[match[8]:match[9]]
+		value := strings.TrimSpace(line[match[1]:])
+		switch {
+		case open == "" && close != "":
+			return "", true
+		case open == "":
+			value = after + value
+		case close == open:
+			value = after + value
+		case close == "" && after == open:
+			// The label's emphasis includes the separator.
+		case close == "" && after == "" && strings.HasSuffix(value, open):
+			// The entire declaration shares one pair of delimiters.
+			value = strings.TrimSpace(strings.TrimSuffix(value, open))
+		default:
+			return "", true
+		}
+		value = workflowUnwrapVerdict(value)
+		context := workflowVerdictEnglishCommit.FindStringSubmatch(value)
+		if context == nil {
+			context = workflowVerdictWithContext.FindStringSubmatch(value)
+		}
+		if context != nil {
+			if workflowVerdictContextToken.MatchString(context[2]) || workflowVerdictControl.MatchString(context[2]) {
 				return "", true
 			}
-		}
-		value = strings.TrimSpace(value)
-		match := workflowVerdictEnglishCommit.FindStringSubmatch(value)
-		if match == nil {
-			match = workflowVerdictWithContext.FindStringSubmatch(value)
-		}
-		if match != nil {
-			if workflowVerdictContextToken.MatchString(match[2]) || workflowVerdictControl.MatchString(match[2]) {
-				return "", true
-			}
-			value = match[1]
+			value = context[1]
 		}
 		return workflowVerdictValueOf(value), true
 	}
 	for _, pattern := range []*regexp.Regexp{
-		workflowVerdictReviewTitle, workflowVerdictBold, workflowVerdictKoreanNeedsChanges, workflowVerdictKorean,
+		workflowVerdictReviewTitle, workflowVerdictKoreanNeedsChanges, workflowVerdictKorean,
 		workflowVerdictKoreanCommit, workflowVerdictNativeCommit,
 	} {
 		if match := pattern.FindStringSubmatch(line); match != nil {
@@ -131,8 +160,26 @@ func workflowVerdictLine(line string) (string, bool) {
 }
 
 func workflowVerdictValueOf(line string) string {
-	if match := workflowVerdictValueLine.FindStringSubmatch(line); match != nil {
-		return strings.Trim(match[1], "*`")
+	if match := workflowVerdictValueLine.FindStringSubmatch(workflowUnwrapVerdict(line)); match != nil {
+		return match[1]
 	}
 	return ""
+}
+
+func workflowUnwrapVerdict(value string) string {
+	if match := workflowVerdictDecoratedValue.FindStringSubmatch(value); match != nil && match[1] == match[3] {
+		return match[2] + match[4]
+	}
+	// An emphasized value may be followed by an exact reviewed-commit
+	// declaration or a contextual sentence. Unwrap only a full value token.
+	for _, delim := range []string{"***", "___", "**", "__", "*", "_", "`"} {
+		if rest, ok := strings.CutPrefix(value, delim); ok {
+			word, tail, closed := strings.Cut(rest, delim)
+			if closed && (word == "accepted" || word == "rejected" || word == "needs_changes") {
+				return word + tail
+			}
+			break
+		}
+	}
+	return value
 }

@@ -30,9 +30,9 @@ func readActivityLifecycle(project,task string)([]activity.LifecycleFact,int,err
 }
 
 func loadActivityLifecycle(project string)(activityLifecycleEvidence,error){
-    now:=time.Now()
+    now:=time.Now().UTC()
     activityLifeCache.Lock()
-    if item,ok:=activityLifeCache.projects[project];ok&&now.Sub(item.at)<activityLifecycleTTL{
+    if item,ok:=activityLifeCache.projects[project];ok&&workflowCacheFresh(now,item.at,activityLifecycleTTL){
         activityLifeCache.Unlock()
         return item,nil
     }
@@ -49,15 +49,16 @@ func loadActivityLifecycle(project string)(activityLifecycleEvidence,error){
     }
     snapshot:=activityLifecycleEvidence{at:now,byTask:byTask,findings:len(scan.Findings)}
     activityLifeCache.Lock()
-    if len(activityLifeCache.projects)>=activityLifecycleMaxProjects{
-        var victim string
-        var oldest time.Time
-        for id,item:=range activityLifeCache.projects{
-            if victim==""||item.at.Before(oldest){victim,oldest=id,item.at}
+    if latest,exists:=activityLifeCache.projects[project];!exists||!now.Before(latest.at){
+        if !exists&&len(activityLifeCache.projects)>=activityLifecycleMaxProjects{
+            victim:="";var oldest time.Time
+            for id,item:=range activityLifeCache.projects{
+                if victim==""||item.at.Before(oldest){victim,oldest=id,item.at}
+            }
+            delete(activityLifeCache.projects,victim)
         }
-        delete(activityLifeCache.projects,victim)
+        activityLifeCache.projects[project]=snapshot
     }
-    activityLifeCache.projects[project]=snapshot
     activityLifeCache.Unlock()
     return snapshot,nil
 }

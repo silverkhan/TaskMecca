@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/silverkhan/TaskMecca/internal/activity"
+	"github.com/silverkhan/TaskMecca/internal/handoffjournal"
 	"github.com/silverkhan/TaskMecca/internal/maintenance"
 	"github.com/silverkhan/TaskMecca/internal/rolepolicy"
 	"github.com/silverkhan/TaskMecca/internal/runtimeobs"
@@ -235,4 +236,100 @@ func TestWorkflowHTTPReviewHistoryResumesAndInvalidates(t *testing.T) {
 		}
 	}
 	t.Fatal("restored evidence did not reverify after discovery completed")
+}
+
+func TestWorkflowResponseCacheUsesRequestClockAndEvidenceAvailability(t *testing.T) {
+	at := time.Date(2026, 12, 3, 1, 0, 0, 0, time.UTC)
+	entry := workflowResponseEntry{at: at, value: activity.Workflow{
+		ComputedAt: at,
+		ReviewProgress: &activity.WorkflowReviewProgress{
+			Reviews: []activity.WorkflowReviewResult{{AvailableAt: at}},
+		},
+	}}
+	for _, tc := range []struct {
+		label string
+		now   time.Time
+		want  bool
+	}{
+		{"earlier", at.Add(-time.Nanosecond), false},
+		{"equal", at, true},
+		{"later", at.Add(time.Second), true},
+		{"expired", at.Add(2 * time.Second), false},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			if entry.eligibleAt(tc.now) != tc.want {
+				t.Fatalf("availability at %s: wanted cache eligibility %v", tc.now, tc.want)
+			}
+		})
+	}
+	entry.value.ReviewProgress.Reviews[0].AvailableAt = at.Add(time.Nanosecond)
+	if entry.eligibleAt(at) || !entry.eligibleAt(at.Add(time.Nanosecond)) {
+		t.Fatal("response reused before its review became available")
+	}
+}
+
+func TestWorkflowHandoffEarlierRequestRejectsLaterSnapshot(t *testing.T) {
+	project := t.TempDir()
+	later := time.Now().UTC()
+	earlier := later.Add(-time.Second)
+	t.Cleanup(func() {
+		workflowHandoffCache.Lock()
+		defer workflowHandoffCache.Unlock()
+		delete(workflowHandoffCache.projects, project)
+	})
+
+	future := workflowHandoffCacheEntry{at: later, checkedAt: later, records: []handoffjournal.Record{{HandoffID: "future"}}}
+	flight := make(chan struct{})
+	workflowHandoffCache.Lock()
+	workflowHandoffCache.flights[project] = flight
+	workflowHandoffCache.Unlock()
+
+	answer := make(chan workflowHandoffCacheEntry, 1)
+	go func() {
+		answer <- loadWorkflowHandoffs(project, earlier)
+	}()
+	workflowHandoffCache.Lock()
+	workflowHandoffCache.projects[project] = future
+	delete(workflowHandoffCache.flights, project)
+	close(flight)
+	workflowHandoffCache.Unlock()
+
+	got := <-answer
+	if !got.at.Equal(earlier) || len(got.records) != 0 {
+		t.Fatalf("earlier request received future handoff evidence: %+v", got)
+	}
+	cached := loadWorkflowHandoffs(project, later)
+	if !cached.at.Equal(later) || len(cached.records) != 1 {
+		t.Fatalf("earlier request replaced the forward cache: %+v", cached)
+	}
+}
+
+func TestWorkflowHandoffErrorFallbackRequiresEligibleSnapshot(t *testing.T) {
+	project := t.TempDir()
+	// A directory at the journal path makes a journal refresh fail.
+	if err := os.MkdirAll(handoffjournal.JournalPath(project), 0700); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	evidence := handoffjournal.Handoff{HandoffID: "cached"}
+	workflowHandoffCache.Lock()
+	workflowHandoffCache.projects[project] = workflowHandoffCacheEntry{
+		at: at, checkedAt: at,
+		ledger:  handoffjournal.Ledger{Handoffs: map[string]handoffjournal.Handoff{"cached": evidence}},
+		records: []handoffjournal.Record{{HandoffID: "cached"}},
+	}
+	workflowHandoffCache.Unlock()
+	t.Cleanup(func() {
+		workflowHandoffCache.Lock()
+		defer workflowHandoffCache.Unlock()
+		delete(workflowHandoffCache.projects, project)
+	})
+	earlier := loadWorkflowHandoffs(project, at.Add(-time.Second))
+	if earlier.err == nil || len(earlier.ledger.Handoffs) != 0 || len(earlier.records) != 0 {
+		t.Fatalf("error fallback leaked future payload: %+v", earlier)
+	}
+	later := loadWorkflowHandoffs(project, at.Add(activityLifecycleTTL))
+	if later.err == nil || len(later.ledger.Handoffs) != 1 || len(later.records) != 1 || !later.at.Equal(at) {
+		t.Fatalf("eligible earlier payload was unavailable as error fallback: %+v", later)
+	}
 }

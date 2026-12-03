@@ -263,44 +263,72 @@ var workflowHandoffCache = struct {
 	flights  map[string]chan struct{}
 }{projects: map[string]workflowHandoffCacheEntry{}, flights: map[string]chan struct{}{}}
 
+// A request can reuse a projection only when both the computation and
+// evidence it represents are eligible at the request clock.
+func workflowCacheFresh(now, at time.Time, ttl time.Duration) bool {
+	return !at.IsZero() && !now.Before(at) && now.Sub(at) < ttl
+}
+
+func (entry workflowResponseEntry) eligibleAt(now time.Time) bool {
+	if !workflowCacheFresh(now, entry.at, 2*time.Second) || entry.value.ComputedAt.After(now) {
+		return false
+	}
+	if progress := entry.value.ReviewProgress; progress != nil {
+		for _, result := range progress.Reviews {
+			if result.AvailableAt.IsZero() || result.AvailableAt.After(now) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (entry workflowHandoffCacheEntry) eligibleAt(now time.Time) bool {
+	return !entry.at.IsZero() && !entry.at.After(now) && !entry.checkedAt.After(now)
+}
+
 func loadWorkflowHandoffs(project string, now time.Time) workflowHandoffCacheEntry {
-	workflowHandoffCache.Lock()
-	cached, ok := workflowHandoffCache.projects[project]
-	if ok && now.Sub(cached.checkedAt) < activityLifecycleTTL {
-		workflowHandoffCache.Unlock()
-		return cached
-	}
-	if done := workflowHandoffCache.flights[project]; done != nil {
-		workflowHandoffCache.Unlock()
-		<-done
+	var cached workflowHandoffCacheEntry
+	var done chan struct{}
+	for {
 		workflowHandoffCache.Lock()
-		out := workflowHandoffCache.projects[project]
+		cached = workflowHandoffCache.projects[project]
+		if cached.eligibleAt(now) && workflowCacheFresh(now, cached.checkedAt, activityLifecycleTTL) {
+			workflowHandoffCache.Unlock()
+			return cached
+		}
+		if flight := workflowHandoffCache.flights[project]; flight != nil {
+			workflowHandoffCache.Unlock()
+			<-flight
+			continue
+		}
+		done = make(chan struct{})
+		workflowHandoffCache.flights[project] = done
 		workflowHandoffCache.Unlock()
-		return out
+		break
 	}
-	done := make(chan struct{})
-	workflowHandoffCache.flights[project] = done
-	workflowHandoffCache.Unlock()
+
 	ledger, err := handoffjournal.BuildLedger(project, now)
 	assignments, assignmentErr := runtimeobs.ListAssignments(project)
 	if assignmentErr != nil {
 		assignments = nil
 	}
 	next := workflowHandoffCacheEntry{at: now, checkedAt: now, ledger: ledger, records: readWorkflowClaimRecords(project), assignments: assignments, err: err}
-	if err != nil && ok {
+	if err != nil && cached.eligibleAt(now) {
 		next.ledger = cached.ledger
+		next.records = cached.records
 		next.at = cached.at
 	}
 	workflowHandoffCache.Lock()
-	if len(workflowHandoffCache.projects) >= activityLifecycleMaxProjects {
-		for id := range workflowHandoffCache.projects {
-			if id != project {
+	if latest, exists := workflowHandoffCache.projects[project]; !exists || !now.Before(latest.checkedAt) {
+		if !exists && len(workflowHandoffCache.projects) >= activityLifecycleMaxProjects {
+			for id := range workflowHandoffCache.projects {
 				delete(workflowHandoffCache.projects, id)
 				break
 			}
 		}
+		workflowHandoffCache.projects[project] = next
 	}
-	workflowHandoffCache.projects[project] = next
 	delete(workflowHandoffCache.flights, project)
 	close(done)
 	workflowHandoffCache.Unlock()
@@ -452,7 +480,7 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	workflowResponseCache.Lock()
 	prior, found := workflowResponseCache.items[key]
 	workflowResponseCache.Unlock()
-	if found && prior.revision == revision && now.Sub(prior.at) < 2*time.Second {
+	if found && prior.revision == revision && prior.eligibleAt(now) {
 		input.ExecutionObservations = prior.executions
 		return attachReviewerPresentation(project, task, activity.AttachExecutionCoverageFrom(project, task, prior.value, input, boundaries, boundaryErr))
 	}
@@ -471,7 +499,7 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	if taskMarkdown != "" {
 		var priorProgress *activity.WorkflowReviewProgress
 		var priorChecks workflowReviewChecks
-		if prior.contract == contractscope.Fingerprint(taskMarkdown) {
+		if found && !now.Before(prior.at) && prior.contract == contractscope.Fingerprint(taskMarkdown) {
 			priorProgress = prior.value.ReviewProgress
 			priorChecks = prior.reviewChecks
 		}
