@@ -31,7 +31,12 @@ func workflowReviewIndependence(ctx stdcontext.Context, project, task string, li
 		}
 	}
 	foreign := map[string]bool{}
-	attempts := append([]runtimeobs.Attempt(nil), local...)
+	attempts := make([]runtimeobs.Attempt, 0, len(local))
+	for _, a := range local {
+		if !workflowBindingAt(a, now).IsZero() {
+			attempts = append(attempts, a)
+		}
+	}
 	for _, a := range ledger.Attempts {
 		if a.TaskID == "" || a.TaskID == task || !natives[a.SessionID] || a.BindingState != runtimeobs.BindingBound {
 			continue

@@ -93,3 +93,45 @@ func TestWorkflowNativeLegacyVerdictIsExplicit(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkflowStructuredReviewPrecedesLegacy(t *testing.T) {
+	const commit = "5555555555555555555555555555555555555555"
+	const wrong = "6666666666666666666666666666666666666666"
+	statement := rolepolicy.ReviewStatement{TaskID: "Z-123", ReviewerAttemptID: "attempt", ReportSHA256: "report-hash", Result: "accepted"}
+	encode := func(s rolepolicy.ReviewStatement) string {
+		t.Helper()
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rolepolicy.ReviewMarker + string(b)
+	}
+	const link = "\n\n[Report](/fixture/REPORT.md)"
+	for _, tc := range []struct {
+		name, text              string
+		official, valid, legacy bool
+	}{
+		{"legacy proof", "Verdict: accepted. Reviewed commit " + commit + link, false, false, true},
+		{"later pending", "Verdict: accepted. Reviewed commit " + commit + ". Verdict: pending." + link, false, false, false},
+		{"later reversal", "Verdict: accepted\n\nVerdict: needs_changes" + link, false, false, false},
+		{"later withdrawal", "Verdict: accepted\n\nI withdraw my acceptance." + link, false, false, false},
+		{"different explicit target", "Verdict: accepted. Reviewed commit " + wrong + link, false, false, false},
+		{"official statement without prose", encode(statement), true, true, false},
+		{"official and prose agree", "Verdict: accepted\n\n" + encode(statement), true, true, false},
+		{"official and later prose disagree", encode(statement) + "\n\nVerdict: rejected", true, false, false},
+		{"malformed official bars legacy", "Verdict: accepted" + link + "\n" + rolepolicy.ReviewMarker + "{", true, false, false},
+		{"duplicate official is ambiguous", encode(statement) + "\n" + encode(statement), true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			finals := WorkflowReviewFinals{tc.text}
+			_, present, err := finals.Structured("Z-123", "report-hash", "attempt")
+			if present != tc.official || (present && err == nil) != tc.valid {
+				t.Fatalf("structured result: marker=%v error=%v", present, err)
+			}
+			legacy := !present && finals.LegacyMatches("/fixture/REPORT.md", commit, "accepted", true)
+			if legacy != tc.legacy {
+				t.Fatalf("legacy result verified=%v, want %v", legacy, tc.legacy)
+			}
+		})
+	}
+}

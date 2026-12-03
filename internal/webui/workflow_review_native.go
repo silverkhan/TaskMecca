@@ -138,8 +138,8 @@ func workflowHashGitOutput(cmd *exec.Cmd) string {
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
-func workflowNativeReviewResult(ctx stdcontext.Context, project, task string, link rolepolicy.WorkflowReviewLink, roots []string,
-	attempt runtimeobs.Attempt, terminal time.Time, files workflowReviewFiles) *activity.WorkflowReviewResult {
+func workflowNativeReviewResult(ctx stdcontext.Context, project string, link rolepolicy.WorkflowReviewLink, roots []string,
+	attempt runtimeobs.Attempt, terminal time.Time, files workflowReviewFiles, statement rolepolicy.ReviewStatement) *activity.WorkflowReviewResult {
 	if terminal.IsZero() {
 		return nil
 	}
@@ -160,16 +160,11 @@ func workflowNativeReviewResult(ctx stdcontext.Context, project, task string, li
 	if digest == "" || (r.ReportSHA256 != "" && r.ReportSHA256 != digest) {
 		return nil
 	}
-	statement, err := runtimeobs.ReadWorkflowNativeReview(ctx, attempt, task, digest, terminal)
-	if err != nil || !workflowReviewResultKind(statement.Result) || statement.ImplementationNativeID != p.Implementation.NativeID {
+	if !workflowReviewResultKind(statement.Result) || statement.ImplementationNativeID != p.Implementation.NativeID {
 		return nil
 	}
-	if !files.companionMissing {
-		var companion workflowReviewReport
-		if !workflowDecodeReviewCompanion(files.companion, &companion) || companion.Verdict != statement.Result ||
-			!workflowMarkdownVerdict(files.markdown, statement.Result) {
-			return nil
-		}
+	if _, agrees := rolepolicy.WorkflowVerdictAgreement(string(files.markdown), statement.Result); !agrees {
+		return nil
 	}
 	candidates := []string{r.SourceCommit}
 	if r.SourceCommit == "" {
@@ -194,8 +189,14 @@ func workflowNativeReviewResult(ctx stdcontext.Context, project, task string, li
 		}
 		commit = candidate
 	}
-	if commit == "" {
+	if commit == "" || !rolepolicy.WorkflowVerdictTargetAgrees(string(files.markdown), commit) {
 		return nil
+	}
+	if !files.companionMissing {
+		companion := workflowTypedReviewResult(attempt.TaskID, link, files, attempt)
+		if companion == nil || companion.Verdict != statement.Result || companion.Commit != commit {
+			return nil
+		}
 	}
 	return &activity.WorkflowReviewResult{Commit: commit, Verdict: statement.Result, AttemptID: attempt.AttemptID, NativeID: attempt.RuntimeAgentID,
 		DecisionID: link.ID, ReportSHA256: digest, LinkedAt: link.LinkedAt, VerifiedAt: time.Now().UTC(),

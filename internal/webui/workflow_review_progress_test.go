@@ -43,7 +43,7 @@ func TestWorkflowReviewResultRequiresLinkedReportAndExactSource(t *testing.T) {
 		Policy: rolepolicy.Policy{Workspace: project, Reviewer: rolepolicy.Owner{NativeID: "review-native", AgentPath: "/root/controller/reviewer"},
 			Review: &rolepolicy.Review{AttemptID: "review-attempt", ReportFile: path, SourceWorkspace: project, SourceCommit: commit}}}
 	a := runtimeobs.Attempt{TaskID: "A-1", AttemptID: "review-attempt", AgentPath: link.Policy.Reviewer.AgentPath,
-		RuntimeAgentID: "review-native", SessionID: "review-native", BindingState: runtimeobs.BindingBound,
+		RuntimeAgentID: "review-native", SessionID: "review-native", BindingState: runtimeobs.BindingBound, BindingAt: now.Add(-time.Hour).Format(time.RFC3339Nano),
 		StateObservationQuality: runtimeobs.QualityObserved, StateEvidenceSource: runtimeobs.EvidenceHook}
 	body := []byte("독립 검수 결과는 수정 필요(needs_changes)입니다.\n검수 대상: " + commit)
 	hash := sha256.Sum256(body)
@@ -80,7 +80,7 @@ func TestWorkflowDBVerificationMatchesCurrentRevisionAndActor(t *testing.T) {
 	commit := strings.Repeat("a", 40)
 	worker := rolepolicy.Owner{AgentPath: "/root/controller/w", NativeID: "worker"}
 	a := runtimeobs.Attempt{TaskID: "A-1", AttemptID: "attempt", AgentPath: worker.AgentPath, RuntimeAgentID: worker.NativeID,
-		BindingState: runtimeobs.BindingBound, BindingEvidence: map[string]string{"assignment_id": "assignment"},
+		BindingState: runtimeobs.BindingBound, BindingAt: now.Add(-time.Hour).Format(time.RFC3339Nano), BindingEvidence: map[string]string{"assignment_id": "assignment"},
 		StateObservationQuality: runtimeobs.QualityObserved, StateEvidenceSource: runtimeobs.EvidenceHook}
 	start := activity.Event{TaskID: a.TaskID, RuntimeAttemptID: a.AttemptID, AgentID: a.RuntimeAgentID, EventID: "start",
 		AssignmentID: "assignment", Role: activity.RoleWorker, Action: activity.Start, OccurredAt: now.Add(-time.Second),
@@ -149,7 +149,7 @@ func TestWorkflowReviewHistoryOrdersPublicationsAndKeepsScopedRevision(t *testin
 	digest := fmt.Sprintf("%x", sha256.Sum256(body))
 	bound := func(path, native, run string) runtimeobs.Attempt {
 		return runtimeobs.Attempt{TaskID: task, AttemptID: run, AgentPath: path, RuntimeAgentID: native, SessionID: native,
-			BindingState: runtimeobs.BindingBound, BindingEvidence: map[string]string{"assignment_id": "assignment-" + run},
+			BindingState: runtimeobs.BindingBound, BindingAt: now.Add(-time.Hour).Format(time.RFC3339Nano), BindingEvidence: map[string]string{"assignment_id": "assignment-" + run},
 			StateEvidenceSource: runtimeobs.EvidenceHook, StateObservationQuality: runtimeobs.QualityObserved}
 	}
 	worker := bound("/root/controller/worker", "worker-native", "worker-run")
@@ -283,6 +283,11 @@ func TestWorkflowLinkedReviewVerdictAgreement(t *testing.T) {
 		{"heading", "# Z-123 최종 후속 검수 — accepted", `"verdict":"accepted"`, true},
 		{"same explicit verdicts", "# Z-123 Independent review — accepted\nVerdict: **accepted** for exact commit `" + commit + "`. The test passed.", `"verdict":"accepted"`, true},
 		{"contradiction on same line", "Verdict: accepted. Reviewed commit " + commit + ". Verdict: not accepted.", `"verdict":"accepted"`, false},
+		{"pending after declared source", "Verdict: accepted. Reviewed commit " + commit + ". Verdict: pending.", `"verdict":"accepted"`, false},
+		{"withdrawn after heading", "Verdict: accepted\n\n## Notes\n\nThe verdict was withdrawn.", `"verdict":"accepted"`, false},
+		{"pending after heading", "Verdict: accepted\n\n## Result\n\nFinal verdict: pending.", `"verdict":"accepted"`, false},
+		{"conflicting reviewed source", "Verdict: accepted. Reviewed commit " + commit + ". Reviewed commit " + strings.Repeat("b", 40) + ".", `"verdict":"accepted"`, false},
+		{"inline Korean agreement", "# Z-123 최종 검수 — accepted\nReviewed commit " + commit + "\n\n## 검수 근거\n결과를 확인했습니다. 판정: **accepted**. 검증을 완료했습니다.", `"verdict":"accepted"`, true},
 		{"negated", "Verdict: not accepted. Reviewed commit " + commit, `"verdict":"accepted"`, false},
 		{"prose", "There was an accepted verdict on a different revision.", `"verdict":"accepted"`, false},
 		{"ambiguous", "Verdict: accepted or needs_changes", `"verdict":"accepted"`, false},

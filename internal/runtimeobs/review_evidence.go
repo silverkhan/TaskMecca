@@ -170,16 +170,6 @@ func ReadNativeReview(ctx context.Context, a Attempt, task, reportSHA string, no
 	return nativeReviewFromThread(raw, a.SessionID, task, reportSHA, a.AttemptID)
 }
 
-// ReadWorkflowNativeReview is display evidence only. The caller separately
-// verifies the attempt's terminal clock, report and frozen Git source.
-func ReadWorkflowNativeReview(ctx context.Context, a Attempt, task, reportSHA string, terminal time.Time) (rolepolicy.ReviewStatement, error) {
-	raw, err := readWorkflowNativeThread(ctx, a, task)
-	if err != nil {
-		return rolepolicy.ReviewStatement{}, err
-	}
-	return workflowNativeReviewFromThread(raw, a, task, reportSHA, terminal)
-}
-
 func readWorkflowNativeThread(ctx context.Context, a Attempt, task string) ([]byte, error) {
 	identity := PolicyIdentity(a)
 	if !identity.Bound || !identity.Observed || a.Provider != "codex" ||
@@ -256,34 +246,77 @@ func workflowNativeReviewFromThread(raw []byte, a Attempt, task, reportSHA strin
 	if err != nil {
 		return rolepolicy.ReviewStatement{}, err
 	}
-	return nativeReviewDeclaration(answers, task, reportSHA, a.AttemptID)
+	statement, present, err := WorkflowReviewFinals(answers).Structured(task, reportSHA, a.AttemptID)
+	if !present {
+		return statement, errors.New("exact_native_review_result_missing_or_ambiguous")
+	}
+	return statement, err
 }
 
-// VerifyLegacyWorkflowReviewPublication checks that the exact completed Codex
-// episode published the declared report, commit and verdict. The typed
-// sidecar and Markdown hash are separately checked by the caller.
-func VerifyLegacyWorkflowReviewPublication(ctx context.Context, a Attempt, task, path, commit, verdict string, targetBound bool, terminal time.Time) bool {
+// WorkflowReviewFinals are the final assistant answers of one exact completed
+// native episode. Resolve all publication routes from the same readback.
+type WorkflowReviewFinals []string
+
+func ReadWorkflowReviewFinals(ctx context.Context, a Attempt, task string, terminal time.Time) (WorkflowReviewFinals, error) {
 	raw, err := readWorkflowNativeThread(ctx, a, task)
+	if err != nil {
+		return nil, err
+	}
+	return workflowNativeFinalStatements(raw, a, terminal)
+}
+
+// Structured distinguishes a missing marker from a present but invalid or
+// contradictory one. Only a missing declaration permits a legacy fallback.
+func (answers WorkflowReviewFinals) Structured(task, reportSHA, attempt string) (rolepolicy.ReviewStatement, bool, error) {
+	markers := 0
+	for _, answer := range answers {
+		for _, line := range strings.Split(answer, "\n") {
+			if strings.HasPrefix(line, rolepolicy.ReviewMarker) {
+				markers++
+			}
+		}
+	}
+	if markers == 0 {
+		return rolepolicy.ReviewStatement{}, false, nil
+	}
+	if markers != 1 {
+		return rolepolicy.ReviewStatement{}, true, errors.New("exact_native_review_result_missing_or_ambiguous")
+	}
+	statement, err := nativeReviewDeclaration(answers, task, reportSHA, attempt)
+	if err != nil {
+		return statement, true, err
+	}
+	for _, final := range answers {
+		if _, agrees := rolepolicy.WorkflowVerdictAgreement(final, statement.Result); !agrees {
+			return statement, true, errors.New("structured_review_conflicts_with_native_verdict")
+		}
+	}
+	return statement, true, nil
+}
+
+// LegacyMatches requires one unambiguous complete final to publish the exact
+// linked report and target. The path, Markdown and companion are checked separately.
+func (answers WorkflowReviewFinals) LegacyMatches(path, commit, verdict string, targetBound bool) bool {
+	if len(answers) != 1 || len(commit) < 8 {
+		return false
+	}
+	answer := answers[0]
+	return (strings.Contains(answer, "]("+path+")") || strings.Contains(answer, "]("+path+"#")) &&
+		(targetBound || strings.Contains(answer, commit[:8])) && workflowFinalVerdict(answer, verdict) &&
+		rolepolicy.WorkflowVerdictTargetAgrees(answer, commit)
+}
+
+func VerifyLegacyWorkflowReviewPublication(ctx context.Context, a Attempt, task, path, commit, verdict string, targetBound bool, terminal time.Time) bool {
+	answers, err := ReadWorkflowReviewFinals(ctx, a, task, terminal)
 	if err != nil {
 		return false
 	}
-	answers, err := workflowNativeFinalStatements(raw, a, terminal)
-	if err != nil || len(commit) < 8 {
-		return false
-	}
-	count := 0
-	for _, answer := range answers {
-		if (strings.Contains(answer, "]("+path+")") || strings.Contains(answer, "]("+path+"#")) &&
-			(targetBound || strings.Contains(answer, commit[:8])) && workflowFinalVerdict(answer, verdict) {
-			count++
-		}
-	}
-	return count == 1
+	_, present, _ := answers.Structured(task, "", a.AttemptID)
+	return !present && answers.LegacyMatches(path, commit, verdict, targetBound)
 }
 
 func workflowFinalVerdict(answer, expected string) bool {
-	first, _, _ := strings.Cut(strings.TrimSpace(answer), "\n\n")
-	return rolepolicy.WorkflowVerdictMatches(first, expected)
+	return rolepolicy.WorkflowVerdictMatches(answer, expected)
 }
 
 func nativeReviewFromThread(raw []byte, native, task, reportSHA, attempt string) (rolepolicy.ReviewStatement, error) {

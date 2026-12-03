@@ -63,10 +63,14 @@ func TestWorkflowHTTPReviewHistoryResumesAndInvalidates(t *testing.T) {
 	bind := func(task, path, native, attempt string) {
 		t.Helper()
 		stamp := now.Add(-time.Hour).Format(time.RFC3339Nano)
+		bindingAt := stamp
+		if attempt == "review179-run" {
+			bindingAt = now.Add(-time.Second).Format(time.RFC3339Nano)
+		}
 		for _, event := range []runtimeobs.ExecutionEvent{
 			{EventKind: "state", ObservedAt: stamp, TurnID: "turn-" + attempt, AttemptID: attempt, Provider: "codex",
 				SessionID: native, RuntimeAgentID: native, State: runtimeobs.StateRunning, EvidenceSource: runtimeobs.EvidenceHook, ObservationQuality: runtimeobs.QualityObserved},
-			{EventKind: "binding", ObservedAt: stamp, TurnID: "turn-" + attempt, AttemptID: attempt, TaskID: task, AgentPath: path,
+			{EventKind: "binding", ObservedAt: bindingAt, TurnID: "turn-" + attempt, AttemptID: attempt, TaskID: task, AgentPath: path,
 				BindingEvidence: map[string]string{"assignment_id": "assignment-" + attempt}, BindingSource: "explicit",
 				EvidenceSource: runtimeobs.EvidenceManualBinding, ObservationQuality: runtimeobs.QualityAuthoritative},
 		} {
@@ -156,6 +160,28 @@ func TestWorkflowHTTPReviewHistoryResumesAndInvalidates(t *testing.T) {
 	all := get()
 	if all.RefreshIncomplete || len(all.Reviews) != count || all.Reviews[0].AttemptID != "review000-run" || all.Reviews[0].DecisionID != "review000" {
 		t.Fatalf("separate GET did not reach all episodes and earliest alias: %d", len(all.Reviews))
+	}
+
+	// Reuse the actual handler's warm verification state at an earlier
+	// instant. The final report link existed, but its task binding did not.
+	historical := now.Add(-2 * time.Second)
+	bindings, err := activity.ReadWorkflowExecutions(project, task, historical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflowResponseCache.Lock()
+	warm := workflowResponseCache.items[project+"\x00"+task].reviewChecks
+	workflowResponseCache.Unlock()
+	for _, checks := range []workflowReviewChecks{{}, warm} {
+		earlier, _ := workflowReviewProgressFrom(project, task, raw, nil, bindings, nil, historical, all, checks, false)
+		if earlier.LinkedCount != count || len(earlier.Reviews) != count-1 || earlier.LatestReviewed.AttemptID != "review178-run" {
+			t.Fatalf("future binding leaked into a historical projection: %d", len(earlier.Reviews))
+		}
+	}
+	latest := all.LatestReviewed
+	if latest.AttemptID != "review179-run" || !latest.AvailableAt.Equal(now.Add(-time.Second)) ||
+		!latest.ResultObservedAt.Before(latest.AvailableAt) {
+		t.Fatalf("publication time and availability collapsed: %+v", latest)
 	}
 
 	write(filepath.Join(decisions, "broken.json"), []byte("{"))

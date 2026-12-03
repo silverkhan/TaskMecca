@@ -27,6 +27,7 @@ type WorkflowReviewResult struct {
 	ReportSHA256     string    `json:"report_sha256"`
 	LinkedAt         time.Time `json:"linked_at"`
 	ResultObservedAt time.Time `json:"result_observed_at"`
+	AvailableAt      time.Time `json:"available_at"`
 	ResultTimeSource string    `json:"result_time_source"`
 	EvidenceSource   string    `json:"evidence_source"`
 	VerifiedAt       time.Time `json:"verified_at"`
