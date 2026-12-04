@@ -266,3 +266,42 @@ func TestT3ActivityActorRejectsOtherAssignmentsAndClaims(t *testing.T) {
 		})
 	}
 }
+
+func TestT3ForegroundDescriptionRecognizesOnlyPlainStockShellBodies(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"observed Controller shape", "/bin/zsh -lc 'git status --short'", "Inspect Git source"},
+		{"observed Worker shape", "/bin/zsh -lc 'node --test /private/tmp/redacted/smoke.test.cjs'", "Run JavaScript verification"},
+		{"Go verification", "/bin/zsh -lc 'go test ./internal/runtimeobs -run TestT3Activity -count 1'", "Run Go verification"},
+		{"raw command preserved", "git status --short", "Inspect Git source"},
+		{"raw foreground pipeline preserved", "git status --short | head -5", "Run foreground shell commands"},
+		{"unexpected flags", "/bin/zsh -ic 'git status --short'", ""},
+		{"additional flags", "/bin/zsh -lc -x 'git status --short'", ""},
+		{"nonstock shell", "/tmp/zsh -lc 'git status --short'", ""},
+		{"path-qualified command", "/bin/zsh -lc '/tmp/git status --short'", ""},
+		{"unquoted command", "/bin/zsh -lc git status --short", ""},
+		{"double-quoted wrapper", `/bin/zsh -lc "git status --short"`, ""},
+		{"mixed inner quotes", `/bin/zsh -lc 'node --test "case name.cjs"'`, ""},
+		{"multiple wrapper arguments", "/bin/zsh -lc 'git status --short' 'extra'", ""},
+		{"trailing whitespace outside wrapper", "/bin/zsh -lc 'git status --short' ", ""},
+		{"truncated wrapper", "/bin/zsh -lc 'git status --short", ""},
+		{"empty body", "/bin/zsh -lc ''", ""},
+		{"unknown subcommand", "/bin/zsh -lc 'git push'", ""},
+		{"redirect", "/bin/zsh -lc 'git status > output.txt'", ""},
+		{"eval", "/bin/zsh -lc 'eval git status'", ""},
+		{"substitution", "/bin/zsh -lc 'git status $(helper)'", ""},
+		{"background", "/bin/zsh -lc 'git status &'", ""},
+		{"second command", "/bin/zsh -lc 'git status; git status'", ""},
+		{"wildcard", "/bin/zsh -lc 'node --test *.cjs'", ""},
+		{"comment", "/bin/zsh -lc 'git status # comment'", ""},
+		{"line break", "/bin/zsh -lc 'git status\ngit status'", ""},
+		{"backslash", "/bin/zsh -lc 'node --test case\\ name.cjs'", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := t3ForegroundDescription(tc.input); got != tc.want {
+				t.Fatalf("description %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

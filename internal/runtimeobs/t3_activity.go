@@ -419,6 +419,25 @@ func t3ActivityDescription(item t3ActivityItem) string {
 }
 
 func t3ForegroundDescription(command string) string {
+	const stockShell = "/bin/zsh -lc '"
+	if body, wrapped := strings.CutPrefix(command, stockShell); wrapped {
+		body, closed := strings.CutSuffix(body, "'")
+		// T3 serializes a simple command as one single-quoted -lc argument.
+		// Accept plain words only. Shell syntax and ambiguous quoting stay
+		// outside the measured subset, even when the first word is allowed.
+		if !closed || strings.ContainsFunc(body, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' || strings.ContainsRune(" _./-:", r))
+		}) {
+			return ""
+		}
+		args := strings.Fields(body)
+		if len(args) == 0 || strings.ContainsRune(args[0], '/') {
+			return ""
+		}
+		return t3ForegroundCommand(args)
+	}
+
 	// Simple foreground sequences are common in the ordinary tool path.
 	// Reject substitutions, redirects, background jobs and unknown pieces.
 	if strings.ContainsAny(command, "`$<>\\") {

@@ -216,6 +216,12 @@ func TestActivityWorkflowHTTPCollectsOrdinaryProjectlessT3Receipts(t *testing.T)
 	for _, actor := range actors {
 		thread, run, attempt := "thread-"+actor.native, "run-"+actor.native, "attempt-"+actor.native
 		provider, turn := "provider-"+actor.native, "turn-"+actor.native
+		command := "/bin/zsh -lc 'git status --short'"
+		status, exitCode := "completed", 0
+		if actor.role == "worker" {
+			command = "/bin/zsh -lc 'node --test private-fixture-name.test.cjs'"
+			status, exitCode = "failed", 1
+		}
 		sql(fmt.Sprintf(`
 		 INSERT INTO orchestration_v2_projection_threads VALUES(%[1]s,'owned-project',NULL,NULL);
 		 INSERT INTO orchestration_v2_projection_runs VALUES(%[1]s,%[2]s,'codex','running',NULL,1,%[3]s);
@@ -223,10 +229,10 @@ func TestActivityWorkflowHTTPCollectsOrdinaryProjectlessT3Receipts(t *testing.T)
 		 INSERT INTO orchestration_v2_projection_run_attempts VALUES(%[1]s,%[2]s,%[4]s,'running',
 		     json_object('nativeThreadId',%[5]s,'startedAt',%[6]s,'startedModes',json_object('runtimeMode','full-access')),1,%[3]s,'codex');
 		 INSERT INTO orchestration_v2_projection_provider_turns VALUES(%[7]s,%[1]s,%[3]s,%[4]s,%[6]s,NULL,'running');
-		 INSERT INTO orchestration_v2_projection_turn_items VALUES(%[2]s,%[1]s,%[3]s,%[7]s,1,'command_execution','completed',
-		    json_object('input','git status --short','exitCode',0,'startedAt',%[8]s,'completedAt',%[9]s,'nativeItemRef',
+		 INSERT INTO orchestration_v2_projection_turn_items VALUES(%[2]s,%[1]s,%[3]s,%[7]s,1,'command_execution',%[11]s,
+		    json_object('input',%[10]s,'exitCode',%[12]d,'startedAt',%[8]s,'completedAt',%[9]s,'nativeItemRef',
 		     json_object('driver','codex','strength','strong','nativeId',%[5]s)));
-		`, quote(thread), quote(run), quote(provider), quote(attempt), quote(actor.native), stamp(0), quote(turn), stamp(3), stamp(5)))
+		`, quote(thread), quote(run), quote(provider), quote(attempt), quote(actor.native), stamp(0), quote(turn), stamp(3), stamp(5), quote(command), quote(status), exitCode))
 		sel := runtimeobs.T3Selector{ThreadID: thread, SessionID: actor.native, RuntimeAgentID: actor.native}
 		observed, receipt, err := runtimeobs.ObserveT3Execution(project, sel, at(1))
 		if err != nil || receipt.CanonicalProject != "" {
@@ -261,19 +267,23 @@ func TestActivityWorkflowHTTPCollectsOrdinaryProjectlessT3Receipts(t *testing.T)
 	}
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/activity?"+url.Values{"project": {project}, "task": {task}}.Encode(), nil))
+	if strings.Contains(response.Body.String(), "private-fixture-name") || strings.Contains(response.Body.String(), "/bin/zsh") {
+		t.Fatal("ordinary tool details exposed raw command data")
+	}
 	var value struct{ Workflow activity.Workflow }
 	if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil || response.Code != http.StatusOK {
 		t.Fatalf("HTTP %d: %v", response.Code, err)
 	}
 	roles := make(map[string]int)
+	descriptions := map[string]string{"worker": "Run JavaScript verification", "reviewer": "Inspect Git source"}
 	for _, row := range value.Workflow.Rows {
 		for _, interval := range row.Intervals {
 			if interval.EndEvidenceSource == runtimeobs.T3ActivitySource && interval.Measured &&
 				interval.Start.Equal(at(3)) && interval.End.Equal(at(5)) {
 				a := bound[row.Role]
 				if interval.AttemptID != a.AttemptID || interval.AssignmentID != a.BindingEvidence["assignment_id"] ||
-					interval.SessionID != a.SessionID {
-					t.Fatalf("wrong workflow episode for %s: %+v", row.Role, interval)
+					interval.SessionID != a.SessionID || interval.Explanation != descriptions[row.Role] {
+					t.Fatalf("wrong workflow episode or description for %s: %+v", row.Role, interval)
 				}
 				roles[row.Role]++
 			}
