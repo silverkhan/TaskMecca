@@ -11,6 +11,8 @@ import (
     "strings"
 )
 
+func webProcessTestIsolation() bool { return false }
+
 func startManagedWebProcess(exe string,args []string,project string) error {
     logFile,err:=os.OpenFile(WebLogPath(),os.O_CREATE|os.O_WRONLY|os.O_APPEND,0644)
     if err!=nil { return err }
@@ -27,11 +29,16 @@ func startManagedWebProcess(exe string,args []string,project string) error {
     return cmd.Process.Release()
 }
 
-func managedWebProcessActive() bool { return false }
+func managedWebProcessActive() (bool,error) { return false,nil }
+
+func managedServiceStatus() (ServiceState,error) { return serviceStatusWithToken(),nil }
+func inspectManagedServiceStatus() (ServiceState,error) { return InspectServiceStatus() }
 
 // Non-macOS managed Web servers do not install a persistent launchd unit.
 func ManagedWebRegistration() (string, bool, error) { return "", false, nil }
 func RemoveManagedWebRegistration() error { return nil }
+func RemoveInstalledWebOwnership(string) error { return nil }
+func PrepareInstalledWebUpgrade() error { return nil }
 
 func stopManagedWebProcess() error { return nil }
 

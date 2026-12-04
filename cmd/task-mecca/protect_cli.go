@@ -158,7 +158,7 @@ func runProtectCLI(args []string,out,stderr io.Writer)int{
 		v:=map[string]any{"cli_version":version,"channel":maintenance.CurrentChannel(),"framework_version":"unknown","web_running":false,"web_version":"unknown","web_applied":"unknown"}
 		data,e:=os.ReadFile(filepath.Join(abs,"_task_mecca","VERSION"))
 		if e==nil{v["framework_version"]=strings.TrimSpace(string(data))}
-		state:=webui.ServiceStatus()
+		state,_:=webui.InspectInstalledService()
 		if state.Running{v["web_running"]=true;v["web_version"]=state.Version;v["web_applied"]=state.Project==abs}
 		if *asJSON{_ = json.NewEncoder(out).Encode(v)}else{fmt.Fprintf(out,"%+v\n",v)}
 		return 0

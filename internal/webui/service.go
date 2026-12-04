@@ -92,23 +92,31 @@ func NewServiceIdentity() (string,string,error) {
 }
 
 func writeServiceState(state ServiceState) error {
-    if err:=os.MkdirAll(webServiceDir(),0755); err!=nil { return err }
+    return writeServiceStateAt(webStatePath(), state)
+}
+
+func writeServiceStateAt(path string, state ServiceState) error {
+    if err:=os.MkdirAll(filepath.Dir(path),0755); err!=nil { return err }
     data,err:=json.MarshalIndent(state,"","  ")
     if err!=nil { return err }
-    tmp:=webStatePath()+".tmp"
+    tmp:=path+".tmp"
     if err=os.WriteFile(tmp,append(data,'\n'),0600); err!=nil { return err }
-    return os.Rename(tmp,webStatePath())
+    return os.Rename(tmp,path)
 }
 
 func removeServiceState(instanceID string,pid ...int) {
-    data,err:=os.ReadFile(webStatePath())
+    removeServiceStateAt(webStatePath(), instanceID, pid...)
+}
+
+func removeServiceStateAt(path, instanceID string, pid ...int) {
+    data,err:=os.ReadFile(path)
     if err!=nil { return }
     var current ServiceState
     if json.Unmarshal(data,&current)==nil {
         if instanceID!="" && current.InstanceID!=instanceID { return }
         if len(pid)>0 && pid[0]>0 && current.PID!=pid[0] { return }
     }
-    _=os.Remove(webStatePath())
+    _=os.Remove(path)
 }
 
 func readServiceState() (ServiceState,error) {
@@ -157,12 +165,23 @@ func NormalizeManagedHost(host string) string {
 // InspectServiceStatus does not remove stale state or modify any file.
 // Uninstall --dry-run must be strictly read-only, including a stale Web PID.
 func InspectServiceStatus() (ServiceState, error) {
+    if webProcessTestIsolation() { return ServiceState{}, nil }
     state, err := readServiceState()
     if errors.Is(err, os.ErrNotExist) { return ServiceState{},nil }
     if err != nil { return ServiceState{},err }
     state.Running=healthState(state)
     state.ControlToken=""
     return state,nil
+}
+
+// InspectInstalledService validates the registered job and recorded process
+// without changing the shared state directory.
+func InspectInstalledService() (ServiceState, error) {
+    if webProcessTestIsolation() { return ServiceState{}, nil }
+    if _,err := managedWebProcessActive(); err != nil { return ServiceState{}, err }
+    state,err := inspectManagedServiceStatus()
+    state.ControlToken = ""
+    return state,err
 }
 
 func ServiceStatus() ServiceState {
@@ -182,8 +201,26 @@ func serviceStatusWithToken() ServiceState {
     return state
 }
 
+var errWebProcessTestIsolation = errors.New("managed Web processes are disabled in test isolation")
+
+// CheckInstalledWebMutation guards CLI operations that also modify the
+// installation or user-global settings outside the Web service manager.
+func CheckInstalledWebMutation() error {
+    if webProcessTestIsolation() {
+        return errWebProcessTestIsolation
+    }
+    return nil
+}
+
 func StartService(config Config) (ServiceState,error) {
-    if current:=ServiceStatus(); current.Running {
+    if webProcessTestIsolation() {
+        return ServiceState{}, errWebProcessTestIsolation
+    }
+    if _, err := managedWebProcessActive(); err != nil { return ServiceState{},err }
+    current, err := managedServiceStatus()
+    if err != nil { return ServiceState{}, err }
+    if current.Running {
+        current.ControlToken = ""
         if config.OpenBrowser { openBrowser(current.URL) }
         return current,nil
     }
@@ -222,15 +259,19 @@ func StartService(config Config) (ServiceState,error) {
 }
 
 func StopService() (ServiceState,error) {
-    state:=serviceStatusWithToken()
+    if webProcessTestIsolation() { return ServiceState{}, nil }
+    active, err := managedWebProcessActive()
+    if err != nil { return ServiceState{}, err }
+    state, err := managedServiceStatus()
+    if err != nil { return ServiceState{}, err }
     if !state.Running {
-        if managedWebProcessActive() {
+        if active {
             if err:=stopManagedWebProcess(); err!=nil { return state,err }
         }
         return state,nil
     }
 
-    if managedWebProcessActive() {
+    if active {
         if state.TailscaleManaged {
             if err:=disableOwnedTailscaleServe(state.Port); err!=nil { return state,err }
         }
@@ -279,7 +320,12 @@ func StopService() (ServiceState,error) {
 }
 
 func RestartService(config Config) (ServiceState,error) {
-    current:=serviceStatusWithToken()
+    if webProcessTestIsolation() {
+        return ServiceState{}, errWebProcessTestIsolation
+    }
+    if _, err := managedWebProcessActive(); err != nil { return ServiceState{}, err }
+    current, err := managedServiceStatus()
+    if err != nil { return ServiceState{}, err }
     if current.Running {
         if config.Host=="" || config.Host=="auto" {
             config.Host=NormalizeManagedHost(current.Host)

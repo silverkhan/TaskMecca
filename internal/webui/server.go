@@ -43,6 +43,7 @@ var previewBuildsProvider = func(ctx stdcontext.Context, limit int) ([]preview.B
 type projectMonitoringStartKey struct{}
 
 type Config struct {
+	statePath string
 	Project      string
 	Root         string
 	Host         string
@@ -1585,6 +1586,12 @@ func handler(project, root, version, instanceID, controlToken string, restartCh 
 			}
 			expectedVersion = request.ExpectedVersion
 		}
+		if restartCh != nil && !webProcessTestIsolation() {
+			if err := PrepareInstalledWebUpgrade(); err != nil {
+				writeJSON(w, map[string]any{"error": err.Error()}, http.StatusConflict)
+				return
+			}
+		}
 		if !upgradeTracker.begin() {
 			writeJSON(w, map[string]any{"error": "update already in progress", "status": upgradeTracker.snapshot()}, 409)
 			return
@@ -2012,14 +2019,11 @@ func resolveWebHost(requested string) (string, string) {
 }
 
 func findListener(host string, port int) (net.Listener, int, error) {
-	if port < 1 {
-		port = DefaultPort
-	}
 	listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", host, port))
 	if err != nil {
 		return nil, 0, fmt.Errorf("Task Mecca Web cannot bind %s:%d: %w; another process may already use this port. Use --port <port> to choose another port", host, port, err)
 	}
-	return listener, port, nil
+	return listener, listener.Addr().(*net.TCPAddr).Port, nil
 }
 
 func openBrowser(url string) {
@@ -2193,6 +2197,41 @@ func configureMacTailscaleAsync(port int, instanceID string) {
 	publish(url, "serve", "", managed)
 }
 
+// PrepareForeground isolates a CLI test child's state from its inherited home.
+// The caller defers cleanup when isolation was enabled.
+func (config *Config) PrepareForeground() (cleanup func(), err error) {
+	if !webProcessTestIsolation() {
+		return nil, nil
+	}
+	dir, err := os.MkdirTemp("", "task-mecca-web-test-*")
+	if err != nil {
+		return nil, err
+	}
+	global := isGlobalWebRoot(config.Project)
+	parentHome, hadParentHome := os.LookupEnv("TASK_MECCA_HOME")
+	if err := os.Setenv("TASK_MECCA_HOME", dir); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	if global {
+		config.Project = GlobalWebRoot()
+	}
+	config.statePath = filepath.Join(dir, "state.json")
+	config.Host = "127.0.0.1"
+	config.OpenBrowser = false
+	if config.Port == DefaultPort {
+		config.Port = 0
+	}
+	return func() {
+		if hadParentHome {
+			_ = os.Setenv("TASK_MECCA_HOME", parentHome)
+		} else {
+			_ = os.Unsetenv("TASK_MECCA_HOME")
+		}
+		_ = os.RemoveAll(dir)
+	}, nil
+}
+
 func Run(config Config) error {
 	// The Preview listener must never enter the normal Tailscale/auto-host
 	// management path. Explicit loopback is mandatory for a Preview child.
@@ -2203,7 +2242,7 @@ func Run(config Config) error {
 		(config.Host == "0.0.0.0" && os.Getenv("TASK_MECCA_PREVIEW_SANDBOX") == "docker")) {
 		return errors.New("Preview Web must bind to loopback or a Docker-isolated container")
 	}
-	if config.Port <= 0 {
+	if config.Port <= 0 && config.statePath == "" {
 		config.Port = DefaultPort
 	}
 	if config.InstanceID == "" || config.ControlToken == "" {
@@ -2223,6 +2262,21 @@ func Run(config Config) error {
 	handler, err := handler(config.Project, config.Root, config.Version, config.InstanceID, config.ControlToken, restartCh, stopCh)
 	if err != nil {
 		return err
+	}
+	if config.statePath != "" {
+		isolatedHandler := handler
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				switch r.URL.Path {
+				case "/api/upgrade", "/api/channel-switch", "/api/admin/restart", "/api/environment/enter-pr", "/api/environment/return-dev", "/api/runtime/hooks":
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": errWebProcessTestIsolation.Error()})
+					return
+				}
+			}
+			isolatedHandler.ServeHTTP(w, r)
+		})
 	}
 
 	requestedHost := strings.TrimSpace(config.Host)
@@ -2246,12 +2300,12 @@ func Run(config Config) error {
 		}
 		localURL = fmt.Sprintf("http://127.0.0.1:%d/", port)
 
-		if runtime.GOOS == "darwin" {
+		if runtime.GOOS == "darwin" && !webProcessTestIsolation() {
 			// Publish the local listener and health before querying/reconfiguring
 			// Tailscale. On failure, the existing local Web must remain usable.
 			macTLSPending = true
 			tailscaleMode = "initializing"
-		} else if autoTailscaleIPv4Provider() != "" {
+		} else if runtime.GOOS != "darwin" && autoTailscaleIPv4Provider() != "" {
 			// Windows/Linux HTTPS setup can involve a slow first certificate
 			// provision. Publish the local service first and finish HTTPS in
 			// the background so startup success never depends on that latency.
@@ -2288,7 +2342,11 @@ func Run(config Config) error {
 	if preferredURL == "" {
 		preferredURL = tailscaleURL
 	}
-	if err = writeServiceState(ServiceState{
+	statePath := config.statePath
+	if statePath == "" {
+		statePath = webStatePath()
+	}
+	if err = writeServiceStateAt(statePath, ServiceState{
 		PID: os.Getpid(), InstanceID: config.InstanceID, ControlToken: config.ControlToken,
 		Host: requestedHost, Port: port, URL: preferredURL, LocalURL: localURL, TailscaleURL: tailscaleURL,
 		TLSEnabled: tailscaleURL != "", TLSError: tlsError,
@@ -2298,7 +2356,7 @@ func Run(config Config) error {
 		_ = primaryListener.Close()
 		return err
 	}
-	defer removeServiceState(config.InstanceID, os.Getpid())
+	defer removeServiceStateAt(statePath, config.InstanceID, os.Getpid())
 	if macTLSPending {
 		go configureMacTailscaleAsync(port, config.InstanceID)
 	}
@@ -2311,7 +2369,7 @@ func Run(config Config) error {
 		fmt.Println("tailscale: " + tailscaleURL)
 	} else if directTLSPending || macTLSPending {
 		fmt.Println("tailscale HTTPS: initializing in background")
-	} else if autoMode && tailscaleIPv4() != "" {
+	} else if autoMode && !webProcessTestIsolation() && tailscaleIPv4() != "" {
 		fmt.Println("tailscale HTTPS: unavailable")
 		if tlsError != "" {
 			fmt.Println("  " + tlsError)

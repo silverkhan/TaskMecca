@@ -91,6 +91,19 @@ cp "${tmp}/${asset}" "${install_path}.tmp"
 chmod +x "${install_path}.tmp"
 mv "${install_path}.tmp" "$install_path"
 
+if [ "$platform" = macos ]; then
+  # Record the physical installation path so replacement upgrades keep the
+  # same service owner, while a copied binary has no claim to the LaunchAgent.
+  physical_dir="$(cd "$install_dir" && pwd -P)"
+  physical_path="$physical_dir/$(basename "$install_path")"
+  receipt_tmp="$(mktemp "${physical_path}.service-owner.XXXXXXXX")"
+  if ! printf '%s\n' "$physical_path" > "$receipt_tmp" ||
+     ! mv -f "$receipt_tmp" "${physical_path}.service-owner"; then
+    rm -f "$receipt_tmp"
+    fail "could not record macOS Web ownership for $physical_path"
+  fi
+fi
+
 say "Installed: $install_path"
 "$install_path" --version
 

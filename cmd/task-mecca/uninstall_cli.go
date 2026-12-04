@@ -71,7 +71,7 @@ func buildUninstallPlan(executable,home,management string,purge bool) (uninstall
             "Project-local agent configuration/Hooks (not modified automatically)",
             "Global Task Mecca data and project registry (unless --purge-settings)"},
     }
-    svcState,err:=webui.InspectServiceStatus()
+    svcState,err:=webui.InspectInstalledService()
     if err!=nil{return result,err}
     result.WebRunning=svcState.Running
     svc,exists,err:=webui.ManagedWebRegistration()
@@ -182,6 +182,12 @@ func runUninstallCLI(args []string,in io.Reader,out,errorsOut io.Writer) int {
         fmt.Fprintln(errorsOut,"--json is supported only with --dry-run")
         return 2
     }
+    if !*dryRun {
+        if err := webui.CheckInstalledWebMutation(); err != nil {
+            fmt.Fprintln(errorsOut, err)
+            return 2
+        }
+    }
     exe,err:=os.Executable()
     if err!=nil {fmt.Fprintln(errorsOut,err);return 2}
     home,err:=os.UserHomeDir()
@@ -212,6 +218,7 @@ func runUninstallCLI(args []string,in io.Reader,out,errorsOut io.Writer) int {
         if strings.TrimSpace(text)!="uninstall" {fmt.Fprintln(out,"Cancelled; nothing changed.");return 1}
     }
     if err:=performUninstall(plan,out);err!=nil {fmt.Fprintln(errorsOut,err);return 2}
+    if err:=webui.RemoveInstalledWebOwnership(plan.Executable);err!=nil {fmt.Fprintf(errorsOut,"could not remove Web service ownership receipt: %v\n",err);return 2}
     fmt.Fprintln(out,"Task Mecca program uninstall complete.")
     return 0
 }

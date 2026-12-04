@@ -256,6 +256,7 @@ func run(args []string) int {
             fmt.Fprintln(os.Stderr,"channel takes zero arguments or one of: stable, dev")
             return 2
         }
+        if err = webui.CheckInstalledWebMutation(); err != nil { break }
         before:=maintenance.CurrentChannel()
         if err=maintenance.SetChannel(positional[0]); err==nil {
             after:=maintenance.CurrentChannel()
@@ -379,6 +380,7 @@ func run(args []string) int {
 			}
 		}
     case "upgrade":
+        if err = webui.PrepareInstalledWebUpgrade(); err != nil { break }
         var result maintenance.UpgradeResult
         result, err = maintenance.Upgrade(version)
         if err == nil {
@@ -387,7 +389,8 @@ func run(args []string) int {
             } else {
                 fmt.Printf("Task Mecca upgraded %s -> %s\n", result.From, result.To)
                 fmt.Printf("CLI update complete. New task-mecca commands will use %s; no CLI restart is required.\n", result.To)
-                webState:=webui.ServiceStatus()
+                webState, statusErr:=webui.InspectInstalledService()
+                if statusErr != nil { fmt.Fprintln(os.Stderr, statusErr); break }
                 if webState.Running {
                     if result.Scheduled {
                         fmt.Printf("Task Mecca Web is running on %s. Stopping it so Windows can replace the executable after this command exits...\n", webState.Version)
@@ -775,10 +778,18 @@ func run(args []string) int {
         switch action {
         case "", "start":
             if foreground {
+                var cleanup func()
+                cleanup, err = config.PrepareForeground()
+                if err != nil { break }
+                if cleanup != nil { defer cleanup() }
                 if webInstanceID=="" {
-                    if current:=webui.ServiceStatus(); current.Running {
-                        printWebState("Task Mecca Web is already running",current)
-                        break
+                    if cleanup == nil {
+                        current, statusErr := webui.InspectInstalledService()
+                        if statusErr != nil { err = statusErr; break }
+                        if current.Running {
+                            printWebState("Task Mecca Web is already running",current)
+                            break
+                        }
                     }
                     var id,token string
                     id,token,err=webui.NewServiceIdentity()
@@ -795,7 +806,8 @@ func run(args []string) int {
                 }
             }
         case "status":
-            state:=webui.ServiceStatus()
+            state, statusErr := webui.InspectInstalledService()
+            if statusErr != nil { err = statusErr; break }
             if !state.Running {
                 fmt.Println("Task Mecca Web is not running")
                 break
@@ -823,7 +835,7 @@ func run(args []string) int {
                 if state.PID==0 { fmt.Println("Task Mecca Web is not running") } else { fmt.Println("Task Mecca Web stopped") }
             }
         case "logs":
-            err=webui.StreamLogs(os.Stdout,follow)
+            if err = webui.CheckInstalledWebMutation(); err == nil { err=webui.StreamLogs(os.Stdout,follow) }
         default:
             fmt.Fprintln(os.Stderr,"unknown web action: "+action+" (use status, restart, stop, or logs)")
             return 2
