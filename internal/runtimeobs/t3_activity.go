@@ -174,12 +174,10 @@ func CollectT3Activity(ctx context.Context, project string, activatedAt, now tim
 			attributionIssues = append(attributionIssues, fmt.Errorf("%s %s: persisted role policy unavailable", task, a.AttemptID))
 			continue
 		}
-		actor, ok := resolveT3ActivityActor(a, task, policy, assignments, claims.Handoffs)
-		if !ok {
-			attributionIssues = append(attributionIssues, fmt.Errorf("%s %s: exact role assignment or claim unavailable", task, a.AttemptID))
+		boundAt, err := time.Parse(time.RFC3339Nano, a.BindingAt)
+		if err != nil {
 			continue
 		}
-
 		// Only an existing durable START intent can reopen the scan window
 		// after a restart. The observed tool and source timestamps still
 		// have to match the original intent before either edge is replayed.
@@ -187,16 +185,28 @@ func CollectT3Activity(ctx context.Context, project string, activatedAt, now tim
 		if pending := recovery[a.AttemptID]; !pending.IsZero() && pending.Before(floor) {
 			floor = pending
 		}
-		if floor.Before(actor.From) {
-			floor = actor.From
+		if floor.Before(boundAt) {
+			floor = boundAt
 		}
 		items, err := store.withContext(ctx).readActivityItems(project, r, floor)
 		if err != nil {
 			return fmt.Errorf("T3 tool source unavailable: %w", err)
 		}
+		attributionMissing := false
 		for _, item := range items {
 			if ctx.Err() != nil || remaining == 0 {
 				break
+			}
+			from, fromErr := time.Parse(time.RFC3339Nano, item.Started)
+			to, toErr := time.Parse(time.RFC3339Nano, item.Completed)
+			if fromErr != nil || toErr != nil || from.Before(floor) || !to.After(from) ||
+				to.After(now) || t3ActivityDescription(item) == "" {
+				continue
+			}
+			actor, ok := resolveT3ActivityActor(a, task, policy, assignments, claims.Handoffs, from, to)
+			if !ok {
+				attributionMissing = true
+				continue
 			}
 			start, end, ok := t3ActivityPair(a, actor, task, item, now)
 			if !ok {
@@ -218,7 +228,7 @@ func CollectT3Activity(ctx context.Context, project string, activatedAt, now tim
 					eligible = false
 					break
 				}
-				asOf, ok := resolveT3ActivityActor(a, task, atPolicy, assignments, claims.Handoffs)
+				asOf, ok := resolveT3ActivityActor(a, task, atPolicy, assignments, claims.Handoffs, from, to)
 				if !ok || asOf != actor {
 					eligible = false
 					break
@@ -243,6 +253,9 @@ func CollectT3Activity(ctx context.Context, project string, activatedAt, now tim
 					return err
 				}
 			}
+		}
+		if attributionMissing {
+			attributionIssues = append(attributionIssues, fmt.Errorf("%s %s: exact role assignment or claim unavailable for a tool interval", task, a.AttemptID))
 		}
 	}
 	return errors.Join(ctx.Err(), errors.Join(attributionIssues...))
@@ -281,10 +294,11 @@ func uniqueT3ClaimTask(a Attempt, claims map[string]handoffjournal.Handoff) stri
 	return task
 }
 
-func resolveT3ActivityActor(a Attempt, task string, p *rolepolicy.Policy, assignments []Assignment, claims map[string]handoffjournal.Handoff) (t3ActivityActor, bool) {
+func resolveT3ActivityActor(a Attempt, task string, p *rolepolicy.Policy, assignments []Assignment, claims map[string]handoffjournal.Handoff, from, to time.Time) (t3ActivityActor, bool) {
 	actor := t3ActivityActor{}
 	boundAt, err := time.Parse(time.RFC3339Nano, a.BindingAt)
-	if err != nil || task == "" || a.BindingState != BindingBound || (a.TaskID != "" && a.TaskID != task) {
+	if err != nil || task == "" || a.BindingState != BindingBound || (a.TaskID != "" && a.TaskID != task) ||
+		from.Before(boundAt) || !to.After(from) {
 		return actor, false
 	}
 	actor.From = boundAt
@@ -331,23 +345,34 @@ func resolveT3ActivityActor(a Attempt, task string, p *rolepolicy.Policy, assign
 		}
 	}
 	for _, h := range claims {
-		if h.TaskID != task || !t3ClaimMatches(a, h) {
+		if !t3ClaimMatches(a, h) {
 			continue
 		}
 		claimedAt, err := time.Parse(time.RFC3339Nano, h.ClaimedAt)
-		if err != nil || actor.Claim != "" || h.TransferCount != 0 {
+		if err != nil {
+			return t3ActivityActor{}, false
+		}
+		var appliedAt time.Time
+		if h.Applied {
+			appliedAt, err = time.Parse(time.RFC3339Nano, h.AppliedAt)
+			if err != nil || appliedAt.Before(claimedAt) {
+				return t3ActivityActor{}, false
+			}
+		}
+		// Claim lifetimes are half-open for overlap. Work may end at
+		// application, but a new tool cannot start on the applied claim.
+		if !claimedAt.Before(to) || (!appliedAt.IsZero() && !appliedAt.After(from)) {
+			continue
+		}
+		if h.TaskID != task || actor.Claim != "" || h.TransferCount != 0 ||
+			from.Before(claimedAt) || (!appliedAt.IsZero() && to.After(appliedAt)) {
 			return t3ActivityActor{}, false
 		}
 		actor.Claim = h.HandoffID
 		if claimedAt.After(actor.From) {
 			actor.From = claimedAt
 		}
-		if h.Applied {
-			actor.Until, err = time.Parse(time.RFC3339Nano, h.AppliedAt)
-			if err != nil {
-				return t3ActivityActor{}, false
-			}
-		}
+		actor.Until = appliedAt
 	}
 	return actor, actor.Claim != ""
 }
@@ -411,6 +436,10 @@ func t3ActivityDescription(item t3ActivityItem) string {
 			return "Read T3 thread evidence"
 		case "t3-code.t3_thread_send":
 			return "Send T3 thread update"
+		}
+	case "file_change":
+		if item.Status == "completed" {
+			return "Edit files"
 		}
 	case "command_execution":
 		return t3ForegroundDescription(item.Command)

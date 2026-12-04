@@ -467,7 +467,7 @@ func (s t3Store) readActivityItems(project string, r T3Receipt, floor time.Time)
    AND EXISTS (SELECT 1 FROM projection_projects project
                WHERE project.project_id=t.project_id AND project.workspace_root=` + sqlLiteral(project) +
 		` AND project.deleted_at IS NULL AND project.archived_at IS NULL)
-   AND i.type IN ('command_execution','dynamic_tool') AND i.status IN ('completed','failed')
+   AND i.type IN ('command_execution','dynamic_tool','file_change') AND i.status IN ('completed','failed')
    AND (i.type != 'command_execution' OR json_type(i.payload_json,'$.exitCode')='integer')
    AND json_extract(i.payload_json,'$.nativeItemRef.driver')='codex'
    AND json_extract(i.payload_json,'$.nativeItemRef.strength')='strong'

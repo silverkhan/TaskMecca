@@ -233,6 +233,16 @@ func TestActivityWorkflowHTTPCollectsOrdinaryProjectlessT3Receipts(t *testing.T)
 		    json_object('input',%[10]s,'exitCode',%[12]d,'startedAt',%[8]s,'completedAt',%[9]s,'nativeItemRef',
 		     json_object('driver','codex','strength','strong','nativeId',%[5]s)));
 		`, quote(thread), quote(run), quote(provider), quote(attempt), quote(actor.native), stamp(0), quote(turn), stamp(3), stamp(5), quote(command), quote(status), exitCode))
+		if actor.role == "worker" {
+			editStart := quote(at(3).Add(946 * time.Millisecond).Format(time.RFC3339Nano))
+			editEnd := quote(at(3).Add(948 * time.Millisecond).Format(time.RFC3339Nano))
+			sql(fmt.Sprintf(`
+			 INSERT INTO orchestration_v2_projection_turn_items VALUES(%s,%s,%s,%s,2,'file_change','completed',
+			   json_object('startedAt',%s,'completedAt',%s,'nativeItemRef',
+			   json_object('driver','codex','strength','strong','nativeId','worker-edit'),
+			   'fileName','private-edit-name.go','diffStr','private-edit-diff','changes',json_array('private-edit-change')));
+			`, quote(run), quote(thread), quote(provider), quote(turn), editStart, editEnd))
+		}
 		sel := runtimeobs.T3Selector{ThreadID: thread, SessionID: actor.native, RuntimeAgentID: actor.native}
 		observed, receipt, err := runtimeobs.ObserveT3Execution(project, sel, at(1))
 		if err != nil || receipt.CanonicalProject != "" {
@@ -267,17 +277,24 @@ func TestActivityWorkflowHTTPCollectsOrdinaryProjectlessT3Receipts(t *testing.T)
 	}
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/activity?"+url.Values{"project": {project}, "task": {task}}.Encode(), nil))
-	if strings.Contains(response.Body.String(), "private-fixture-name") || strings.Contains(response.Body.String(), "/bin/zsh") {
-		t.Fatal("ordinary tool details exposed raw command data")
+	if strings.Contains(response.Body.String(), "private-fixture-name") || strings.Contains(response.Body.String(), "/bin/zsh") ||
+		strings.Contains(response.Body.String(), "private-edit-") {
+		t.Fatal("ordinary tool details exposed raw command or edit data")
 	}
 	var value struct{ Workflow activity.Workflow }
 	if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil || response.Code != http.StatusOK {
 		t.Fatalf("HTTP %d: %v", response.Code, err)
 	}
 	roles := make(map[string]int)
+	edits := 0
 	descriptions := map[string]string{"worker": "Run JavaScript verification", "reviewer": "Inspect Git source"}
 	for _, row := range value.Workflow.Rows {
 		for _, interval := range row.Intervals {
+			if row.Role == "worker" && interval.EndEvidenceSource == runtimeobs.T3ActivitySource && interval.Measured &&
+				interval.Explanation == "Edit files" && interval.AttemptID == bound["worker"].AttemptID &&
+				interval.Start.Equal(at(3).Add(946*time.Millisecond)) && interval.End.Equal(at(3).Add(948*time.Millisecond)) {
+				edits++
+			}
 			if interval.EndEvidenceSource == runtimeobs.T3ActivitySource && interval.Measured &&
 				interval.Start.Equal(at(3)) && interval.End.Equal(at(5)) {
 				a := bound[row.Role]
@@ -289,8 +306,8 @@ func TestActivityWorkflowHTTPCollectsOrdinaryProjectlessT3Receipts(t *testing.T)
 			}
 		}
 	}
-	if acks["worker"] != 2 || acks["reviewer"] != 2 || roles["worker"] != 1 || roles["reviewer"] != 1 ||
+	if acks["worker"] != 4 || acks["reviewer"] != 2 || roles["worker"] != 1 || roles["reviewer"] != 1 || edits != 1 ||
 		value.Workflow.Measurement.ObservedWallMillis != 2000 {
-		t.Fatalf("default monitor did not produce both exact role intervals: ACKs=%v measured=%v wall=%d", acks, roles, value.Workflow.Measurement.ObservedWallMillis)
+		t.Fatalf("default monitor did not produce both exact role intervals: ACKs=%v measured=%v edits=%d wall=%d", acks, roles, edits, value.Workflow.Measurement.ObservedWallMillis)
 	}
 }

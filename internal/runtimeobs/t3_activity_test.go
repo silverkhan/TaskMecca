@@ -240,11 +240,11 @@ func TestT3ActivityActorRejectsOtherAssignmentsAndClaims(t *testing.T) {
 			if tc.claim {
 				claims["claim"] = claim
 			}
-			got, ok := resolveT3ActivityActor(a, task, &p, []Assignment{assignment}, claims)
+			got, ok := resolveT3ActivityActor(a, task, &p, []Assignment{assignment}, claims, at, at.Add(time.Second))
 			if !ok || got.Role != tc.role || (got.Claim != "") != tc.claim {
 				t.Fatalf("actor %+v, resolved %v", got, ok)
 			}
-			if _, ok := resolveT3ActivityActor(a, "A-113", &p, []Assignment{assignment}, claims); ok {
+			if _, ok := resolveT3ActivityActor(a, "A-113", &p, []Assignment{assignment}, claims, at, at.Add(time.Second)); ok {
 				t.Fatal("foreign task admitted")
 			}
 			if tc.claim {
@@ -253,13 +253,13 @@ func TestT3ActivityActorRejectsOtherAssignmentsAndClaims(t *testing.T) {
 			} else {
 				assignment.AgentPath = "/root/controller/other"
 			}
-			if _, ok := resolveT3ActivityActor(a, task, &p, []Assignment{assignment}, claims); ok {
+			if _, ok := resolveT3ActivityActor(a, task, &p, []Assignment{assignment}, claims, at, at.Add(time.Second)); ok {
 				t.Fatal("foreign assignment or claim admitted")
 			}
 			if tc.role == "reviewer" {
 				a.RuntimeAgentID = "worker-title-with-wrong-native"
 				assignment.AgentPath = a.AgentPath
-				if _, ok := resolveT3ActivityActor(a, task, &p, []Assignment{assignment}, nil); ok {
+				if _, ok := resolveT3ActivityActor(a, task, &p, []Assignment{assignment}, nil, at, at.Add(time.Second)); ok {
 					t.Fatal("reviewer native mismatch fell back to worker role")
 				}
 			}
@@ -303,5 +303,70 @@ func TestT3ForegroundDescriptionRecognizesOnlyPlainStockShellBodies(t *testing.T
 				t.Fatalf("description %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestT3ActivityClaimsFollowToolInterval(t *testing.T) {
+	base := time.Date(2026, 12, 4, 6, 27, 0, 0, time.UTC)
+	at := func(s int) time.Time { return base.Add(time.Duration(s) * time.Second) }
+	stamp := func(s int) string { return at(s).Format(time.RFC3339Nano) }
+	const task = "B-1"
+	const controller = "/root/controller"
+	a := Attempt{AttemptID: "controller-attempt", RuntimeAgentID: "controller-native",
+		AgentPath: controller, BindingAt: stamp(0), BindingState: BindingBound}
+	policy := &rolepolicy.Policy{Operational: rolepolicy.Owner{AgentPath: controller, NativeID: a.RuntimeAgentID}}
+	claim := func(id, task string, start, end int) handoffjournal.Handoff {
+		h := handoffjournal.Handoff{HandoffID: id, TaskID: task, ClaimedAt: stamp(start), ClaimedBy: controller,
+			ClaimedAttemptID: a.AttemptID, Target: handoffjournal.Target{
+				AgentPath: a.AgentPath, AttemptID: a.AttemptID, RuntimeAgentID: a.RuntimeAgentID,
+			}}
+		if end > 0 {
+			h.Applied, h.AppliedAt = true, stamp(end)
+		}
+		return h
+	}
+	first := claim("registration", task, 1, 35)
+	second := claim("completion", task, 79, 0)
+	for _, tc := range []struct {
+		name     string
+		from, to int
+		claims   []handoffjournal.Handoff
+		want     string
+	}{
+		{"first exact claim", 1, 8, []handoffjournal.Handoff{first, second}, first.HandoffID},
+		{"end exactly at first application", 30, 35, []handoffjournal.Handoff{first, second}, first.HandoffID},
+		{"between claims", 35, 79, []handoffjournal.Handoff{first, second}, ""},
+		{"after second claim", 79, 80, []handoffjournal.Handoff{first, second}, second.HandoffID},
+		{"crosses lifetimes", 34, 80, []handoffjournal.Handoff{first, second}, ""},
+		{"overlap contained within tool span", 1, 34, []handoffjournal.Handoff{first, claim("overlap", task, 2, 3)}, ""},
+		{"other task overlap", 79, 82, []handoffjournal.Handoff{first, second, claim("foreign", "B-2", 80, 83)}, ""},
+		{"only other task", 79, 80, []handoffjournal.Handoff{claim("foreign", "B-2", 79, 0)}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := map[string]handoffjournal.Handoff{}
+			for _, item := range tc.claims {
+				claims[item.HandoffID] = item
+			}
+			got, ok := resolveT3ActivityActor(a, task, policy, nil, claims, at(tc.from), at(tc.to))
+			if ok != (tc.want != "") || got.Claim != tc.want {
+				t.Fatalf("claim = %q (%t), want %q", got.Claim, ok, tc.want)
+			}
+		})
+	}
+
+	for _, change := range []func(*handoffjournal.Handoff){
+		func(h *handoffjournal.Handoff) { h.ClaimedAttemptID = "different-attempt" },
+		func(h *handoffjournal.Handoff) { h.Target.RuntimeAgentID = "different-native" },
+		func(h *handoffjournal.Handoff) { h.Target.AgentPath = "/root/controller/other" },
+		func(h *handoffjournal.Handoff) { h.TransferCount = 1 },
+		func(h *handoffjournal.Handoff) { h.AppliedAt = "missing precise evidence"; h.Applied = true },
+	} {
+		wrong := second
+		change(&wrong)
+		if got, ok := resolveT3ActivityActor(a, task, policy, nil, map[string]handoffjournal.Handoff{
+			wrong.HandoffID: wrong,
+		}, at(80), at(81)); ok {
+			t.Fatalf("mismatched or transferred claim admitted: %+v", got)
+		}
 	}
 }
