@@ -13,6 +13,9 @@ import (
 
 func webProcessTestIsolation() bool { return false }
 
+func legacyWebStartup() (bool,error) { return false,errWebProcessTestIsolation }
+func startLegacyWebProcess(string, []string, string) (func(bool) error,error) { return nil,errWebProcessTestIsolation }
+
 func startManagedWebProcess(exe string,args []string,project string) error {
     logFile,err:=os.OpenFile(WebLogPath(),os.O_CREATE|os.O_WRONLY|os.O_APPEND,0644)
     if err!=nil { return err }

@@ -117,6 +117,8 @@ task-mecca migrate
 
 macOS의 Web 백그라운드 서비스는 설치된 `task-mecca` 실행 파일이 관리합니다. 설치 스크립트는 사용자 지정 설치 경로에도 실행 파일 옆에 `.service-owner` 파일을 남깁니다. 같은 경로에서 `task-mecca upgrade`를 실행하면 서비스 소유권이 이어집니다. 기존 사용자 지정 설치는 현재 사용자 계정의 LaunchAgent에 같은 실행 파일 경로가 등록되어 있으면 계속 사용할 수 있습니다. 별도 경로에서 직접 빌드한 실행 파일로 UI를 확인할 때는 `task-mecca web --foreground --no-open`을 사용하세요. 이 실행은 별도의 로컬 포트와 임시 상태 디렉터리를 사용합니다.
 
+구형 설치 스크립트로 설치한 뒤 기존 `task-mecca upgrade`로 업데이트했다면 `task-mecca web`으로 첫 서비스를 시작할 수 있습니다. 기존 업데이터가 남긴 `.previous`를 확인하고, LaunchAgent 등록 파일과 실행 중인 작업이 모두 없을 때 첫 등록을 생성합니다.
+
 ### 프로그램 제거 (Uninstall)
 
 ```bash

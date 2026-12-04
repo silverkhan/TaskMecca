@@ -37,7 +37,11 @@ func init() {
 func webProcessTestIsolation() bool {
     // testing.Testing also covers Go test binaries launched as helpers. The
     // environment setting carries isolation into separately built CLI binaries.
-    return testing.Testing() || os.Getenv(webServiceTestEnv) == "1" || PreviewMode() || !darwinWebInstallation() || hasGoTestAncestor()
+    return isolatedDarwinWebLaunch() || !darwinWebInstallation()
+}
+
+func isolatedDarwinWebLaunch() bool {
+    return testing.Testing() || os.Getenv(webServiceTestEnv) == "1" || PreviewMode() || hasGoTestAncestor()
 }
 
 // A Go test that does not link webui cannot set the marker checked above.
@@ -131,6 +135,10 @@ func runLaunchdWebCommand(action string, args ...string) ([]byte, error) {
     if webProcessTestIsolation() {
         return nil, errWebProcessTestIsolation
     }
+    return launchdCommand(action, args...)
+}
+
+func launchdCommand(action string, args ...string) ([]byte, error) {
     cmd := exec.Command("/bin/launchctl", append([]string{action}, args...)...)
     return cmd.CombinedOutput()
 }
@@ -196,7 +204,11 @@ func launchdRegistration(exe, path string) (bool, error) {
 }
 
 func checkLaunchdWebJob(exe, plist string, registered bool) (bool, error) {
-    output, err := launchdWebCommand("print", launchdWebTarget())
+    return checkLaunchdWebJobWith(launchdWebCommand, exe, plist, registered)
+}
+
+func checkLaunchdWebJobWith(command func(string, ...string) ([]byte, error), exe, plist string, registered bool) (bool, error) {
+    output, err := command("print", launchdWebTarget())
     if err != nil {
         // Only launchctl's explicit service-not-found response permits start.
         var status interface{ ExitCode() int }

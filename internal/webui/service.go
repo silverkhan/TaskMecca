@@ -213,13 +213,18 @@ func CheckInstalledWebMutation() error {
 }
 
 func StartService(config Config) (ServiceState,error) {
+    legacy := false
     if webProcessTestIsolation() {
-        return ServiceState{}, errWebProcessTestIsolation
+        var err error
+        legacy, err = legacyWebStartup()
+        if err != nil { return ServiceState{}, err }
+        if !legacy { return ServiceState{}, errWebProcessTestIsolation }
     }
     if _, err := managedWebProcessActive(); err != nil { return ServiceState{},err }
     current, err := managedServiceStatus()
     if err != nil { return ServiceState{}, err }
     if current.Running {
+        if legacy { return ServiceState{}, errors.New("a recorded Web process is already running; preserving it") }
         current.ControlToken = ""
         if config.OpenBrowser { openBrowser(current.URL) }
         return current,nil
@@ -229,7 +234,9 @@ func StartService(config Config) (ServiceState,error) {
     if strings.TrimSpace(config.Host)=="" { config.Host="auto" }
     if config.Port<=0 { config.Port=DefaultPort }
 
-    if err=os.MkdirAll(webServiceDir(),0755); err!=nil { return ServiceState{},err }
+    if !legacy {
+        if err=os.MkdirAll(webServiceDir(),0755); err!=nil { return ServiceState{},err }
+    }
 
     exe,err:=os.Executable()
     if err!=nil { return ServiceState{},err }
@@ -238,7 +245,13 @@ func StartService(config Config) (ServiceState,error) {
     if config.Root!="" { args=append(args,"--root",config.Root) }
     // Managed Web is global infrastructure; do not tie its process working
     // directory to an initialized project (including an explicit --project).
-    if err=startManagedWebProcess(exe,args,GlobalWebRoot()); err!=nil {
+    var finishLegacy func(bool) error
+    if legacy {
+        finishLegacy,err=startLegacyWebProcess(exe,args,GlobalWebRoot())
+    } else {
+        err=startManagedWebProcess(exe,args,GlobalWebRoot())
+    }
+    if err!=nil {
         return ServiceState{},err
     }
 
@@ -247,6 +260,9 @@ func StartService(config Config) (ServiceState,error) {
         time.Sleep(150*time.Millisecond)
         state,readErr:=readServiceState()
         if readErr==nil && state.InstanceID==id && healthState(state) {
+            if finishLegacy != nil {
+                if err := finishLegacy(true); err != nil { return ServiceState{},err }
+            }
             state.Running=true
             state.ControlToken=""
             if config.OpenBrowser { openBrowser(state.URL) }
@@ -255,7 +271,9 @@ func StartService(config Config) (ServiceState,error) {
     }
     tail,_:=os.ReadFile(WebLogPath())
     if len(tail)>2000 { tail=tail[len(tail)-2000:] }
-    return ServiceState{},fmt.Errorf("Task Mecca Web failed to start on %s:%d\n%s",config.Host,config.Port,strings.TrimSpace(string(tail)))
+    err = fmt.Errorf("Task Mecca Web failed to start on %s:%d\n%s",config.Host,config.Port,strings.TrimSpace(string(tail)))
+    if finishLegacy != nil { err = errors.Join(err,finishLegacy(false)) }
+    return ServiceState{},err
 }
 
 func StopService() (ServiceState,error) {
