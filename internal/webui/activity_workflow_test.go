@@ -181,7 +181,7 @@ func TestActivityWorkflowHTTPCollectsOrdinaryProjectlessT3Receipts(t *testing.T)
 	    CREATE TABLE orchestration_v2_projection_runs(thread_id TEXT, run_id TEXT, provider TEXT, status TEXT, completed_at TEXT, ordinal INTEGER, provider_thread_id TEXT);
 	    CREATE TABLE orchestration_v2_projection_run_attempts(thread_id TEXT, run_id TEXT, attempt_id TEXT, status TEXT, payload_json TEXT, attempt_ordinal INTEGER, provider_thread_id TEXT, provider TEXT);
 	    CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT, thread_id TEXT, driver TEXT, status TEXT);
-	    CREATE TABLE orchestration_v2_projection_provider_turns(provider_turn_id TEXT, thread_id TEXT, provider_thread_id TEXT, run_attempt_id TEXT, started_at TEXT, completed_at TEXT);
+	    CREATE TABLE orchestration_v2_projection_provider_turns(provider_turn_id TEXT, thread_id TEXT, provider_thread_id TEXT, run_attempt_id TEXT, started_at TEXT, completed_at TEXT, status TEXT);
 	    CREATE TABLE orchestration_v2_projection_turn_items(run_id TEXT, thread_id TEXT, provider_thread_id TEXT, provider_turn_id TEXT, ordinal INTEGER, type TEXT, status TEXT, payload_json TEXT);
 	    INSERT INTO projection_projects VALUES('owned-project',` + quote(project) + `,NULL,NULL);`)
 	base := time.Now().UTC().Truncate(time.Second).Add(-10 * time.Second)
@@ -222,7 +222,7 @@ func TestActivityWorkflowHTTPCollectsOrdinaryProjectlessT3Receipts(t *testing.T)
 		 INSERT INTO orchestration_v2_projection_provider_threads VALUES(%[3]s,%[1]s,'codex','active');
 		 INSERT INTO orchestration_v2_projection_run_attempts VALUES(%[1]s,%[2]s,%[4]s,'running',
 		     json_object('nativeThreadId',%[5]s,'startedAt',%[6]s,'startedModes',json_object('runtimeMode','full-access')),1,%[3]s,'codex');
-		 INSERT INTO orchestration_v2_projection_provider_turns VALUES(%[7]s,%[1]s,%[3]s,%[4]s,%[6]s,NULL);
+		 INSERT INTO orchestration_v2_projection_provider_turns VALUES(%[7]s,%[1]s,%[3]s,%[4]s,%[6]s,NULL,'running');
 		 INSERT INTO orchestration_v2_projection_turn_items VALUES(%[2]s,%[1]s,%[3]s,%[7]s,1,'command_execution','completed',
 		    json_object('input','git status --short','exitCode',0,'startedAt',%[8]s,'completedAt',%[9]s,'nativeItemRef',
 		     json_object('driver','codex','strength','strong','nativeId',%[5]s)));

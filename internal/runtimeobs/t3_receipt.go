@@ -428,6 +428,7 @@ func ReadT3WorkflowExecution(ctx context.Context, sel T3Selector, now time.Time)
 // Matching only run and session would also admit another attempt's items.
 // The monitored project comes from the collector's ledger root. Ordinary
 // receipts can omit it, so the source query must prove ownership independently.
+// SQL only uses a coarse lookback. Pair validation in Go requires exact bounds.
 func (s t3Store) readActivityItems(project string, r T3Receipt, floor time.Time) ([]t3ActivityItem, error) {
 	if r.Provider != "codex" || r.SessionID == "" || r.ThreadID == "" || r.RunID == "" ||
 		r.NativeAttemptID == "" || !filepath.IsAbs(project) || filepath.Clean(project) != project ||
@@ -442,6 +443,8 @@ func (s t3Store) readActivityItems(project string, r T3Receipt, floor time.Time)
              THEN json_extract(i.payload_json,'$.input') ELSE '' END AS command,
         json_extract(i.payload_json,'$.startedAt') AS started,
         json_extract(i.payload_json,'$.completedAt') AS completed, i.ordinal,
+        v.started_at AS turn_started, v.completed_at AS turn_completed, v.status AS turn_status,
+        json_extract(a.payload_json,'$.completedAt') AS attempt_completed, a.status AS attempt_status,
         count(*) OVER (PARTITION BY json_extract(i.payload_json,'$.nativeItemRef.nativeId')) AS item_count
  FROM orchestration_v2_projection_run_attempts a
  JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id AND r.thread_id=a.thread_id
@@ -458,7 +461,8 @@ func (s t3Store) readActivityItems(project string, r T3Receipt, floor time.Time)
    AND json_extract(a.payload_json,'$.nativeThreadId')=` + sqlLiteral(r.SessionID) +
 		` AND json_extract(a.payload_json,'$.startedAt')=` + sqlLiteral(r.StartedAt) +
 		` AND json_extract(a.payload_json,'$.startedModes.runtimeMode')='full-access'
-   AND a.status IN ('running','completed','interrupted','cancelled','failed')
+   AND a.status IN ('running','completed','interrupted','cancelled','errored','failed')
+   AND v.status IN ('running','completed','interrupted','cancelled','errored','failed')
    AND t.deleted_at IS NULL AND t.archived_at IS NULL
    AND EXISTS (SELECT 1 FROM projection_projects project
                WHERE project.project_id=t.project_id AND project.workspace_root=` + sqlLiteral(project) +
@@ -467,13 +471,11 @@ func (s t3Store) readActivityItems(project string, r T3Receipt, floor time.Time)
    AND (i.type != 'command_execution' OR json_type(i.payload_json,'$.exitCode')='integer')
    AND json_extract(i.payload_json,'$.nativeItemRef.driver')='codex'
    AND json_extract(i.payload_json,'$.nativeItemRef.strength')='strong'
-   AND julianday(json_extract(i.payload_json,'$.startedAt')) >= julianday(` + sqlLiteral(floor.UTC().Format(time.RFC3339Nano)) + `)
-   AND julianday(json_extract(i.payload_json,'$.startedAt')) >= julianday(v.started_at)
-   AND (v.completed_at IS NULL OR julianday(json_extract(i.payload_json,'$.completedAt')) <= julianday(v.completed_at))
-   AND (json_extract(a.payload_json,'$.completedAt') IS NULL OR
-       julianday(json_extract(i.payload_json,'$.completedAt')) <= julianday(json_extract(a.payload_json,'$.completedAt')))
+   AND (julianday(json_extract(i.payload_json,'$.startedAt')) IS NULL OR
+        julianday(json_extract(i.payload_json,'$.startedAt')) >= julianday(` + sqlLiteral(floor.Add(-time.Second).UTC().Format(time.RFC3339Nano)) + `))
  )
- SELECT native_id, kind, status, tool, command, started, completed FROM items
+ SELECT native_id, kind, status, tool, command, started, completed,
+        turn_started, turn_completed, turn_status, attempt_completed, attempt_status FROM items
  WHERE item_count=1 ORDER BY ordinal DESC LIMIT ` + fmt.Sprint(t3ActivityItemLimit)
 	data, err := s.query(query)
 	if err != nil {

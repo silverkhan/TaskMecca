@@ -21,13 +21,18 @@ const (
 )
 
 type t3ActivityItem struct {
-	ID        string `json:"native_id"`
-	Kind      string `json:"kind"`
-	Status    string `json:"status"`
-	Tool      string `json:"tool"`
-	Command   string `json:"command"`
-	Started   string `json:"started"`
-	Completed string `json:"completed"`
+	ID               string `json:"native_id"`
+	Kind             string `json:"kind"`
+	Status           string `json:"status"`
+	Tool             string `json:"tool"`
+	Command          string `json:"command"`
+	Started          string `json:"started"`
+	Completed        string `json:"completed"`
+	TurnStarted      string `json:"turn_started"`
+	TurnCompleted    string `json:"turn_completed"`
+	TurnStatus       string `json:"turn_status"`
+	AttemptCompleted string `json:"attempt_completed"`
+	AttemptStatus    string `json:"attempt_status"`
 }
 
 type t3ActivityActor struct {
@@ -356,9 +361,13 @@ func t3ActivityPair(a Attempt, actor t3ActivityActor, task string, item t3Activi
 	start, startErr := time.Parse(time.RFC3339Nano, item.Started)
 	end, endErr := time.Parse(time.RFC3339Nano, item.Completed)
 	runStart, runErr := time.Parse(time.RFC3339Nano, r.StartedAt)
+	turnStart, turnErr := time.Parse(time.RFC3339Nano, item.TurnStarted)
 	if description == "" || item.ID == "" || len(item.ID) > 256 || strings.ContainsAny(item.ID, " \t\r\n") ||
-		startErr != nil || endErr != nil || runErr != nil ||
-		start.Before(runStart) || start.Before(actor.From) || !end.After(start) || end.After(now) ||
+		startErr != nil || endErr != nil || runErr != nil || turnErr != nil ||
+		start.Before(runStart) || start.Before(turnStart) || start.Before(actor.From) ||
+		!end.After(start) || end.After(now) ||
+		!t3ActivityEndAllows(item.TurnCompleted, item.TurnStatus, end) ||
+		!t3ActivityEndAllows(item.AttemptCompleted, item.AttemptStatus, end) ||
 		(!actor.Until.IsZero() && end.After(actor.Until)) {
 		return OperationBoundary{}, OperationBoundary{}, false
 	}
@@ -381,6 +390,14 @@ func t3ActivityPair(a Attempt, actor t3ActivityActor, task string, item t3Activi
 	first.Key, first.Kind, first.SourceAt = "start", "start", &start
 	last.Key, last.Kind, last.SourceAt = "end", "end", &end
 	return first, last, true
+}
+
+func t3ActivityEndAllows(value, status string, end time.Time) bool {
+	if value == "" {
+		return status == "running"
+	}
+	boundary, err := time.Parse(time.RFC3339Nano, value)
+	return err == nil && !end.After(boundary)
 }
 
 func t3ActivityDescription(item t3ActivityItem) string {

@@ -26,9 +26,9 @@ func TestT3ActivityCollectorUsesExactProviderTurnAndReviewerPolicy(t *testing.T)
  UPDATE orchestration_v2_projection_threads SET project_id='project';
  CREATE TABLE projection_projects(project_id TEXT,workspace_root TEXT,deleted_at TEXT,archived_at TEXT);
  INSERT INTO projection_projects VALUES('project',` + sqlLiteral(project) + `,NULL,NULL);
- CREATE TABLE orchestration_v2_projection_provider_turns(provider_turn_id TEXT, thread_id TEXT,provider_thread_id TEXT,run_attempt_id TEXT,started_at TEXT,completed_at TEXT);
- INSERT INTO orchestration_v2_projection_provider_turns VALUES('provider-turn','thread','provider-thread','native-attempt-1',` + sqlLiteral(stamp(-5)) + `,NULL);
- INSERT INTO orchestration_v2_projection_provider_turns VALUES('foreign-turn','thread','provider-thread','retry',` + sqlLiteral(stamp(-5)) + `,NULL);
+ CREATE TABLE orchestration_v2_projection_provider_turns(provider_turn_id TEXT, thread_id TEXT,provider_thread_id TEXT,run_attempt_id TEXT,started_at TEXT,completed_at TEXT,status TEXT);
+ INSERT INTO orchestration_v2_projection_provider_turns VALUES('provider-turn','thread','provider-thread','native-attempt-1',` + sqlLiteral(stamp(-5)) + `,NULL,'running');
+ INSERT INTO orchestration_v2_projection_provider_turns VALUES('foreign-turn','thread','provider-thread','retry',` + sqlLiteral(stamp(-5)) + `,NULL,'running');
  CREATE TABLE orchestration_v2_projection_turn_items(run_id TEXT,thread_id TEXT,provider_thread_id TEXT,provider_turn_id TEXT,ordinal INTEGER,type TEXT,status TEXT,payload_json TEXT);
  UPDATE orchestration_v2_projection_run_attempts SET payload_json=json_set(payload_json,'$.startedAt',` + sqlLiteral(stamp(-5)) + `,'$.startedModes.runtimeMode','full-access');`)
 	insert := func(id, turn, command string, start, end int) {
@@ -131,7 +131,7 @@ func TestT3ActivityCollectorUsesExactProviderTurnAndReviewerPolicy(t *testing.T)
 	insert("pre-restart", "provider-turn", "git status", -2, -1)
 	a := Attempt{AttemptID: attempt, AgentPath: path, NativeReceipt: &r}
 	item := t3ActivityItem{ID: "recover", Kind: "command_execution", Status: "completed", Command: "git status",
-		Started: stamp(-2), Completed: stamp(-1)}
+		Started: stamp(-2), Completed: stamp(-1), TurnStarted: stamp(-5), TurnStatus: "running", AttemptStatus: "running"}
 	actor := t3ActivityActor{Role: "reviewer", Assignment: assignment, From: at(-3)}
 	start, _, ok := t3ActivityPair(a, actor, task, item, now)
 	if !ok {
@@ -146,6 +146,63 @@ func TestT3ActivityCollectorUsesExactProviderTurnAndReviewerPolicy(t *testing.T)
 	rows, err = counted(ReadOperationBoundaries(project))
 	if err != nil || len(rows) != 4 || rows[3].NativeItemID != "recover" || rows[3].Kind != "end" {
 		t.Fatalf("restart must recover only original durable intent: rows=%+v, err=%v", rows, err)
+	}
+
+	// Both rounded-out-of-bounds items are present in the source query.
+	// A stale running receipt deliberately leaves the terminal bounds to
+	// the current authoritative T3 projection of the exact same episode.
+	const delta = 100 * time.Microsecond
+	firstAt, turnEnd := at(-2).Add(delta), at(-1)
+	nativeEnd := turnEnd.Add(5 * delta)
+	asSQL := func(value time.Time) string { return sqlLiteral(value.Format(time.RFC3339Nano)) }
+	sql(`UPDATE orchestration_v2_projection_provider_turns SET started_at=` + asSQL(firstAt) +
+		`,completed_at=` + asSQL(turnEnd) + `,status='completed' WHERE provider_turn_id='provider-turn';
+	    INSERT INTO orchestration_v2_projection_provider_turns VALUES('wide-turn','thread','provider-thread','native-attempt-1',` +
+		asSQL(firstAt) + `,` + asSQL(nativeEnd.Add(5*delta)) + `,'completed');
+	    INSERT INTO orchestration_v2_projection_provider_turns VALUES('missing-end','thread','provider-thread','native-attempt-1',` +
+		asSQL(firstAt) + `,NULL,'completed');
+	    UPDATE orchestration_v2_projection_run_attempts SET status='completed',payload_json=json_set(payload_json,'$.completedAt',` +
+		asSQL(nativeEnd) + `);`)
+	cases := []struct {
+		id, turn  string
+		from, end time.Time
+		want      bool
+	}{
+		{"early", "provider-turn", firstAt.Add(-delta), turnEnd, false},
+		{"turn-equality", "provider-turn", firstAt, turnEnd, true},
+		{"within-turn", "provider-turn", firstAt.Add(delta), turnEnd.Add(-delta), true},
+		{"late-turn", "provider-turn", firstAt, turnEnd.Add(delta), false},
+		{"attempt-equality", "wide-turn", firstAt, nativeEnd, true},
+		{"late-attempt", "wide-turn", firstAt, nativeEnd.Add(delta), false},
+		{"terminal-without-end", "missing-end", firstAt, turnEnd, false},
+	}
+	for _, tc := range cases {
+		sql(`INSERT INTO orchestration_v2_projection_turn_items VALUES('run-1','thread','provider-thread',` + sqlLiteral(tc.turn) +
+			`,2,'command_execution','completed',json_object('startedAt',` + asSQL(tc.from) + `,'completedAt',` + asSQL(tc.end) +
+			`,'exitCode',0,'input','git status','nativeItemRef',json_object('driver','codex','strength','strong','nativeId',` + sqlLiteral(tc.id) + `)));`)
+	}
+	items, err := store.readActivityItems(project, r, at(-3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eligible := make(map[string]bool)
+	for _, item := range items {
+		_, _, eligible[item.ID] = t3ActivityPair(a, actor, task, item, now)
+	}
+	for _, tc := range cases {
+		if got, present := eligible[tc.id]; !present || got != tc.want {
+			t.Errorf("%s: item returned=%t eligible=%t, want eligible=%t", tc.id, present, got, tc.want)
+		}
+	}
+	sql(`UPDATE orchestration_v2_projection_run_attempts SET payload_json=json_remove(payload_json,'$.completedAt');`)
+	items, err = store.readActivityItems(project, r, at(-3))
+	if err != nil || len(items) == 0 {
+		t.Fatalf("missing terminal attempt bound must be exposed to exact eligibility: %d, %v", len(items), err)
+	}
+	for _, item := range items {
+		if _, _, accepted := t3ActivityPair(a, actor, task, item, now); accepted {
+			t.Fatalf("terminal attempt without exact source end admitted %s", item.ID)
+		}
 	}
 }
 
