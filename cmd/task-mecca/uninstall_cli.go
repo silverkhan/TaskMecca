@@ -25,6 +25,7 @@ type uninstallHook struct {
     OwnedCommands int `json:"owned_commands"`
 }
 type uninstallPlan struct {
+    legacyNoWeb bool
     Executable string `json:"executable"`
     ExecutableSHA256 string `json:"executable_sha256"`
     WebRunning bool `json:"web_running"`
@@ -119,16 +120,20 @@ func backupOwnedHook(path string) (string,error) {
 }
 
 func performUninstall(plan uninstallPlan,output io.Writer) error {
-    if plan.WebRunning { fmt.Fprintln(output,"Stopping Task Mecca Web service...") }
-    if _,err:=webui.StopService();err!=nil {
-        return fmt.Errorf("Web service could not be stopped; executable preserved: %w",err)
-    }
-    if err:=webui.RemoveManagedWebRegistration();err!=nil {
-        return fmt.Errorf("could not remove owned Web autostart registration; executable preserved: %w",err)
-    }
-
     home,err:=os.UserHomeDir()
     if err!=nil {return err}
+    if plan.legacyNoWeb {
+        if err := webui.CheckLegacyWebUninstall(plan.Executable, home); err != nil { return err }
+        if err := verifyUninstallExecutable(plan); err != nil { return err }
+    } else {
+        if plan.WebRunning { fmt.Fprintln(output,"Stopping Task Mecca Web service...") }
+        if _,err:=webui.StopService();err!=nil {
+            return fmt.Errorf("Web service could not be stopped; executable preserved: %w",err)
+        }
+        if err:=webui.RemoveManagedWebRegistration();err!=nil {
+            return fmt.Errorf("could not remove owned Web autostart registration; executable preserved: %w",err)
+        }
+    }
     // Only user-global Task Mecca-owned Hook commands are changed. Never
     // enumerate or mutate arbitrary project-local agent settings on uninstall.
     for _,hook:=range plan.Hooks {
@@ -154,18 +159,24 @@ func performUninstall(plan uninstallPlan,output io.Writer) error {
         if !info.Mode().IsRegular(){return fmt.Errorf("settings path no longer a regular file; executable preserved: %s",file)}
         if err:=os.Remove(file);err!=nil{return fmt.Errorf("could not purge managed setting %s; executable preserved: %w",file,err)}
     }
-    present,err:=os.ReadFile(plan.Executable)
-    if err!=nil{return fmt.Errorf("executable changed since preflight; retained: %w",err)}
-    digest:=sha256.Sum256(present)
-    if hex.EncodeToString(digest[:])!=plan.ExecutableSHA256 {
-        return fmt.Errorf("installed executable changed since uninstall preflight; refusing to delete it")
-    }
+    if err := verifyUninstallExecutable(plan); err != nil { return err }
     outcome,err:=removeInstalledBinary(plan.Executable)
     if err!=nil{return fmt.Errorf("installed executable removal failed, manual cleanup required: %w",err)}
     fmt.Fprintf(output,"Executable: %s (%s)\n",plan.Executable,outcome)
     fmt.Fprintln(output,"Project directories, _task_mecca, backlog and lifecycle records preserved.")
     if runtime.GOOS=="windows" {
         fmt.Fprintln(output,"Windows executable removal runs after this CLI exits; verify the file is gone.")
+    }
+    return nil
+}
+
+func verifyUninstallExecutable(plan uninstallPlan) error {
+    if _,err:=validateInstalledExecutable(plan.Executable);err!=nil { return err }
+    present,err:=os.ReadFile(plan.Executable)
+    if err!=nil{return fmt.Errorf("executable changed since preflight; retained: %w",err)}
+    digest:=sha256.Sum256(present)
+    if hex.EncodeToString(digest[:])!=plan.ExecutableSHA256 {
+        return fmt.Errorf("installed executable changed since uninstall preflight; refusing to delete it")
     }
     return nil
 }
@@ -182,27 +193,34 @@ func runUninstallCLI(args []string,in io.Reader,out,errorsOut io.Writer) int {
         fmt.Fprintln(errorsOut,"--json is supported only with --dry-run")
         return 2
     }
-    if !*dryRun {
-        if err := webui.CheckInstalledWebMutation(); err != nil {
-            fmt.Fprintln(errorsOut, err)
-            return 2
-        }
-    }
     exe,err:=os.Executable()
     if err!=nil {fmt.Fprintln(errorsOut,err);return 2}
     home,err:=os.UserHomeDir()
     if err!=nil {fmt.Fprintln(errorsOut,err);return 2}
+    legacyNoWeb := false
+    if !*dryRun && webui.CheckInstalledWebMutation() != nil {
+        if err := webui.CheckLegacyWebUninstall(exe, home); err != nil {
+            fmt.Fprintln(errorsOut, err)
+            return 2
+        }
+        legacyNoWeb = true
+    }
     management:=os.Getenv("TASK_MECCA_HOME")
     if strings.TrimSpace(management)==""{management=filepath.Join(home,".task-mecca")}
     plan,err:=buildUninstallPlan(exe,home,management,*purge)
     if err!=nil {fmt.Fprintln(errorsOut,err);return 2}
+    plan.legacyNoWeb = legacyNoWeb
     if *jsonResult {
         if err:=json.NewEncoder(out).Encode(plan);err!=nil {fmt.Fprintln(errorsOut,err);return 2}
         return 0
     }
     fmt.Fprintln(out,"Task Mecca uninstall plan:")
     fmt.Fprintln(out,"  Executable:",plan.Executable)
-    fmt.Fprintln(out,"  Web service: stop if running")
+    if legacyNoWeb {
+        fmt.Fprintln(out,"  Web service: no registration or live process found")
+    } else {
+        fmt.Fprintln(out,"  Web service: stop if running")
+    }
     if plan.ServiceRegistration!="" {fmt.Fprintln(out,"  Remove managed service registration:",plan.ServiceRegistration)}
     for _,h:=range plan.Hooks{
         if h.OwnedCommands>0 {fmt.Fprintf(out,"  Remove %d %s Hook command(s) from %s (backup first)\n",h.OwnedCommands,h.Provider,h.Config)}
@@ -218,7 +236,9 @@ func runUninstallCLI(args []string,in io.Reader,out,errorsOut io.Writer) int {
         if strings.TrimSpace(text)!="uninstall" {fmt.Fprintln(out,"Cancelled; nothing changed.");return 1}
     }
     if err:=performUninstall(plan,out);err!=nil {fmt.Fprintln(errorsOut,err);return 2}
-    if err:=webui.RemoveInstalledWebOwnership(plan.Executable);err!=nil {fmt.Fprintf(errorsOut,"could not remove Web service ownership receipt: %v\n",err);return 2}
+    if !legacyNoWeb {
+        if err:=webui.RemoveInstalledWebOwnership(plan.Executable);err!=nil {fmt.Fprintf(errorsOut,"could not remove Web service ownership receipt: %v\n",err);return 2}
+    }
     fmt.Fprintln(out,"Task Mecca program uninstall complete.")
     return 0
 }

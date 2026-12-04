@@ -122,8 +122,12 @@ func removeServiceStateAt(path, instanceID string, pid ...int) {
 func readServiceState() (ServiceState,error) {
     data,err:=os.ReadFile(webStatePath())
     if err!=nil { return ServiceState{},err }
+    return decodeServiceState(data)
+}
+
+func decodeServiceState(data []byte) (ServiceState,error) {
     var state ServiceState
-    if err=json.Unmarshal(data,&state); err!=nil { return ServiceState{},err }
+    if err:=json.Unmarshal(data,&state); err!=nil { return ServiceState{},err }
     return state,nil
 }
 
@@ -339,7 +343,9 @@ func StopService() (ServiceState,error) {
 
 func RestartService(config Config) (ServiceState,error) {
     if webProcessTestIsolation() {
-        return ServiceState{}, errWebProcessTestIsolation
+        // StartService only admits an isolated installation through the
+        // legacy enrollment path, where a vacant slot is required.
+        return StartService(config)
     }
     if _, err := managedWebProcessActive(); err != nil { return ServiceState{}, err }
     current, err := managedServiceStatus()

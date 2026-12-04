@@ -10,10 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
-// Only first start accepts evidence from the old updater. The backup is not
-// authority to manage an existing job or to remove installation-wide data.
+// A backup can support enrollment or removal with a verified empty Web slot.
+// It is never authority to manage an existing job.
 func legacyWebStartup() (bool, error) {
 	if isolatedDarwinWebLaunch() {
 		return false, errWebProcessTestIsolation
@@ -23,6 +25,66 @@ func legacyWebStartup() (bool, error) {
 		return false, errWebProcessTestIsolation
 	}
 	return true, nil
+}
+
+// CheckLegacyWebUninstall authorizes the removal path that skips Web lifecycle
+// operations. The caller checks it again after ordinary uninstall approval.
+func CheckLegacyWebUninstall(executable, home string) error {
+	if _, err := legacyWebStartup(); err != nil {
+		return err
+	}
+	exe, err := currentDarwinWebExecutable()
+	if err != nil || !sameExecutable(exe, executable) {
+		return errors.New("cannot verify legacy uninstall executable; preserving it")
+	}
+	accountHome, err := darwinAccountHome()
+	if err != nil || !filepath.IsAbs(home) {
+		return errors.New("cannot verify the macOS account home for legacy uninstall")
+	}
+	canonicalHome, err := filepath.EvalSymlinks(accountHome)
+	if err != nil || !sameExecutable(canonicalHome, home) {
+		return errors.New("legacy uninstall requires the macOS account home; preserving global settings")
+	}
+	return checkLegacyUninstallSlot(exe, launchdWebPlistPath(), []string{
+		filepath.Join(accountHome, ".task-mecca", "web", "state.json"), webStatePath(),
+	}, launchdCommand)
+}
+
+func checkLegacyUninstallSlot(exe, plist string, statePaths []string, command func(string, ...string) ([]byte, error)) error {
+	if err := requireVacantLegacyWebSlot(exe, plist, command); err != nil {
+		return err
+	}
+	for _, path := range statePaths {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("cannot inspect Web state at %s: %w", path, err)
+		}
+		state, err := decodeServiceState(readOwnedServiceFile(path, 64*1024))
+		if err != nil || state.PID <= 1 || int(int32(state.PID)) != state.PID {
+			return fmt.Errorf("cannot verify recorded Web state at %s; preserving it", path)
+		}
+		process, err := unix.SysctlKinfoProc("kern.proc.pid", state.PID)
+		if !errors.Is(err, unix.ESRCH) && (err != nil || process.Proc.P_pid != 0) {
+			return fmt.Errorf("recorded Web process at %s may be live; preserving it", path)
+		}
+	}
+	// A registration may have been created while launchd or state was read.
+	if _, err := os.Lstat(plist); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("registration at %s appeared or is unknown; preserving it", plist)
+	}
+	return nil
+}
+
+func requireVacantLegacyWebSlot(exe, plist string, command func(string, ...string) ([]byte, error)) error {
+	if plist == "" {
+		return errors.New("cannot determine the macOS account LaunchAgent path")
+	}
+	if _, err := os.Lstat(plist); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("registration at %s exists or is unknown; preserving it", plist)
+	}
+	_, err := checkLaunchdWebJobWith(command, exe, plist, false)
+	return err
 }
 
 func hasLegacyUpgradeBackup(exe string) bool {
@@ -64,13 +126,7 @@ func startLegacyWebProcess(exe string, args []string, project string) (func(bool
 }
 
 func enrollLegacyWebJob(exe, path string, contents []byte, command func(string, ...string) ([]byte, error)) (func(bool) error, error) {
-	if path == "" {
-		return nil, errors.New("cannot determine the macOS account LaunchAgent path")
-	}
-	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("cannot enroll while a registration at %s exists or is unknown; preserving it", path)
-	}
-	if _, err := checkLaunchdWebJobWith(command, exe, path, false); err != nil {
+	if err := requireVacantLegacyWebSlot(exe, path, command); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(webServiceDir(), 0755); err != nil {

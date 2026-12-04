@@ -14,6 +14,7 @@ import (
 func webProcessTestIsolation() bool { return false }
 
 func legacyWebStartup() (bool,error) { return false,errWebProcessTestIsolation }
+func CheckLegacyWebUninstall(string, string) error { return errWebProcessTestIsolation }
 func startLegacyWebProcess(string, []string, string) (func(bool) error,error) { return nil,errWebProcessTestIsolation }
 
 func startManagedWebProcess(exe string,args []string,project string) error {

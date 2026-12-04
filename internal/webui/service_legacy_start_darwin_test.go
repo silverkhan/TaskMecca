@@ -100,6 +100,33 @@ func TestDarwinLegacyEnrollmentHealthFailureAllowsRetry(t *testing.T) {
 	}
 }
 
+func TestDarwinLegacyUninstallRejectsLiveOrAmbiguousState(t *testing.T) {
+	dir := darwinLegacyFixtureDir(t)
+	plist := filepath.Join(dir, "uninstall-fixture.plist")
+	state := filepath.Join(dir, "fixture-state.json")
+	command := func(action string, _ ...string) ([]byte, error) {
+		if action != "print" {
+			t.Fatalf("uninstall preflight invoked a mutating command: %s", action)
+		}
+		return absentDarwinFixtureJob()
+	}
+	inspect := func() error { return checkLegacyUninstallSlot("/fixture/task-mecca", plist, []string{state}, command) }
+	if err := inspect(); err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range []string{`{"unknown":true}`, fmt.Sprintf(`{"pid":%d}`, os.Getpid())} {
+		if err := os.WriteFile(state, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := inspect(); err == nil {
+			t.Fatalf("accepted unsafe state: %s", data)
+		}
+		if actual, err := os.ReadFile(state); err != nil || string(actual) != data {
+			t.Fatalf("state changed: %s %v", actual, err)
+		}
+	}
+}
+
 func absentDarwinFixtureJob() ([]byte, error) {
 	return []byte(fmt.Sprintf("Could not find service %q in domain", launchdWebLabel)), fakeLaunchctlExit(113)
 }
