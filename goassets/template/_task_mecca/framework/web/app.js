@@ -6092,6 +6092,39 @@ function detailToc() {
   const icon=`<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>`;
   return `<button class="detail-toc-fab" type="button" aria-label="${esc(t('tocOpen'))}" title="${esc(t('tocTitle'))}">${icon}</button><div class="detail-toc-scrim" aria-hidden="true"></div><aside class="detail-toc" aria-label="${esc(t('tocTitle'))}"><div class="detail-toc-head"><div class="detail-toc-title">${esc(t('tocTitle'))}</div><button class="detail-toc-close" type="button" aria-label="${esc(t('tocClose'))}" title="${esc(t('tocClose'))}">×</button></div><nav class="detail-toc-nav"></nav></aside>`;
 }
+let disposeDetailIdentity=null;
+function bindDetailIdentity() {
+  const detail=document.querySelector('.detail-layout .detail');
+  const head=detail.querySelector('.detail-head');
+  const row=detail.querySelector('.detail-identity');
+  const topbar=document.querySelector('.topbar');
+  let frame=0;
+  const update=()=>{
+    frame=0;
+    const bar=topbar?.getBoundingClientRect();
+    const height=row.offsetHeight;
+    const visible=window.scrollY>0 && head.getBoundingClientRect().bottom<=Math.max(0,bar?.bottom||0);
+    detail.style.setProperty('--detail-top',`${bar?.height||0}px`);
+    detail.style.setProperty('--detail-identity-height',`${height}px`);
+    row.classList.toggle('visible',visible);
+  };
+  const schedule=()=>{
+    if(!frame)frame=requestAnimationFrame(update);
+  };
+  const observer=typeof ResizeObserver==='undefined'?null:new ResizeObserver(schedule);
+  if(topbar)observer?.observe(topbar);
+  observer?.observe(head);
+  observer?.observe(row);
+  window.addEventListener('scroll',schedule,{passive:true});
+  window.addEventListener('resize',schedule);
+  disposeDetailIdentity=()=>{
+    cancelAnimationFrame(frame);
+    observer?.disconnect();
+    window.removeEventListener('scroll',schedule);
+    window.removeEventListener('resize',schedule);
+  };
+  update();
+}
 function openDetailSection(id,behavior='smooth') {
   const target=document.getElementById(id);
   if(!target)return;
@@ -7823,10 +7856,13 @@ function detailView(task) {
   const operationsBody=`${metricGrid}<h3>${esc(t('overview'))}</h3><div class="meta-grid">${metaRow(t('registrant'),task.registrant)}${metaRow(t('agent'),task.agent)}${metaRow(t('changeScope'),task.scope)}${metaRow(t('location'),task.archive_month?`archive/${task.archive_month}`:task.location)}${metaRow(t('updated'),dateTimeLabel(updatedAt(task)))}${metaRow(t('completed'),dateTimeLabel(completionAt(task)))}${metaRow(t('activity'),healthLabel(act.health))}${metaRow(t('lastSignal'),act.last_activity_at?ago(act.last_activity_at):'-')}${metaRow(t('signalSource'),act.last_activity_source)}</div><h3>${esc(t('execution'))}</h3><div class="meta-grid">${metaRow(t('runtimeProvider'),task.fields?.RuntimeProvider||'unknown')}${metaRow(t('dispatchStatus'),task.fields?.Dispatch상태||task.fields?.실행상태||'unknown')}${metaRow(t('executionEvidence'),task.fields?.실행근거||'unknown')}${metaRow(t('fallbackEvidence'),task.fields?.Fallback근거||'-')}</div>`;
   const operations=detailDisclosure('operations',t('operationsEvidence'),`${task.agent||'-'} · ${healthLabel(act.health)}`,operationsBody);
   const rawToggle=`<button id="rawToggle" class="raw-toggle ${state.raw?'active':''}">${esc(state.raw?t('rendered'):t('rawMarkdown'))}</button>`;
-  const detailHead=`<div class="detail-head"><div class="detail-head-top"><div class="detail-id">${esc(task.id)}</div>${rawToggle}</div><h1>${esc(titleOf(task))}</h1><div class="detail-status"><span class="status ${esc(task.state)}">${esc(stateLabel(task.state))}</span>${task.agent?`<span class="badge">${esc(task.agent)}</span>`:''}<span class="badge">${esc(task.document?.schema||'legacy')}</span>${task.archive_month?`<span class="badge">archive/${esc(task.archive_month)}</span>`:''}</div>${task.source?.label?`<div class="detail-source-row"><span>${esc(t('source'))}</span>${sourceLink(task.source)}</div>`:''}${(task.tags||[]).length?`<div class="detail-tag-row">${(task.tags||[]).map(tag=>tagChip(tag,true)).join('')}</div>`:''}</div>`;
+  const title=esc(titleOf(task)), id=esc(task.id);
+  const status=`<span class="status ${esc(task.state)}">${esc(stateLabel(task.state))}</span>`;
+  const identity=`<div class="detail-identity-anchor"><div class="detail-identity" aria-hidden="true">${status}<span class="detail-identity-id">${id}</span><span class="detail-identity-title">${title}</span></div></div>`;
+  const detailHead=`<div class="detail-head"><div class="detail-head-top"><div class="detail-id">${id}</div>${rawToggle}</div><h1>${title}</h1><div class="detail-status">${status}${task.agent?`<span class="badge">${esc(task.agent)}</span>`:''}<span class="badge">${esc(task.document?.schema||'legacy')}</span>${task.archive_month?`<span class="badge">archive/${esc(task.archive_month)}</span>`:''}</div>${task.source?.label?`<div class="detail-source-row"><span>${esc(t('source'))}</span>${sourceLink(task.source)}</div>`:''}${(task.tags||[]).length?`<div class="detail-tag-row">${(task.tags||[]).map(tag=>tagChip(tag,true)).join('')}</div>`:''}</div>`;
   const rawPanel=`<section class="section raw-markdown-view"><h2>${esc(t('rawMarkdown'))}</h2><pre class="raw">${esc(task.raw_markdown||'')}</pre></section>`;
   const rendered=`${humanSummaryCard(task)}${taskLifecycleSection(task)}${outcome}${backlogWorkerRosterSection(task)}${activityDetailSection(task)}${related}${operations}${passiveAlert}${contractSections(task)}${progress}${verification}`;
-  const body=`<div class="detail"><button class="back" id="backBtn">${esc(t('backToBacklog'))}</button>${detailHead}${state.raw?rawPanel:rendered}</div>`;
+  const body=`<div class="detail">${identity}<button class="back" id="backBtn">${esc(t('backToBacklog'))}</button>${detailHead}${state.raw?rawPanel:rendered}</div>`;
   return `<div class="detail-layout ${state.raw?'raw-mode':''}">${body}${state.raw?'':detailToc()}</div>`;
 }
 // Adjacent page prefetch (prefetchListPages) caches only list summaries.
@@ -8311,6 +8347,8 @@ function render() {
   const searchFocus=document.activeElement?.id==='search' ? {start:document.activeElement.selectionStart,end:document.activeElement.selectionEnd} : null;
   nav(); translateChrome(); renderAccess(); applySidebarState(); updateNotificationIndicator(); updateTelegramSetupNavIndicator(); renderGlobalUpdateIndicator(); renderContentUpdatePrompt(); renderReleaseUnreadPrompt();
   const c=$('#content'), data=currentProjectData();
+  disposeDetailIdentity?.();
+  disposeDetailIdentity=null;
   if(state.view==='preview'){
     c.innerHTML=previewBuildsView();bindPreviewBuildsActions();return;
   }
@@ -8347,6 +8385,7 @@ function render() {
       return;
     }
     c.innerHTML=gate+detailView(task);
+    bindDetailIdentity();
     bindActivityDetailControls(task.id,state.project);
     $('#lifecycleRetryBtn')?.addEventListener('click',retryTaskLifecycle);
     $('#backBtn')?.addEventListener('click',closeTask);
