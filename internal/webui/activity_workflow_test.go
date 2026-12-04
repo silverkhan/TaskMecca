@@ -1,12 +1,17 @@
 package webui
 
 import (
+	"bufio"
+	stdcontext "context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -131,4 +136,151 @@ func TestActivityWorkflowHTTPShowsAcknowledgedT3ToolDuration(t *testing.T) {
 		}
 	}
 	t.Fatal("reviewer source interval missing")
+}
+
+func TestActivityWorkflowHTTPCollectsOrdinaryProjectlessT3Receipts(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 unavailable")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".t3", "userdata")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	project := t.TempDir()
+	registerWebFixture(t, project)
+	owner := exec.Command("sqlite3", filepath.Join(dir, "server-owner.sqlite"))
+	input, err := owner.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := owner.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = input.Close(); _ = owner.Wait() })
+	fmt.Fprintln(input, "BEGIN EXCLUSIVE; SELECT 'ready';")
+	scan := bufio.NewScanner(output)
+	if !scan.Scan() || scan.Text() != "ready" {
+		t.Fatal("fixture has no T3 owner lock")
+	}
+	db := filepath.Join(dir, "statev2.sqlite")
+	sql := func(query string) {
+		t.Helper()
+		if output, err := exec.Command("sqlite3", db, query).CombinedOutput(); err != nil {
+			t.Fatalf("fixture source: %s: %v", output, err)
+		}
+	}
+	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "''") + "'" }
+	sql(`CREATE TABLE projection_projects(project_id TEXT, workspace_root TEXT, deleted_at TEXT, archived_at TEXT);
+	    CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, project_id TEXT, deleted_at TEXT, archived_at TEXT);
+	    CREATE TABLE orchestration_v2_projection_runs(thread_id TEXT, run_id TEXT, provider TEXT, status TEXT, completed_at TEXT, ordinal INTEGER, provider_thread_id TEXT);
+	    CREATE TABLE orchestration_v2_projection_run_attempts(thread_id TEXT, run_id TEXT, attempt_id TEXT, status TEXT, payload_json TEXT, attempt_ordinal INTEGER, provider_thread_id TEXT, provider TEXT);
+	    CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT, thread_id TEXT, driver TEXT, status TEXT);
+	    CREATE TABLE orchestration_v2_projection_provider_turns(provider_turn_id TEXT, thread_id TEXT, provider_thread_id TEXT, run_attempt_id TEXT, started_at TEXT, completed_at TEXT);
+	    CREATE TABLE orchestration_v2_projection_turn_items(run_id TEXT, thread_id TEXT, provider_thread_id TEXT, provider_turn_id TEXT, ordinal INTEGER, type TEXT, status TEXT, payload_json TEXT);
+	    INSERT INTO projection_projects VALUES('owned-project',` + quote(project) + `,NULL,NULL);`)
+	base := time.Now().UTC().Truncate(time.Second).Add(-10 * time.Second)
+	at := func(seconds int) time.Time { return base.Add(time.Duration(seconds) * time.Second) }
+	stamp := func(seconds int) string { return quote(at(seconds).Format(time.RFC3339Nano)) }
+	const task = "B-1"
+	for _, f := range []struct {
+		kind string
+		at   time.Time
+	}{{"registered", at(3)}, {"completed", at(5)}} {
+		if _, err := backlog.RecordLifecycleTransition(project, backlog.LifecycleTransition{
+			EventID: f.kind, TaskID: task, Kind: f.kind, Actor: "/root/controller/pairi",
+			EvidenceSource: "worker_report", OccurredAt: f.at.Format(time.RFC3339Nano),
+		}, at(6)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	backlogDir := filepath.Join(project, "_task_mecca", "data", "backlog")
+	if err := os.MkdirAll(backlogDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	v := "# B-1 provider capture\n\n## 요건 정의서\n\n```task-mecca-role-policy\n" +
+		`{"schema_version":1,"implementation_owner":{"role":"worker","agent_path":"/root/controller/pairi","native_id":"worker-native"},"review_owner":{"role":"worker","agent_path":"/root/controller/snorlax","native_id":"reviewer-native"}}` +
+		"\n```\n\n## 실행 정보\n"
+	if err := os.WriteFile(filepath.Join(backlogDir, "000001.B-1.fixture.todo.md"), []byte(v), 0600); err != nil {
+		t.Fatal(err)
+	}
+	actors := []struct {
+		role, path, native string
+	}{{"worker", "/root/controller/pairi", "worker-native"}, {"reviewer", "/root/controller/snorlax", "reviewer-native"}}
+	bound := make(map[string]runtimeobs.Attempt)
+	for _, actor := range actors {
+		thread, run, attempt := "thread-"+actor.native, "run-"+actor.native, "attempt-"+actor.native
+		provider, turn := "provider-"+actor.native, "turn-"+actor.native
+		sql(fmt.Sprintf(`
+		 INSERT INTO orchestration_v2_projection_threads VALUES(%[1]s,'owned-project',NULL,NULL);
+		 INSERT INTO orchestration_v2_projection_runs VALUES(%[1]s,%[2]s,'codex','running',NULL,1,%[3]s);
+		 INSERT INTO orchestration_v2_projection_provider_threads VALUES(%[3]s,%[1]s,'codex','active');
+		 INSERT INTO orchestration_v2_projection_run_attempts VALUES(%[1]s,%[2]s,%[4]s,'running',
+		     json_object('nativeThreadId',%[5]s,'startedAt',%[6]s,'startedModes',json_object('runtimeMode','full-access')),1,%[3]s,'codex');
+		 INSERT INTO orchestration_v2_projection_provider_turns VALUES(%[7]s,%[1]s,%[3]s,%[4]s,%[6]s,NULL);
+		 INSERT INTO orchestration_v2_projection_turn_items VALUES(%[2]s,%[1]s,%[3]s,%[7]s,1,'command_execution','completed',
+		    json_object('input','git status --short','exitCode',0,'startedAt',%[8]s,'completedAt',%[9]s,'nativeItemRef',
+		     json_object('driver','codex','strength','strong','nativeId',%[5]s)));
+		`, quote(thread), quote(run), quote(provider), quote(attempt), quote(actor.native), stamp(0), quote(turn), stamp(3), stamp(5)))
+		sel := runtimeobs.T3Selector{ThreadID: thread, SessionID: actor.native, RuntimeAgentID: actor.native}
+		observed, receipt, err := runtimeobs.ObserveT3Execution(project, sel, at(1))
+		if err != nil || receipt.CanonicalProject != "" {
+			t.Fatalf("%s ordinary observation %v: %+v", actor.role, err, receipt)
+		}
+		assignment := "assignment-" + actor.native
+		if _, err := runtimeobs.RecordAssignment(project, assignment, task, actor.path, at(1)); err != nil {
+			t.Fatal(err)
+		}
+		got, err := runtimeobs.BindRuntimeAgentForAssignment(project, assignment, actor.native, "", at(2))
+		if err != nil || got.AttemptID != observed.AttemptID || got.NativeReceipt == nil || *got.NativeReceipt != receipt {
+			t.Fatalf("%s ordinary binding %v: %+v", actor.role, err, got)
+		}
+		bound[actor.role] = got
+	}
+	if failures := collectT3ProjectActivity(stdcontext.Background(), project, at(2), time.Now().UTC(), runtimeobs.CollectT3Activity); len(failures) != 0 {
+		t.Fatalf("default monitor source failures: %v", failures)
+	}
+	receipts, err := runtimeobs.ReadCollectionReceipts(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acks := make(map[string]int)
+	for _, receipt := range receipts {
+		if b := receipt.Boundary; b != nil && b.Source == runtimeobs.T3ActivitySource && receipt.Status == "ack" {
+			acks[b.Role]++
+		}
+	}
+	handler, err := Handler(project, "", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/activity?"+url.Values{"project": {project}, "task": {task}}.Encode(), nil))
+	var value struct{ Workflow activity.Workflow }
+	if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil || response.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %v", response.Code, err)
+	}
+	roles := make(map[string]int)
+	for _, row := range value.Workflow.Rows {
+		for _, interval := range row.Intervals {
+			if interval.EndEvidenceSource == runtimeobs.T3ActivitySource && interval.Measured &&
+				interval.Start.Equal(at(3)) && interval.End.Equal(at(5)) {
+				a := bound[row.Role]
+				if interval.AttemptID != a.AttemptID || interval.AssignmentID != a.BindingEvidence["assignment_id"] ||
+					interval.SessionID != a.SessionID {
+					t.Fatalf("wrong workflow episode for %s: %+v", row.Role, interval)
+				}
+				roles[row.Role]++
+			}
+		}
+	}
+	if acks["worker"] != 2 || acks["reviewer"] != 2 || roles["worker"] != 1 || roles["reviewer"] != 1 ||
+		value.Workflow.Measurement.ObservedWallMillis != 2000 {
+		t.Fatalf("default monitor did not produce both exact role intervals: ACKs=%v measured=%v wall=%d", acks, roles, value.Workflow.Measurement.ObservedWallMillis)
+	}
 }

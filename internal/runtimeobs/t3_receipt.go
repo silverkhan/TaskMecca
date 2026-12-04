@@ -426,9 +426,12 @@ func ReadT3WorkflowExecution(ctx context.Context, sel T3Selector, now time.Time)
 
 // readActivityItems uses the provider-turn association to identify the retry.
 // Matching only run and session would also admit another attempt's items.
-func (s t3Store) readActivityItems(r T3Receipt, floor time.Time) ([]t3ActivityItem, error) {
+// The monitored project comes from the collector's ledger root. Ordinary
+// receipts can omit it, so the source query must prove ownership independently.
+func (s t3Store) readActivityItems(project string, r T3Receipt, floor time.Time) ([]t3ActivityItem, error) {
 	if r.Provider != "codex" || r.SessionID == "" || r.ThreadID == "" || r.RunID == "" ||
-		r.NativeAttemptID == "" || !filepath.IsAbs(r.CanonicalProject) {
+		r.NativeAttemptID == "" || !filepath.IsAbs(project) || filepath.Clean(project) != project ||
+		(r.CanonicalProject != "" && r.CanonicalProject != project) {
 		return nil, errors.New("exact T3 tool source identity required")
 	}
 	query := `WITH items AS (
@@ -458,7 +461,7 @@ func (s t3Store) readActivityItems(r T3Receipt, floor time.Time) ([]t3ActivityIt
    AND a.status IN ('running','completed','interrupted','cancelled','failed')
    AND t.deleted_at IS NULL AND t.archived_at IS NULL
    AND EXISTS (SELECT 1 FROM projection_projects project
-               WHERE project.project_id=t.project_id AND project.workspace_root=` + sqlLiteral(r.CanonicalProject) +
+               WHERE project.project_id=t.project_id AND project.workspace_root=` + sqlLiteral(project) +
 		` AND project.deleted_at IS NULL AND project.archived_at IS NULL)
    AND i.type IN ('command_execution','dynamic_tool') AND i.status IN ('completed','failed')
    AND (i.type != 'command_execution' OR json_type(i.payload_json,'$.exitCode')='integer')

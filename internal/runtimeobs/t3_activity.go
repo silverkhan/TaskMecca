@@ -69,7 +69,8 @@ func CollectT3Activity(ctx context.Context, project string, activatedAt, now tim
 	for _, a := range ledger.Attempts {
 		r := a.NativeReceipt
 		if a.BindingState == BindingBound && r != nil && r.Provider == "codex" &&
-			r.CanonicalProject == project && a.Provider == r.Provider && a.SessionID == r.SessionID &&
+			(r.CanonicalProject == "" || r.CanonicalProject == project) &&
+			a.Provider == r.Provider && a.SessionID == r.SessionID &&
 			a.RuntimeAgentID == r.SessionID && a.AttemptID != "" && a.AgentPath != "" &&
 			a.StateEvidenceSource == EvidenceT3 && HasObservedExecution(a) {
 			attempts = append(attempts, a)
@@ -184,7 +185,7 @@ func CollectT3Activity(ctx context.Context, project string, activatedAt, now tim
 		if floor.Before(actor.From) {
 			floor = actor.From
 		}
-		items, err := store.withContext(ctx).readActivityItems(r, floor)
+		items, err := store.withContext(ctx).readActivityItems(project, r, floor)
 		if err != nil {
 			return fmt.Errorf("T3 tool source unavailable: %w", err)
 		}

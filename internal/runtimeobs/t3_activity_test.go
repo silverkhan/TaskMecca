@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -44,29 +45,54 @@ func TestT3ActivityCollectorUsesExactProviderTurnAndReviewerPolicy(t *testing.T)
 	insert("duplicated", "provider-turn", "git status", -2, -1)
 	insert("duplicated", "provider-turn", "git status", -2, -1)
 	const assignment = "assignment-606fcc9ef4e929f22a1e80dd74d026be"
-	const attempt = "run-2bd9e3e282c69bcf"
 	const native = "native-session"
-	r := T3Receipt{Provider: "codex", SessionID: native, CanonicalProject: project, ThreadID: "thread", RunID: "run-1",
-		NativeAttemptID: "native-attempt-1", StartedAt: stamp(-5), ObservedAt: stamp(-4), State: StateRunning, Origin: "t3_local_projection_v2"}
-	if err := AppendExecutionEvent(project, ExecutionEvent{EventID: "source-state", EventKind: "state", AttemptID: attempt,
-		Provider: "codex", SessionID: native, RuntimeAgentID: native, TurnID: r.NativeAttemptID, NativeReceipt: &r,
-		SessionName: "D1127_01_Worker_snorlax_A112", ObservedAt: stamp(-4), State: StateRunning, EvidenceSource: EvidenceT3, ObservationQuality: QualityObserved}); err != nil {
+	selector := T3Selector{ThreadID: "thread", SessionID: native, RuntimeAgentID: native}
+	bind := func(root string) (Attempt, T3Receipt) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(root, "_task_mecca", "data", "backlog"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		// The A-112 reviewer used a worker-shaped path, title and owner role.
+		raw := "# A-112 fixture\n\n## 요건 정의서\n\n" + rolepolicy.Fence + `{"schema_version":1,"implementation_owner":{"role":"worker","agent_path":"/root/controller/pairi","native_id":"author"},"review_owner":{"role":"worker","agent_path":"/root/controller/snorlax","native_id":"native-session"}}` + "\n```\n\n## 실행 정보\n"
+		if err := os.WriteFile(filepath.Join(root, "_task_mecca", "data", "backlog", "000112.A-112.fixture.todo.md"), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		observed, receipt, err := ObserveT3Execution(root, selector, at(-4))
+		if err != nil || receipt.CanonicalProject != "" {
+			t.Fatalf("ordinary receipt must omit the project: %+v %v", receipt, err)
+		}
+		if _, err := RecordAssignment(root, assignment, task, path, at(-4)); err != nil {
+			t.Fatal(err)
+		}
+		bound, err := BindRuntimeAgentForAssignment(root, assignment, native, "", at(-3))
+		if err != nil || bound.AttemptID != observed.AttemptID || bound.NativeReceipt == nil || *bound.NativeReceipt != receipt {
+			t.Fatalf("normal observe and bind must preserve the receipt: %+v %v", bound, err)
+		}
+		return bound, receipt
+	}
+	bound, r := bind(project)
+	attempt := bound.AttemptID
+	wrong := t.TempDir()
+	bind(wrong)
+	if err := CollectT3Activity(context.Background(), wrong, at(-3).Add(500*time.Millisecond), now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := RecordAssignment(project, assignment, task, path, at(-4)); err != nil {
+	wrongRows, err := ReadOperationBoundaries(wrong)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := BindAttempt(project, attempt, task, path, "dispatch", "", map[string]string{"assignment_id": assignment}, at(-3)); err != nil {
-		t.Fatal(err)
+	for _, row := range wrongRows {
+		if row.Source == T3ActivitySource {
+			t.Fatal("project-less receipt admitted outside the T3 thread's project")
+		}
 	}
-	backlog := filepath.Join(project, "_task_mecca", "data", "backlog")
-	if err := os.MkdirAll(backlog, 0700); err != nil {
-		t.Fatal(err)
+	mismatched := r
+	mismatched.CanonicalProject = wrong
+	if mirror, err := store.readActivityItems(project, mismatched, at(-4)); err == nil || len(mirror) != 0 {
+		t.Fatalf("contradictory carried project admitted: %d items, %v", len(mirror), err)
 	}
-	// The A-112 reviewer used a worker-shaped path, title and owner role.
-	raw := "# A-112 fixture\n\n## 요건 정의서\n\n" + rolepolicy.Fence + `{"schema_version":1,"implementation_owner":{"role":"worker","agent_path":"/root/controller/pairi","native_id":"author"},"review_owner":{"role":"worker","agent_path":"/root/controller/snorlax","native_id":"native-session"}}` + "\n```\n\n## 실행 정보\n"
-	if err := os.WriteFile(filepath.Join(backlog, "000112.A-112.fixture.todo.md"), []byte(raw), 0600); err != nil {
-		t.Fatal(err)
+	counted := func(rows []OperationBoundary, err error) ([]OperationBoundary, error) {
+		return slices.DeleteFunc(rows, func(row OperationBoundary) bool { return row.Source != T3ActivitySource }), err
 	}
 	// Collect twice to exercise persisted ACK deduplication.
 	if err := CollectT3Activity(context.Background(), project, at(-3).Add(500*time.Millisecond), now); err != nil {
@@ -75,7 +101,7 @@ func TestT3ActivityCollectorUsesExactProviderTurnAndReviewerPolicy(t *testing.T)
 	if err := CollectT3Activity(context.Background(), project, at(-3).Add(500*time.Millisecond), time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := ReadOperationBoundaries(project)
+	rows, err := counted(ReadOperationBoundaries(project))
 	if err != nil || len(rows) != 2 {
 		t.Fatalf("expected only the exact eligible pair: %+v, %v", rows, err)
 	}
@@ -117,7 +143,7 @@ func TestT3ActivityCollectorUsesExactProviderTurnAndReviewerPolicy(t *testing.T)
 	if err := CollectT3Activity(context.Background(), project, now, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	rows, err = ReadOperationBoundaries(project)
+	rows, err = counted(ReadOperationBoundaries(project))
 	if err != nil || len(rows) != 4 || rows[3].NativeItemID != "recover" || rows[3].Kind != "end" {
 		t.Fatalf("restart must recover only original durable intent: rows=%+v, err=%v", rows, err)
 	}
