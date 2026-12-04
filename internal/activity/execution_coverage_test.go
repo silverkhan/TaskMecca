@@ -865,3 +865,55 @@ func TestExecutionCoverageUsesReceiptClockBeforeAttribution(t *testing.T) {
 		}
 	}
 }
+
+func TestT3ActivityPairUsesProviderTimeAndBothAcknowledgments(t *testing.T) {
+	base := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	start, end := base.Add(time.Second), base.Add(3*time.Second)
+	firstObserved, lastObserved := base.Add(6*time.Second), base.Add(7*time.Second)
+	ackAt := base.Add(8 * time.Second)
+	first := runtimeobs.OperationBoundary{ID: "provider-start", Key: "start", Kind: "start", OperationID: "t3-tool:test",
+		Provider: "codex", NativeID: "native", AttemptID: "attempt", ThreadID: "thread", NativeRunID: "run",
+		NativeAttemptID: "native-attempt", NativeItemID: "tool", ActorPath: "/root/controller/snorlax",
+		Role: "reviewer", TaskIDs: []string{"A-112"}, AssignmentID: "review-assignment",
+		ObservedAt: firstObserved, SourceAt: &start, Source: runtimeobs.T3ActivitySource, MeasurementScope: "task"}
+	last := first
+	last.ID, last.Kind, last.Key, last.ObservedAt, last.SourceAt = "provider-end", "end", "end", lastObserved, &end
+	rows := []runtimeobs.OperationBoundary{first, last}
+	receipts := []runtimeobs.CollectionReceipt{
+		{ID: "a", Key: "boundary:" + first.ID, Status: "ack", At: firstObserved, Boundary: &first},
+		{ID: "b", Key: "boundary:" + last.ID, Status: "ack", At: ackAt, Boundary: &last},
+	}
+	for _, tc := range []struct {
+		cutoff time.Time
+		want   string
+	}{
+		{ackAt.Add(-time.Nanosecond), ""},
+		{ackAt, "task"},
+	} {
+		eligible := []runtimeobs.CollectionReceipt{receipts[0]}
+		if !receipts[1].At.After(tc.cutoff) {
+			eligible = receipts
+		}
+		detail := readExecutionCoverage("A-112", Workflow{}, rows, nil, eligible, nil, tc.cutoff)
+		item := detail.Items[0]
+		if item.MeasurementScope != tc.want {
+			t.Fatalf("cutoff %v: got %q, want %q (%+v)", tc.cutoff, item.MeasurementScope, tc.want, item)
+		}
+		if tc.want != "" && (!item.Start.Equal(start) || !item.End.Equal(end) || *item.DurationMillis != 2000) {
+			t.Fatalf("provider endpoints must determine duration: %+v", item)
+		}
+	}
+	for _, change := range []func(*runtimeobs.OperationBoundary){
+		func(b *runtimeobs.OperationBoundary) { b.NativeRunID = "retry" },
+		func(b *runtimeobs.OperationBoundary) { b.ActorPath = "/root/controller/pairi" },
+		func(b *runtimeobs.OperationBoundary) { b.AssignmentID = "author-assignment" },
+		func(b *runtimeobs.OperationBoundary) { b.TaskIDs = []string{"A-113"} },
+	} {
+		wrong := last
+		change(&wrong)
+		view := BuildExecutionCoverage("A-112", []runtimeobs.OperationBoundary{first, wrong}, Workflow{}, nil)
+		if view.Items[0].MeasurementScope != "" {
+			t.Fatal("mismatched provider evidence measured")
+		}
+	}
+}

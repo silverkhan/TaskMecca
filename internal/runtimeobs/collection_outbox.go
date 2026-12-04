@@ -99,7 +99,7 @@ func requireCollectionACK(project, task, native, attempt, role string, now time.
 	}
 	ops := map[string]operation{}
 	for _, b := range rows {
-		if b.NativeID != native || b.AttemptID != attempt || b.Role != role {
+		if b.Source == T3ActivitySource || b.NativeID != native || b.AttemptID != attempt || b.Role != role {
 			continue
 		}
 		op := ops[b.OperationID]
@@ -128,7 +128,7 @@ func requireCollectionACK(project, task, native, attempt, role string, now time.
 		if r.Status == "ack" || acks[r.Key] == "ack" {
 			continue
 		}
-		if r.Boundary != nil && r.Boundary.NativeID == native && r.Boundary.AttemptID == attempt {
+		if r.Boundary != nil && r.Boundary.Source != T3ActivitySource && r.Boundary.NativeID == native && r.Boundary.AttemptID == attempt {
 			op := ops[r.Boundary.OperationID]
 			op.failed = true
 			ops[r.Boundary.OperationID] = op

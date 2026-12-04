@@ -246,3 +246,53 @@ func TestCollectionReceiptReadErrorRespectsReadableEnvelopeTime(t *testing.T) {
 		}
 	}
 }
+
+func TestT3ActivityOutboxCannotAffectManagedAdmission(t *testing.T) {
+	project := t.TempDir()
+	now := time.Now().UTC()
+	const task, native, attempt = "A-113", "tool-collector-native", "tool-collector-attempt"
+	event := ExecutionEvent{EventID: "activity-state", EventKind: "state", AttemptID: attempt,
+		Provider: "codex", SessionID: native, RuntimeAgentID: native, State: StateRunning,
+		ObservedAt: now.Format(time.RFC3339Nano), EvidenceSource: EvidenceHook, ObservationQuality: QualityObserved}
+	if err := AppendExecutionEvent(project, event); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BindAttempt(project, attempt, task, "/root/registrar", "explicit", "", nil, now); err != nil {
+		t.Fatal(err)
+	}
+	start := OperationBoundary{Key: "start", OperationID: "t3-tool:auto", Provider: "codex",
+		NativeID: native, AttemptID: attempt, ThreadID: "thread", NativeRunID: "run", NativeAttemptID: "native-attempt",
+		NativeItemID: "tool", ActorPath: "/root/registrar", Role: "registrar", Kind: "start", SourceAt: &now,
+		TaskIDs: []string{task}, AssignmentID: "assigned", Source: T3ActivitySource, MeasurementScope: "task", Evidence: "provider fixture"}
+	if _, _, err := AppendOperationBoundary(project, start, now); err != nil {
+		t.Fatal(err)
+	}
+	check := func(phase ...string) error {
+		return RequireCollectionACK(project, task, native, attempt, "registrar", now, phase...)
+	}
+	if check() == nil {
+		t.Fatal("a durable automatic START cannot authorize admission")
+	}
+	end := start
+	end.Kind, end.Key = "end", "end"
+	end.SourceAt = &now
+	prepared, err := PrepareOperationBoundary(end, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RecordCollectionReceipt(project, BoundaryCollectionReceipt(prepared, "pending", "", now)); err != nil {
+		t.Fatal(err)
+	}
+	explicit := start
+	explicit.Key, explicit.OperationID = "manual-start", "manual"
+	explicit.Source, explicit.Phase = "current_native_boundary", "handoff_delivery"
+	if _, _, err := AppendOperationBoundary(project, explicit, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := check("handoff_delivery"); err != nil {
+		t.Fatal("automatic pending END blocked the explicit operation:", err)
+	}
+	if check("independent_review") == nil {
+		t.Fatal("missing explicit phase unexpectedly authorized")
+	}
+}

@@ -128,3 +128,20 @@ test('a newer revision has its own review and DB state alongside verified histor
     assert.doesNotMatch(html,/검수 상태 미확인|Review state unverified/);
   }
 });
+
+test('provider tools render generic Activity and retain work and source evidence in accessible details',()=>{
+  const a=page(),data=fixture.payload('short');
+  a.state.language='en';
+  const row=data.workflow.rows.find(row=>row.intervals.some(interval=>interval.measured));
+  const interval=row.intervals.find(interval=>interval.measured);
+  Object.assign(interval,{type:'activity',end_evidence_source:'t3_native_tool',explanation:'Inspect Git source',explanation_origin:'type_default',evidence:'provider-tool-id'});
+  const html=a.activityMetricsBody(data,'FLOW-1');
+  assert.match(html,/data-workflow-type="activity"/);
+  assert.match(html,/class="activity-timeline-duration-label">Activity /);
+  assert.match(html,/aria-label="[^"]*Activity/);
+  assert.match(html,/data-workflow-detail="[^"]*provider-tool-id/);
+  const floating=a.workflowFloatingContent(row,interval,null,false);
+  assert.match(floating,/Inspect Git source/);
+  assert.match(floating,/T3 tool start and completion/);
+  assert.match(floating,/provider-tool-id/);
+});

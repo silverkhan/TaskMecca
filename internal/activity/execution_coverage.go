@@ -46,6 +46,13 @@ type ExecutionCoverageItem struct {
 
 type operationIdentity struct{ provider, native, attempt, operation string }
 
+func operationTime(b runtimeobs.OperationBoundary) time.Time {
+	if b.Source == runtimeobs.T3ActivitySource && b.SourceAt != nil {
+		return *b.SourceAt
+	}
+	return b.ObservedAt
+}
+
 func operationKey(b runtimeobs.OperationBoundary) operationIdentity {
 	return operationIdentity{b.Provider, b.NativeID, b.AttemptID, b.OperationID}
 }
@@ -58,7 +65,7 @@ func SummarizeWithOperationSources(task string, events []Event, boundaries []run
 	type actor struct{ role, native, attempt string }
 	explicit := map[actor]bool{}
 	for _, b := range boundaries {
-		if b.MeasurementScope == "task" && b.Kind == "start" && len(b.TaskIDs) == 1 && b.TaskIDs[0] == task {
+		if b.Source != runtimeobs.T3ActivitySource && b.MeasurementScope == "task" && b.Kind == "start" && len(b.TaskIDs) == 1 && b.TaskIDs[0] == task {
 			explicit[actor{b.Role, b.NativeID, b.AttemptID}] = true
 		}
 	}
@@ -159,7 +166,7 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 		}
 		sort.Strings(taskIDs)
 		copy := b
-		item := ExecutionCoverageItem{ID: b.ID, Role: role, NativeID: b.NativeID, AttemptID: b.AttemptID, OperationID: b.OperationID, TaskIDs: taskIDs, Start: b.ObservedAt, Reason: b.Evidence, Boundary: &copy, Category: "observation_handoff"}
+		item := ExecutionCoverageItem{ID: b.ID, Role: role, NativeID: b.NativeID, AttemptID: b.AttemptID, OperationID: b.OperationID, TaskIDs: taskIDs, Start: operationTime(b), Reason: b.Evidence, Boundary: &copy, Category: "observation_handoff"}
 		switch b.Kind {
 		case "start":
 			item.Category = "open_start"
@@ -190,7 +197,7 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 			}
 			if i, ok := starts[k]; ok {
 				out.Items[i].Category = "closed_operation"
-				end := b.ObservedAt
+				end := operationTime(b)
 				out.Items[i].End = &end
 				ms := end.Sub(out.Items[i].Start).Milliseconds()
 				out.Items[i].DurationMillis = &ms
@@ -278,10 +285,14 @@ func overlappingTaskOperations(rows []runtimeobs.OperationBoundary, task string)
 		id string
 	}
 	type actor struct{ provider, native, attempt string }
+	automaticSessions := map[actor]bool{}
 	operations := map[operationIdentity]*operation{}
 	for _, b := range rows {
 		if b.Kind == "start" && b.MeasurementScope == "task" || b.Kind == "task_link" && registrationScope(b.MeasurementScope) {
 			operations[operationKey(b)] = &operation{}
+			if b.Source == runtimeobs.T3ActivitySource {
+				automaticSessions[actor{provider: b.Provider, native: b.NativeID}] = true
+			}
 		}
 	}
 	if len(operations) == 0 {
@@ -317,16 +328,20 @@ func overlappingTaskOperations(rows []runtimeobs.OperationBoundary, task string)
 		if len(op.starts) == 1 && len(op.ends) == 1 {
 			end = op.ends[0]
 		}
-		a := actor{k.provider, k.native, k.attempt}
+		a := actor{provider: k.provider, native: k.native}
+		if !automaticSessions[a] {
+			a.attempt = k.attempt
+		}
 		for _, start := range op.starts {
 			if start.MeasurementScope == "task" && len(start.TaskIDs) == 1 &&
-				start.Source == "current_native_boundary" && start.ThreadID != "" {
+				(start.Source == "current_native_boundary" || start.Source == runtimeobs.T3ActivitySource) && start.ThreadID != "" {
 				v := span{start: start, tasks: start.TaskIDs, scope: "task"}
-				if end != nil && !end.ObservedAt.Before(start.ObservedAt) &&
+				if end != nil && !operationTime(*end).Before(operationTime(*start)) &&
 					operationMeasurement(*start, *end, runtimeobs.OperationBoundary{}, v.tasks) == v.scope {
 					v.end = end
 				}
-				if v.end == nil || v.end.ObservedAt.After(start.ObservedAt) {
+				if (v.end == nil && start.Source != runtimeobs.T3ActivitySource) ||
+					(v.end != nil && operationTime(*v.end).After(operationTime(*start))) {
 					grouped[a] = append(grouped[a], v)
 				}
 			}
@@ -339,7 +354,7 @@ func overlappingTaskOperations(rows []runtimeobs.OperationBoundary, task string)
 					operationMeasurement(*start, *end, *link, v.tasks) == v.scope {
 					v.end = end
 				}
-				if v.end == nil || v.end.ObservedAt.After(start.ObservedAt) {
+				if v.end == nil || operationTime(*v.end).After(operationTime(*start)) {
 					grouped[a] = append(grouped[a], v)
 				}
 			}
@@ -347,17 +362,30 @@ func overlappingTaskOperations(rows []runtimeobs.OperationBoundary, task string)
 	}
 	out := map[operationIdentity]bool{}
 	for _, spans := range grouped {
-		sort.Slice(spans, func(i, j int) bool { return spans[i].start.ObservedAt.Before(spans[j].start.ObservedAt) })
+		sort.Slice(spans, func(i, j int) bool { return operationTime(*spans[i].start).Before(operationTime(*spans[j].start)) })
 		for i, a := range spans {
 			for _, b := range spans[i+1:] {
-				if a.end != nil && !b.start.ObservedAt.Before(a.end.ObservedAt) {
+				if a.end != nil && !operationTime(*b.start).Before(operationTime(*a.end)) {
 					break
 				}
 				left, right := operationKey(*a.start), operationKey(*b.start)
 				if left == right || (a.scope != "registration_batch" && b.scope != "registration_batch" && a.tasks[0] == b.tasks[0]) {
 					continue
 				}
-				if task == "" || slices.Contains(a.tasks, task) || slices.Contains(b.tasks, task) {
+				if task != "" && !slices.Contains(a.tasks, task) && !slices.Contains(b.tasks, task) {
+					continue
+				}
+				autoLeft := a.start.Source == runtimeobs.T3ActivitySource
+				autoRight := b.start.Source == runtimeobs.T3ActivitySource
+				if autoLeft || autoRight {
+					// A new source must not invalidate an existing explicit allocation.
+					if autoLeft {
+						out[left] = true
+					}
+					if autoRight {
+						out[right] = true
+					}
+				} else if left.attempt == right.attempt {
 					out[left], out[right] = true, true
 				}
 			}
@@ -390,6 +418,21 @@ func operationMeasurement(start, end, registration runtimeobs.OperationBoundary,
 	if start.Role != end.Role || start.ThreadID == "" || start.ThreadID != end.ThreadID {
 		return ""
 	}
+	if start.Source == runtimeobs.T3ActivitySource || end.Source == runtimeobs.T3ActivitySource {
+		if start.Source == end.Source && start.SourceAt != nil && end.SourceAt != nil &&
+			end.SourceAt.After(*start.SourceAt) && start.NativeRunID != "" && start.NativeRunID == end.NativeRunID &&
+			start.NativeAttemptID != "" && start.NativeAttemptID == end.NativeAttemptID &&
+			start.NativeItemID != "" && start.NativeItemID == end.NativeItemID &&
+			start.ActorPath != "" && start.ActorPath == end.ActorPath &&
+			start.AssignmentID == end.AssignmentID && start.RelatedID == end.RelatedID &&
+			(start.AssignmentID != "" || start.RelatedID != "") &&
+			start.MeasurementScope == "task" && end.MeasurementScope == "task" &&
+			len(tasks) == 1 && slices.Equal(start.TaskIDs, tasks) && slices.Equal(end.TaskIDs, tasks) {
+			return "task"
+		}
+		return ""
+	}
+
 	if start.Source == "current_native_boundary" && end.Source == start.Source &&
 		start.MeasurementScope == "task" && end.MeasurementScope == "task" && start.AssignmentID == end.AssignmentID && start.Phase == end.Phase && start.RelatedID == end.RelatedID && start.RecipientAttemptID == end.RecipientAttemptID &&
 		start.ReviewSourceSHA256 == end.ReviewSourceSHA256 &&
@@ -713,10 +756,10 @@ func workflowOperationRound(rounds []WorkRound, row WorkflowRow, b runtimeobs.Op
 	// Round zero can include registration work before the task-axis start.
 	var round *int
 	for _, r := range rounds {
-		if r.Number > 0 && r.StartedAt.After(b.ObservedAt) && r.StartedAt.Before(end) {
+		if r.Number > 0 && r.StartedAt.After(operationTime(b)) && r.StartedAt.Before(end) {
 			return nil
 		}
-		if r.Number == 0 || !r.StartedAt.After(b.ObservedAt) {
+		if r.Number == 0 || !r.StartedAt.After(operationTime(b)) {
 			if round == nil || r.Number > *round {
 				round = &r.Number
 			}
@@ -780,6 +823,9 @@ func workflowAttachOperationIntervals(w *Workflow, detail ExecutionCoverage) {
 
 	for _, item := range detail.Items {
 		if item.Boundary == nil || item.Boundary.Provider == "" || item.NativeID == "" || item.AttemptID == "" || item.OperationID == "" || (item.Category != "closed_operation" && item.Category != "open_start") {
+			continue
+		}
+		if item.Boundary.Source == runtimeobs.T3ActivitySource && item.MeasurementScope != "task" {
 			continue
 		}
 		linked := false
@@ -847,6 +893,11 @@ func workflowAttachOperationIntervals(w *Workflow, detail ExecutionCoverage) {
 		if item.MeasurementScope == "task" || item.MeasurementScope == "registration_item" {
 			v.Kind = "activity"
 			v.Type = string(Other)
+			if b.Source == runtimeobs.T3ActivitySource {
+				v.Type = "activity"
+				v.HandoffID = b.RelatedID
+				v.Evidence = b.Evidence + " · " + b.NativeItemID + " · " + b.NativeRunID + " · " + b.ID
+			}
 			if Type(b.Phase).Valid() {
 				v.Type = b.Phase
 			}

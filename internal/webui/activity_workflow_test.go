@@ -12,6 +12,7 @@ import (
 
 	"github.com/silverkhan/TaskMecca/internal/activity"
 	"github.com/silverkhan/TaskMecca/internal/backlog"
+	"github.com/silverkhan/TaskMecca/internal/runtimeobs"
 )
 
 func TestActivityWorkflowHTTPPreservesFullAxisMissingMetricsAndReadOnlyProjection(t *testing.T) {
@@ -66,4 +67,68 @@ func TestActivityWorkflowCachesUnchangedSourcesWithoutRuntimeReconcile(t *testin
 	if changed.Measurement.Activity.EventCount != 1 {
 		t.Fatal("changed source hidden by cache")
 	}
+}
+
+func TestActivityWorkflowHTTPShowsAcknowledgedT3ToolDuration(t *testing.T) {
+	project := t.TempDir()
+	registerWebFixture(t, project)
+	now := time.Now().UTC()
+	start, end := now.Add(-5*time.Second), now.Add(-3*time.Second)
+	for _, f := range []struct {
+		kind string
+		at   time.Time
+	}{{"registered", start}, {"completed", end}} {
+		_, err := backlog.RecordLifecycleTransition(project, backlog.LifecycleTransition{
+			EventID: f.kind, TaskID: "B-1", Kind: f.kind, Actor: "/root/controller/snorlax",
+			EvidenceSource: "worker_report", OccurredAt: f.at.Format(time.RFC3339Nano),
+		}, now.Add(-time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	handler, err := Handler(project, "", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := runtimeobs.OperationBoundary{Key: "start", Kind: "start", OperationID: "t3-tool:fixture", Provider: "codex",
+		NativeID: "native-reviewer", AttemptID: "review-attempt", ThreadID: "thread", NativeRunID: "run",
+		NativeAttemptID: "native-attempt", NativeItemID: "actual-tool", ActorPath: "/root/controller/snorlax",
+		Role: "reviewer", TaskIDs: []string{"B-1"}, AssignmentID: "review-assignment", SourceAt: &start,
+		Source: runtimeobs.T3ActivitySource, MeasurementScope: "task", Evidence: "T3 provider tool start and completion",
+		Explanation: "Inspect Git source"}
+	last := first
+	last.Key, last.Kind, last.SourceAt = "end", "end", &end
+	if _, _, err := runtimeobs.AppendOperationBoundary(project, first, now); err != nil {
+		t.Fatal(err)
+	}
+	read := func() activity.Workflow {
+		t.Helper()
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodGet, "/api/activity?"+url.Values{"project": {project}, "task": {"B-1"}}.Encode(), nil)
+		handler.ServeHTTP(response, request)
+		var value struct{ Workflow activity.Workflow }
+		if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil || response.Code != http.StatusOK {
+			t.Fatalf("HTTP %d: %v", response.Code, err)
+		}
+		return value.Workflow
+	}
+	if w := read(); w.Measurement.ObservedWallMillis != 0 {
+		t.Fatalf("partial provider pair measured: %+v", w.Measurement)
+	}
+	if _, _, err := runtimeobs.AppendOperationBoundary(project, last, now); err != nil {
+		t.Fatal(err)
+	}
+	w := read()
+	if w.Measurement.ObservedWallMillis != 2000 || w.Measurement.UnmeasuredMillis == nil || *w.Measurement.UnmeasuredMillis != 0 {
+		t.Fatalf("exact task axis should be fully measured: %+v", w.Measurement)
+	}
+	for _, row := range w.Rows {
+		for _, interval := range row.Intervals {
+			if row.Role == "reviewer" && interval.EndEvidenceSource == runtimeobs.T3ActivitySource &&
+				interval.Measured && interval.Start.Equal(start) && interval.End.Equal(end) {
+				return
+			}
+		}
+	}
+	t.Fatal("reviewer source interval missing")
 }

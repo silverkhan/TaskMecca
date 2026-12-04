@@ -709,3 +709,30 @@ func TestOperationWebProcessContinuesAfterBrowserClose(t *testing.T) {
 		t.Fatalf("restarted Web exit: %v\n%s", err, secondOutput.String())
 	}
 }
+
+func TestOperationMonitorDefaultT3ActivityUsesSelectedProjects(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TASK_MECCA_HOME", t.TempDir())
+	active, paused := testOperationProject(t), testOperationProject(t)
+	for _, project := range []string{active, paused} {
+		if err := maintenance.RegisterProject(project); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := maintenance.SetProjectMonitoring(paused, false); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	activated := now.Add(-operationScanInterval)
+	var calls []string
+	failed := collectT3ProjectActivity(stdcontext.Background(), paused, activated, now, func(ctx stdcontext.Context, project string, since, cutoff time.Time) error {
+		if _, ok := ctx.Deadline(); !ok || !since.Equal(activated) || !cutoff.Equal(now) {
+			t.Fatal("unexpected monitor context or cutoff")
+		}
+		calls = append(calls, project)
+		return nil
+	})
+	if len(failed) != 0 || len(calls) != 1 || calls[0] != active {
+		t.Fatalf("only the active project should be measured: calls=%v errors=%v", calls, failed)
+	}
+}

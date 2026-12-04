@@ -1045,8 +1045,34 @@ func scanOperationProjectList(projects []string, now time.Time, background bool)
     return skippedProjects
 }
 
+func collectT3ProjectActivity(ctx stdcontext.Context, primary string, activated, now time.Time, collect func(stdcontext.Context, string, time.Time, time.Time) error) map[string]error {
+	projects := operationProjects(primary)
+	budget, cancel := stdcontext.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	failed := make(map[string]error)
+	if len(projects) == 0 || budget.Err() != nil {
+		return failed
+	}
+	// Rotate the first project so one busy project cannot own the budget.
+	first := int(now.Sub(activated)/operationScanInterval) % len(projects)
+	for i := range projects {
+		if budget.Err() != nil {
+			break
+		}
+		project := projects[(first+i)%len(projects)]
+		maintenance.TryWithProjectMonitoring(project, func() {
+			if err := collect(budget, project, activated, now); err != nil && budget.Err() == nil {
+				failed[project] = err
+			}
+		})
+	}
+	return failed
+}
+
 func runOperationMonitor(ctx stdcontext.Context, primary string) {
-	scanOperationProjects(primary, time.Now().UTC())
+	activated := time.Now().UTC()
+	scanOperationProjects(primary, activated)
+	previousFailures := make(map[string]string)
 	ticker := time.NewTicker(operationScanInterval)
 	defer ticker.Stop()
 	for {
@@ -1054,18 +1080,26 @@ func runOperationMonitor(ctx stdcontext.Context, primary string) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-            // A busy attention/backlog operation can temporarily hold the
-            // shared project monitoring gate. Retry only the skipped targets
-            // shortly instead of deferring their observation by a full 15s.
-            pending := scanOperationProjectsWithPriority(primary, now.UTC(),true)
-            for retry := 0; retry < 6 && len(pending) > 0; retry++ {
-                select {
-                case <-ctx.Done():
-                    return
-                case <-time.After(time.Second):
-                }
-                pending = scanOperationProjectList(pending,time.Now().UTC(),true)
-            }
+			currentFailures := make(map[string]string)
+			for project, err := range collectT3ProjectActivity(ctx, primary, activated, now.UTC(), runtimeobs.CollectT3Activity) {
+				currentFailures[project] = err.Error()
+				if previousFailures[project] != err.Error() {
+					fmt.Fprintf(os.Stderr, "T3 Activity collection unavailable for %s: %v\n", project, err)
+				}
+			}
+			previousFailures = currentFailures
+			// A busy attention/backlog operation can temporarily hold the
+			// shared project monitoring gate. Retry only the skipped targets
+			// shortly instead of deferring their observation by a full 15s.
+			pending := scanOperationProjectsWithPriority(primary, now.UTC(), true)
+			for retry := 0; retry < 6 && len(pending) > 0; retry++ {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Second):
+				}
+				pending = scanOperationProjectList(pending, time.Now().UTC(), true)
+			}
 		}
 	}
 }

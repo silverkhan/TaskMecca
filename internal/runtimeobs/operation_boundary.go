@@ -41,7 +41,13 @@ func (w *BoundaryWait) Evidenced() bool {
 	return true
 }
 
+const T3ActivitySource = "t3_native_tool"
+
 type OperationBoundary struct {
+	NativeRunID          string             `json:"native_run_id,omitempty"`
+	NativeAttemptID      string             `json:"native_attempt_id,omitempty"`
+	NativeItemID         string             `json:"native_item_id,omitempty"`
+	ActorPath            string             `json:"actor_path,omitempty"`
 	ReviewSourceSHA256   string             `json:"review_source_sha256,omitempty"`
 	RecipientAttemptID   string             `json:"recipient_attempt_id,omitempty"`
 	DeliveryMessageID    string             `json:"delivery_message_id,omitempty"`
@@ -112,6 +118,10 @@ func validateBoundary(b OperationBoundary) error {
 	}
 	switch b.Role {
 	case "controller", "registrar", "worker", "reviewer", "unknown":
+	case "sub_controller":
+		if b.Source != T3ActivitySource {
+			return errors.New("unsupported boundary role")
+		}
 	default:
 		return errors.New("unsupported boundary role")
 	}
@@ -129,7 +139,7 @@ func validateBoundary(b OperationBoundary) error {
 	switch b.MeasurementScope {
 	case "":
 	case "task":
-		if (b.Kind != "start" && b.Kind != "end") || b.Source != "current_native_boundary" || len(b.TaskIDs) != 1 {
+		if (b.Kind != "start" && b.Kind != "end") || (b.Source != "current_native_boundary" && b.Source != T3ActivitySource) || len(b.TaskIDs) != 1 {
 			return errors.New("task measurement requires one task and a current native START or END")
 		}
 	case "registration_item", "registration_batch":
@@ -154,6 +164,15 @@ func validateBoundary(b OperationBoundary) error {
 	}
 	if b.Wait != nil && b.Kind != "wait" {
 		return errors.New("wait metadata only belongs to a wait boundary")
+	}
+	if b.Source == T3ActivitySource {
+		if b.Provider != "codex" || b.ThreadID == "" || b.NativeRunID == "" || b.NativeAttemptID == "" ||
+			b.NativeItemID == "" || b.ActorPath == "" || b.Role == "unknown" ||
+			b.SourceAt == nil || b.SourceAt.IsZero() || b.SourceAt.After(b.ObservedAt) ||
+			b.MeasurementScope != "task" || (b.AssignmentID == "" && b.RelatedID == "") ||
+			(b.Kind != "start" && b.Kind != "end") || b.Key != b.Kind {
+			return errors.New("provider tool boundary requires exact native item, actor, task and source time")
+		}
 	}
 	return nil
 }

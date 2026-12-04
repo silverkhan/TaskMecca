@@ -423,3 +423,62 @@ func ReadT3WorkflowExecution(ctx context.Context, sel T3Selector, now time.Time)
 	}
 	return store.read(sel, true, now)
 }
+
+// readActivityItems uses the provider-turn association to identify the retry.
+// Matching only run and session would also admit another attempt's items.
+func (s t3Store) readActivityItems(r T3Receipt, floor time.Time) ([]t3ActivityItem, error) {
+	if r.Provider != "codex" || r.SessionID == "" || r.ThreadID == "" || r.RunID == "" ||
+		r.NativeAttemptID == "" || !filepath.IsAbs(r.CanonicalProject) {
+		return nil, errors.New("exact T3 tool source identity required")
+	}
+	query := `WITH items AS (
+ SELECT json_extract(i.payload_json,'$.nativeItemRef.nativeId') AS native_id, i.type AS kind,
+        i.status, coalesce(json_extract(i.payload_json,'$.toolName'),'') AS tool,
+        CASE WHEN i.type='command_execution' AND json_type(i.payload_json,'$.input')='text'
+             AND length(json_extract(i.payload_json,'$.input')) <= 2048
+             THEN json_extract(i.payload_json,'$.input') ELSE '' END AS command,
+        json_extract(i.payload_json,'$.startedAt') AS started,
+        json_extract(i.payload_json,'$.completedAt') AS completed, i.ordinal,
+        count(*) OVER (PARTITION BY json_extract(i.payload_json,'$.nativeItemRef.nativeId')) AS item_count
+ FROM orchestration_v2_projection_run_attempts a
+ JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id AND r.thread_id=a.thread_id
+      AND r.provider=a.provider AND r.provider_thread_id=a.provider_thread_id
+ JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id=a.provider_thread_id
+      AND p.thread_id=a.thread_id AND p.driver='codex'
+ JOIN orchestration_v2_projection_threads t ON t.thread_id=a.thread_id
+ JOIN orchestration_v2_projection_provider_turns v ON v.run_attempt_id=a.attempt_id
+      AND v.provider_thread_id=a.provider_thread_id AND v.thread_id=a.thread_id
+ JOIN orchestration_v2_projection_turn_items i ON i.run_id=a.run_id AND i.thread_id=a.thread_id
+      AND i.provider_thread_id=a.provider_thread_id AND i.provider_turn_id=v.provider_turn_id
+ WHERE a.attempt_id=` + sqlLiteral(r.NativeAttemptID) + ` AND a.run_id=` + sqlLiteral(r.RunID) +
+		` AND a.thread_id=` + sqlLiteral(r.ThreadID) + ` AND a.provider='codex'
+   AND json_extract(a.payload_json,'$.nativeThreadId')=` + sqlLiteral(r.SessionID) +
+		` AND json_extract(a.payload_json,'$.startedAt')=` + sqlLiteral(r.StartedAt) +
+		` AND json_extract(a.payload_json,'$.startedModes.runtimeMode')='full-access'
+   AND a.status IN ('running','completed','interrupted','cancelled','failed')
+   AND t.deleted_at IS NULL AND t.archived_at IS NULL
+   AND EXISTS (SELECT 1 FROM projection_projects project
+               WHERE project.project_id=t.project_id AND project.workspace_root=` + sqlLiteral(r.CanonicalProject) +
+		` AND project.deleted_at IS NULL AND project.archived_at IS NULL)
+   AND i.type IN ('command_execution','dynamic_tool') AND i.status IN ('completed','failed')
+   AND (i.type != 'command_execution' OR json_type(i.payload_json,'$.exitCode')='integer')
+   AND json_extract(i.payload_json,'$.nativeItemRef.driver')='codex'
+   AND json_extract(i.payload_json,'$.nativeItemRef.strength')='strong'
+   AND julianday(json_extract(i.payload_json,'$.startedAt')) >= julianday(` + sqlLiteral(floor.UTC().Format(time.RFC3339Nano)) + `)
+   AND julianday(json_extract(i.payload_json,'$.startedAt')) >= julianday(v.started_at)
+   AND (v.completed_at IS NULL OR julianday(json_extract(i.payload_json,'$.completedAt')) <= julianday(v.completed_at))
+   AND (json_extract(a.payload_json,'$.completedAt') IS NULL OR
+       julianday(json_extract(i.payload_json,'$.completedAt')) <= julianday(json_extract(a.payload_json,'$.completedAt')))
+ )
+ SELECT native_id, kind, status, tool, command, started, completed FROM items
+ WHERE item_count=1 ORDER BY ordinal DESC LIMIT ` + fmt.Sprint(t3ActivityItemLimit)
+	data, err := s.query(query)
+	if err != nil {
+		return nil, err
+	}
+	var items []t3ActivityItem
+	if len(data) != 0 && json.Unmarshal(data, &items) != nil {
+		return nil, errors.New("unsupported T3 tool source projection")
+	}
+	return items, nil
+}
