@@ -752,7 +752,7 @@ func observeRegistrarCollection(in WorkerStart, now time.Time, observe func(stri
 		return fail(errors.New("observed native/T3 execution does not match current Registrar START"))
 	}
 	out.Stage = "binding"
-	bound, err := BindRuntimeAgentForAssignment(project, in.AssignmentID, in.Selector.RuntimeAgentID, "", now)
+	bound, err := bindRuntimeAgent(project, in.Selector.RuntimeAgentID, a.TaskID, a.AgentPath, "", a.AssignmentID, out.Attempt.AttemptID, now)
 	if err != nil {
 		return fail(err)
 	}
