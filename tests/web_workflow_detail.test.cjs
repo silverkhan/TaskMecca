@@ -145,3 +145,16 @@ test('provider tools render generic Activity and retain work and source evidence
   assert.match(floating,/T3 tool start and completion/);
   assert.match(floating,/provider-tool-id/);
 });
+
+test('workflow detail exposes the other activity reason and does not imply an unverified pair is measured',()=>{
+  const a=page(), data=fixture.payload('short');
+  const row=data.workflow.rows.find(row=>row.intervals.some(interval=>interval.measured));
+  const interval={...row.intervals.find(interval=>interval.measured),kind:'operation_execution',type:'other',
+    explanation:'',reason:'Waiting for an approved result',measured:false,start_event_id:'start-ack',
+    end_event_id:'pending-end',end_evidence_source:'t3_native_tool'};
+  const floating=a.workflowFloatingContent(row,interval,null,false);
+  assert.match(floating,/Waiting for an approved result/);
+  assert.match(floating,/Boundary IDs/);
+  assert.match(floating,/start-ack.*pending-end/);
+  assert.doesNotMatch(floating,/Measurement source|Measured duration/);
+});

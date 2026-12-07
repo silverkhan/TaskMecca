@@ -370,3 +370,33 @@ func TestT3ActivityClaimsFollowToolInterval(t *testing.T) {
 		}
 	}
 }
+
+func TestT3ActivityIndependentReviewerUsesExactTaskBinding(t *testing.T) {
+	start := time.Date(2026, 12, 7, 1, 0, 0, 0, time.UTC)
+	end := start.Add(time.Second)
+	reviewer := rolepolicy.Owner{Role: "worker", AgentPath: "/root/controller/reviewer", NativeID: "review-native"}
+	author := rolepolicy.Owner{Role: "worker", AgentPath: "/root/controller/author", NativeID: "author-native"}
+	policy := &rolepolicy.Policy{Reviewer: reviewer, Implementation: author}
+	attempt := Attempt{AttemptID: "review-attempt", TaskID: "A-116", AgentPath: reviewer.AgentPath,
+		RuntimeAgentID: reviewer.NativeID, BindingAt: start.Format(time.RFC3339Nano), BindingState: BindingBound}
+	assignment := Assignment{AssignmentID: "author-assignment", TaskID: attempt.TaskID, AgentPath: author.AgentPath,
+		AssignedAt: attempt.BindingAt}
+	actor, ok := resolveT3ActivityActor(attempt, attempt.TaskID, policy, []Assignment{assignment}, nil, start, end)
+	if !ok || actor.Role != "reviewer" || actor.Assignment != "" || actor.Claim != T3ReviewPolicyReferencePrefix+attempt.AttemptID {
+		t.Fatalf("expected exact assignmentless reviewer, got %+v, eligible %v", actor, ok)
+	}
+	attempt.BindingEvidence = map[string]string{"assignment_id": assignment.AssignmentID}
+	if _, ok := resolveT3ActivityActor(attempt, attempt.TaskID, policy, []Assignment{assignment}, nil, start, end); ok {
+		t.Fatal("reviewer borrowed the implementation assignment")
+	}
+	attempt.BindingEvidence = nil
+	policy.Implementation.NativeID = reviewer.NativeID
+	if _, ok := resolveT3ActivityActor(attempt, attempt.TaskID, policy, nil, nil, start, end); ok {
+		t.Fatal("the implementing native session cannot provide independent reviewer proof")
+	}
+	policy.Implementation.NativeID = author.NativeID
+	policy.Review = &rolepolicy.Review{AttemptID: "different-episode"}
+	if _, ok := resolveT3ActivityActor(attempt, attempt.TaskID, policy, nil, nil, start, end); ok {
+		t.Fatal("proof for another review attempt was accepted")
+	}
+}

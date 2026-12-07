@@ -162,6 +162,9 @@ func TestA98RequestBeforeNativeHasNoAuthoritativeActor(t *testing.T) {
 	if _, err := RecordCollectionReceipt(p, r); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := RecordCollectionReceipt(p, r); err != nil {
+		t.Fatal(err)
+	}
 	rows, err := ReadCollectionReceipts(p)
 	if err != nil || len(rows) != 1 || rows[0].Boundary != nil || rows[0].Activity != nil || rows[0].Status != "pending" {
 		t.Fatal("request acquired actor", err, rows)

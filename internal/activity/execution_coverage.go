@@ -244,6 +244,7 @@ func BuildExecutionCoverage(task string, rows []runtimeobs.OperationBoundary, w 
 			if i, ok := waits[boundaryIdentity{k, b.RelatedID}]; ok && out.Items[i].End == nil {
 				end := b.ObservedAt
 				out.Items[i].End = &end
+				out.Items[i].EndBoundaryID = b.ID
 				if out.Items[i].Category == "evidenced_wait" {
 					ms := end.Sub(out.Items[i].Start).Milliseconds()
 					out.Items[i].DurationMillis = &ms
@@ -446,6 +447,31 @@ func operationMeasurement(start, end, registration runtimeobs.OperationBoundary,
 	return ""
 }
 
+// WorkflowCompletionCutoff freezes measurement evidence at the first
+// recorded confirmation of the current official completion. A reopened task
+// still uses the live read cutoff. Legacy facts without a recorded timestamp
+// use their occurrence time.
+func WorkflowCompletionCutoff(task string, facts []LifecycleFact, now time.Time) time.Time {
+	completed := SummarizeLifecycle(task, facts, nil).CompletedAt
+	if completed == nil {
+		return now
+	}
+	cutoff := now
+	for _, f := range facts {
+		if !strings.EqualFold(f.TaskID, task) || f.EventID == "" || f.Kind != "completed" || !f.OccurredAt.Equal(*completed) {
+			continue
+		}
+		confirmed := f.RecordedAt
+		if confirmed.Before(f.OccurredAt) {
+			confirmed = f.OccurredAt
+		}
+		if confirmed.Before(cutoff) {
+			cutoff = confirmed
+		}
+	}
+	return cutoff
+}
+
 func ReadExecutionCoverage(project, task string, w Workflow) ExecutionCoverage {
 	rows, err := runtimeobs.ReadOperationBoundaries(project)
 	now := w.ComputedAt
@@ -562,6 +588,12 @@ func readExecutionCoverage(task string, w Workflow, rows []runtimeobs.OperationB
 			item := &out.Items[i]
 			if readErr != nil && item.ACKStatus == "ack" {
 				item.ACKStatus = "unverified"
+			}
+			if item.Category == "evidenced_wait" && (item.ACKStatus != "ack" ||
+				(item.End != nil && ackStatus("boundary:"+item.EndBoundaryID) != "ack")) {
+				item.Category = "unknown"
+				item.Reason = "Wait or resume ACK unverified"
+				item.DurationMillis = nil
 			}
 			if item.MeasurementScope != "" && (item.ACKStatus != "ack" || ackStatus("boundary:"+item.EndBoundaryID) != "ack" ||
 				(item.RegistrationLinkID != "" && ackStatus("boundary:"+item.RegistrationLinkID) != "ack")) {
@@ -895,7 +927,9 @@ func workflowAttachOperationIntervals(w *Workflow, detail ExecutionCoverage) {
 			v.Type = string(Other)
 			if b.Source == runtimeobs.T3ActivitySource {
 				v.Type = "activity"
-				v.HandoffID = b.RelatedID
+				if !strings.HasPrefix(b.RelatedID, runtimeobs.T3ReviewPolicyReferencePrefix) {
+					v.HandoffID = b.RelatedID
+				}
 				v.Evidence = b.Evidence + " · " + b.NativeItemID + " · " + b.NativeRunID + " · " + b.ID
 			}
 			if Type(b.Phase).Valid() {

@@ -917,3 +917,52 @@ func TestT3ActivityPairUsesProviderTimeAndBothAcknowledgments(t *testing.T) {
 		}
 	}
 }
+
+func TestExecutionCoverageRequiresAcknowledgedWaitAndResume(t *testing.T) {
+	start := time.Date(2026, 12, 7, 1, 0, 0, 0, time.UTC)
+	wait := runtimeobs.OperationBoundary{ID: "wait-boundary", Key: "wait", Kind: "wait", Provider: "codex",
+		NativeID: "native", AttemptID: "attempt", ThreadID: "thread", Role: "worker", OperationID: "op",
+		TaskIDs: []string{"A-116"}, ObservedAt: start, Wait: &runtimeobs.BoundaryWait{Scope: "actor",
+			Reason: "Awaiting independent result", ExpectedEvent: "review", NextOwner: "reviewer",
+			LastEvidence: "handoff acknowledged", ResumeCondition: "Receive review result"}}
+	resume := wait
+	resume.ID, resume.Key, resume.Kind, resume.Wait = "resume-boundary", "resume", "resume", nil
+	resume.RelatedID, resume.ObservedAt = wait.ID, start.Add(time.Second)
+	acks := []runtimeobs.CollectionReceipt{
+		{ID: "wait-ack", Key: "boundary:" + wait.ID, Status: "ack", At: wait.ObservedAt, Boundary: &wait},
+		{ID: "resume-ack", Key: "boundary:" + resume.ID, Status: "ack", At: resume.ObservedAt, Boundary: &resume},
+	}
+	for _, tc := range []struct {
+		acked int
+		want  string
+	}{{0, "unknown"}, {1, "unknown"}, {2, "evidenced_wait"}} {
+		items := readExecutionCoverage("A-116", Workflow{}, []runtimeobs.OperationBoundary{wait, resume}, nil,
+			acks[:tc.acked], nil, resume.ObservedAt).Items
+		if len(items) == 0 || items[0].Category != tc.want || (items[0].DurationMillis != nil) != (tc.acked == 2) {
+			t.Fatalf("%d ACKs gave %+v, want %s", tc.acked, items, tc.want)
+		}
+	}
+}
+
+func TestHandoffCompletedSwitchIsNotControllerStop(t *testing.T) {
+	start := time.Date(2026, 12, 7, 1, 0, 0, 0, time.UTC)
+	controller := Event{TaskID: "A-116", AgentID: "controller", RuntimeAttemptID: "controller-run",
+		Role: RoleController, Type: Handoff, EventID: "handoff-start", Action: Start,
+		OccurredAt: start, TimingBasis: PhaseParticipation}
+	switched := controller
+	switched.EventID, switched.Type, switched.Action = "handoff-switch", Other, Switch
+	switched.PhaseEvent, switched.OccurredAt = "handoff_completed", start.Add(time.Second)
+	summary := Summarize("A-116", []Event{controller, switched})
+	if summary.OpenActivities != 1 || summary.ObservedWallMillis != 0 || len(summary.Participation) != 1 ||
+		!summary.Participation[0].EndedAt.Equal(switched.OccurredAt) {
+		t.Fatalf("handoff switch should leave Controller phase open: %+v", summary)
+	}
+	stop := switched
+	stop.EventID, stop.Action, stop.PhaseEvent = "controller-stop", Stop, "phase_completed"
+	stop.OccurredAt = start.Add(2 * time.Second)
+	summary = Summarize("A-116", []Event{controller, switched, stop})
+	if summary.OpenActivities != 0 || len(summary.Participation) != 2 ||
+		!summary.Participation[1].EndedAt.Equal(stop.OccurredAt) {
+		t.Fatalf("only the actual stop should end Controller participation: %+v", summary)
+	}
+}

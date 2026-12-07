@@ -65,3 +65,61 @@ func TestActivityWorkflowReadPendingSnapshotAndTerminalCache(t *testing.T) {
 		})
 	}
 }
+
+func TestActivityWorkflowSettlesMeasurementAtOfficialCompletion(t *testing.T) {
+	project := t.TempDir()
+	start := time.Date(2026, 12, 7, 1, 0, 0, 0, time.UTC)
+	completed := start.Add(10 * time.Second)
+	confirmed := completed.Add(time.Second)
+	const task = "A-116"
+	facts := []activity.LifecycleFact{
+		{EventID: "registration", TaskID: task, Kind: "registered", OccurredAt: start, RecordedAt: start},
+		{EventID: "completion", TaskID: task, Kind: "completed", OccurredAt: completed, RecordedAt: confirmed},
+	}
+	sourceStart, sourceEnd := start.Add(time.Second), start.Add(3*time.Second)
+	first := runtimeobs.OperationBoundary{
+		Key: "start", Kind: "start", OperationID: "t3-tool:late-ack", Provider: "codex", NativeID: "review-native",
+		AttemptID: "review-attempt", ThreadID: "thread", NativeRunID: "run", NativeAttemptID: "native-attempt",
+		NativeItemID: "regular-test", ActorPath: "/root/controller/reviewer", Role: "reviewer", TaskIDs: []string{task},
+		RelatedID: runtimeobs.T3ReviewPolicyReferencePrefix + "review-attempt", SourceAt: &sourceStart,
+		Source: runtimeobs.T3ActivitySource, MeasurementScope: "task", Evidence: "provider interval", Explanation: "Run tests",
+	}
+	last := first
+	last.Key, last.Kind, last.SourceAt = "end", "end", &sourceEnd
+	rows := []runtimeobs.OperationBoundary{first, last}
+	for i, row := range rows {
+		var err error
+		rows[i], err = runtimeobs.PrepareOperationBoundary(row, completed)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	recordACK := func(row runtimeobs.OperationBoundary, at time.Time) {
+		t.Helper()
+		if _, err := runtimeobs.RecordCollectionReceipt(project, runtimeobs.BoundaryCollectionReceipt(row, "ack", "", at)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recordACK(rows[0], completed)
+	read := func(cutoff time.Time) activity.Workflow {
+		return readActivityWorkflowFrom(project, task, nil, activity.Summary{}, facts, rows, nil, cutoff)
+	}
+	before := read(confirmed.Add(time.Second))
+	recordACK(rows[1], confirmed.Add(2*time.Second))
+	after := read(confirmed.Add(time.Minute))
+	if before.Axis.Open || after.Axis.Open || !after.Axis.End.Equal(completed) ||
+		before.Measurement.ObservedWallMillis != 0 || after.Measurement.ObservedWallMillis != 0 ||
+		after.Snapshot["measurement_confirmed_at"] != confirmed {
+		t.Fatalf("late ACK changed settled workflow: before=%+v after=%+v", before.Measurement, after.Measurement)
+	}
+	receipts, err := runtimeobs.ReadCollectionReceipts(project)
+	if err != nil || len(receipts) != 2 {
+		t.Fatalf("late original ACK must remain in the outbox: %v, len=%d", err, len(receipts))
+	}
+	reopen := confirmed.Add(3 * time.Second)
+	facts = append(facts, activity.LifecycleFact{EventID: "resume", TaskID: task, Kind: "resumed", OccurredAt: reopen, RecordedAt: reopen})
+	reopened := read(confirmed.Add(2 * time.Minute))
+	if !reopened.Axis.Open || reopened.Measurement.ObservedWallMillis != 2000 {
+		t.Fatalf("reopened workflow lost live observation: %+v, %+v", reopened.Axis, reopened.Measurement)
+	}
+}

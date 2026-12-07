@@ -20,6 +20,10 @@ const (
 	t3ActivityWriteLimit   = 12
 )
 
+// T3ReviewPolicyReferencePrefix identifies task-bound reviewer proof in a
+// T3 tool boundary's related_id.
+const T3ReviewPolicyReferencePrefix = "review-policy:"
+
 type t3ActivityItem struct {
 	ID               string `json:"native_id"`
 	Kind             string `json:"kind"`
@@ -215,6 +219,9 @@ func CollectT3Activity(ctx context.Context, project string, activatedAt, now tim
 			startReceipt := ack["boundary:"+boundaryID(start)]
 			endReceipt := ack["boundary:"+boundaryID(end)]
 			if startReceipt.Status == "ack" && endReceipt.Status == "ack" {
+				if !sameT3ActivityIntent(startReceipt, start) || !sameT3ActivityIntent(endReceipt, end) {
+					attributionIssues = append(attributionIssues, errors.New("conflicting native tool boundary receipt"))
+				}
 				continue
 			}
 			if start.SourceAt.Before(activatedAt) && !sameT3ActivityIntent(startReceipt, start) {
@@ -306,7 +313,7 @@ func resolveT3ActivityActor(a Attempt, task string, p *rolepolicy.Policy, assign
 		return owner.AgentPath == a.AgentPath && owner.NativeID == a.RuntimeAgentID
 	}
 	switch {
-	case p != nil && matches(p.Reviewer) && !matches(p.Implementation):
+	case p != nil && matches(p.Reviewer) && p.Implementation.NativeID != a.RuntimeAgentID && p.Implementation.AgentPath != a.AgentPath:
 		// Review owner position is authoritative. A worker-shaped path or
 		// native display title is also used by valid independent reviewers.
 		if p.Review != nil && p.Review.AttemptID != "" && p.Review.AttemptID != a.AttemptID {
@@ -343,6 +350,13 @@ func resolveT3ActivityActor(a Attempt, task string, p *rolepolicy.Policy, assign
 				}
 			}
 		}
+	}
+	// An independent reviewer can be directly task-bound without a worker
+	// assignment. The policy is checked as of both source edges by the caller.
+	// Keep that exact attempt as the attribution proof, separate from handoffs.
+	if actor.Role == "reviewer" && a.TaskID == task && a.BindingEvidence["assignment_id"] == "" {
+		actor.Claim = T3ReviewPolicyReferencePrefix + a.AttemptID
+		return actor, true
 	}
 	for _, h := range claims {
 		if !t3ClaimMatches(a, h) {

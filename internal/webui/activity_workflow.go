@@ -35,8 +35,10 @@ func activityReadPayload(project, task string, events []activity.Event, facts []
 	boundaries, boundaryErr := runtimeobs.ReadOperationBoundaries(project)
 	events = workflowActivityAt(events, now)
 	boundaries = workflowBoundariesAt(boundaries, now)
-	summary := activity.SummarizeWithOperationSources(task, events, boundaries)
-	return map[string]any{"task_id": task, "events": events, "summary": summary, "test_report": activity.SummarizeTests(summary.Segments), "review_report": activity.SummarizeReviews(events, summary.Segments), "lifecycle_coverage": activity.SummarizeLifecycle(task, facts, summary.Segments), "lifecycle_findings": findings, "workflow": readActivityWorkflowFrom(project, task, events, summary, facts, boundaries, boundaryErr, now)}
+	facts = workflowFactsAt(facts, now)
+	cutoff := activity.WorkflowCompletionCutoff(task, facts, now)
+	summary := activity.SummarizeWithOperationSources(task, workflowActivityAt(events, cutoff), workflowBoundariesAt(boundaries, cutoff))
+	return map[string]any{"task_id": task, "events": events, "summary": summary, "test_report": activity.SummarizeTests(summary.Segments), "review_report": activity.SummarizeReviews(events, summary.Segments), "lifecycle_coverage": activity.SummarizeLifecycle(task, workflowFactsAt(facts, cutoff), summary.Segments), "lifecycle_findings": findings, "workflow": readActivityWorkflowFrom(project, task, events, summary, facts, boundaries, boundaryErr, now)}
 }
 
 func workflowActivityAt(events []activity.Event, now time.Time) []activity.Event {
@@ -47,6 +49,16 @@ func workflowActivityAt(events []activity.Event, now time.Time) []activity.Event
 		}
 	}
 	return out
+}
+
+func workflowFactsAt(facts []activity.LifecycleFact, cutoff time.Time) []activity.LifecycleFact {
+	eligible := make([]activity.LifecycleFact, 0, len(facts))
+	for _, fact := range facts {
+		if !fact.OccurredAt.After(cutoff) && !fact.RecordedAt.After(cutoff) {
+			eligible = append(eligible, fact)
+		}
+	}
+	return eligible
 }
 
 func workflowBoundariesAt(boundaries []runtimeobs.OperationBoundary, now time.Time) []runtimeobs.OperationBoundary {
@@ -410,7 +422,12 @@ func readWorkflowNativeProjectProof(project, task, operationalNative string, obs
 	if len(ids) > 64 {
 		return out
 	}
+	ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 750*time.Millisecond)
+	defer cancel()
 	for _, a := range observations {
+		if ctx.Err() != nil {
+			break
+		}
 		r := a.NativeReceipt
 		if !ids[a.AttemptID] || a.TaskID != "" || a.AgentPath != "/root/controller" || a.BindingState != runtimeobs.BindingBound || a.RuntimeAgentID != operationalNative || a.SessionID != operationalNative || r == nil || r.CanonicalProject != "" || r.ThreadID == "" || r.RunID == "" || r.NativeAttemptID == "" {
 			continue
@@ -419,9 +436,9 @@ func readWorkflowNativeProjectProof(project, task, operationalNative string, obs
 		var proof runtimeobs.T3Receipt
 		var err error
 		if a.Terminal {
-			proof, err = runtimeobs.ReadT3HistoricalExecution(sel, now)
+			proof, err = runtimeobs.ReadT3WorkflowTerminal(ctx, sel, now)
 		} else {
-			proof, err = runtimeobs.ReadT3Execution(sel, now)
+			proof, err = runtimeobs.ReadT3WorkflowExecution(ctx, sel, now)
 		}
 		if err == nil {
 			out[a.AttemptID] = proof
@@ -497,22 +514,31 @@ func readActivityWorkflow(project, task string, events []activity.Event, _ activ
 }
 
 func readActivityWorkflowFrom(project, task string, events []activity.Event, summary activity.Summary, facts []activity.LifecycleFact, boundaries []runtimeobs.OperationBoundary, boundaryErr error, now time.Time) activity.Workflow {
-	cached := loadWorkflowHandoffs(project, now)
+	facts = workflowFactsAt(facts, now)
+	cutoff := activity.WorkflowCompletionCutoff(task, facts, now)
+	if cutoff.Before(now) {
+		events = workflowActivityAt(events, cutoff)
+		boundaries = workflowBoundariesAt(boundaries, cutoff)
+		facts = workflowFactsAt(facts, cutoff)
+		summary = activity.SummarizeWithOperationSources(task, events, boundaries)
+	}
+
+	cached := loadWorkflowHandoffs(project, cutoff)
 	control, _ := backlog.ReadLifecycleProjection(project, "", task)
-	control = workflowControlAt(control, now)
+	control = workflowControlAt(control, cutoff)
 	// Read the exact task's persisted policy. No role/name inference and no
 	// permission or current Activity association is changed by this display input.
 	operationalNative, taskMarkdown := "", ""
 	if rows, valid := operationCanonicalRows(project); valid && len(rows[task]) == 1 {
 		taskMarkdown = rows[task][0].RawMarkdown
 		ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 250*time.Millisecond)
-		p, e := rolepolicy.ReadWorkflowRolePolicy(ctx, project, task, taskMarkdown, now)
+		p, e := rolepolicy.ReadWorkflowRolePolicy(ctx, project, task, taskMarkdown, cutoff)
 		cancel()
 		if e == nil && p != nil && p.Operational.Role == "controller" && p.Operational.AgentPath == "/root/controller" {
 			operationalNative = p.Operational.NativeID
 		}
 	}
-	observations, observationErr := activity.ReadWorkflowExecutions(project, task, now)
+	observations, observationErr := activity.ReadWorkflowExecutions(project, task, cutoff)
 	// Compare persisted evidence, not elapsed/waiting durations recomputed at
 	// read time. Terminal updates/resumes must still invalidate the cache even
 	// while Control Tower is pending. Keep the actual response input intact.
@@ -533,7 +559,7 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	}
 	snapshot, _ := control["snapshot"].(map[string]any)
 	revision := fmt.Sprintf("%d:%s|%d:%s|%s|%v|%v|%v", len(events), lastEvent, len(facts), lastFact, cached.checkedAt.Format(time.RFC3339Nano), snapshot["version"], snapshot["trust"], snapshot["source_revision"]) + "|" + string(observationRevision) + fmt.Sprint(observationErr) + fmt.Sprintf("|participation:%d|%s", len(summary.Participation), operationalNative)
-	receipts, receiptErr := runtimeobs.ReadCollectionReceiptsAsOf(project, now)
+	receipts, receiptErr := runtimeobs.ReadCollectionReceiptsAsOf(project, cutoff)
 	// Crossing an ACK cutoff or reading a newly persisted receipt must
 	// invalidate response reuse even when the operation rows are unchanged.
 	sourceIDs := make([]string, 0, len(boundaries)+len(receipts))
@@ -545,7 +571,7 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 	}
 	revision += "|" + workflowReviewHash([]byte(strings.Join(sourceIDs, "\x00"))) + fmt.Sprint(boundaryErr, receiptErr)
 
-	input := activity.WorkflowInput{ExecutionObservations: observations, TaskID: task, Events: events, Summary: summary, Facts: facts, Handoffs: cached.ledger.Handoffs, Assignments: workflowAssignmentsAt(cached.assignments, now), Control: control, Now: now}
+	input := activity.WorkflowInput{ExecutionObservations: observations, TaskID: task, Events: events, Summary: summary, Facts: facts, Handoffs: cached.ledger.Handoffs, Assignments: workflowAssignmentsAt(cached.assignments, cutoff), Control: control, Now: now}
 	input.HandoffRecords = cached.records
 	input.OperationalControllerNative = operationalNative
 	workflowResponseCache.Lock()
@@ -561,8 +587,8 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 			hostProject = scope.Canonical
 		}
 	}
-	nativeProjects := readWorkflowNativeProjectProof(hostProject, task, operationalNative, observations, cached, now)
-	input.ExecutionObservations = readWorkflowExecutionProof(hostProject, task, observations, cached, now)
+	nativeProjects := readWorkflowNativeProjectProof(hostProject, task, operationalNative, observations, cached, cutoff)
+	input.ExecutionObservations = readWorkflowExecutionProof(hostProject, task, observations, cached, cutoff)
 	input.SourceProject = hostProject
 	input.NativeProjectReceipts = nativeProjects
 	out := activity.SummarizeWorkflow(input)
@@ -576,6 +602,9 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 		}
 		out.ReviewProgress, reviewChecks = workflowReviewProgressFrom(project, task, taskMarkdown, events, input.ExecutionObservations, out.Rows, now, priorProgress, priorChecks, true)
 		out.Reporting.IndependentReviewsObserved = out.ReviewProgress.CompletedCount
+	}
+	if cutoff.Before(now) {
+		out.Snapshot["measurement_confirmed_at"] = cutoff
 	}
 	out.Snapshot["execution_evidence_source"] = "runtime_ledger_read_only"
 	if observationErr != nil {

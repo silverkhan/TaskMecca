@@ -79,18 +79,16 @@ func TestActivityWorkflowHTTPShowsAcknowledgedT3ToolDuration(t *testing.T) {
 	registerWebFixture(t, project)
 	now := time.Now().UTC()
 	start, end := now.Add(-5*time.Second), now.Add(-3*time.Second)
-	for _, f := range []struct {
-		kind string
-		at   time.Time
-	}{{"registered", start}, {"completed", end}} {
-		_, err := backlog.RecordLifecycleTransition(project, backlog.LifecycleTransition{
-			EventID: f.kind, TaskID: "B-1", Kind: f.kind, Actor: "/root/controller/snorlax",
-			EvidenceSource: "worker_report", OccurredAt: f.at.Format(time.RFC3339Nano),
-		}, now.Add(-time.Second))
-		if err != nil {
+	record := func(kind string, occurred, recorded time.Time) {
+		t.Helper()
+		if _, err := backlog.RecordLifecycleTransition(project, backlog.LifecycleTransition{
+			EventID: kind, TaskID: "B-1", Kind: kind, Actor: "/root/controller/snorlax",
+			EvidenceSource: "worker_report", OccurredAt: occurred.Format(time.RFC3339Nano),
+		}, recorded); err != nil {
 			t.Fatal(err)
 		}
 	}
+	record("registered", start, now.Add(-time.Second))
 	handler, err := Handler(project, "", "test")
 	if err != nil {
 		t.Fatal(err)
@@ -123,6 +121,11 @@ func TestActivityWorkflowHTTPShowsAcknowledgedT3ToolDuration(t *testing.T) {
 	if _, _, err := runtimeobs.AppendOperationBoundary(project, last, now); err != nil {
 		t.Fatal(err)
 	}
+	record("completed", end, time.Now().UTC())
+	// The first HTTP request populated the project lifecycle cache.
+	activityLifeCache.Lock()
+	delete(activityLifeCache.projects, project)
+	activityLifeCache.Unlock()
 	w := read()
 	if w.Measurement.ObservedWallMillis != 2000 || w.Measurement.UnmeasuredMillis == nil || *w.Measurement.UnmeasuredMillis != 0 {
 		t.Fatalf("exact task axis should be fully measured: %+v", w.Measurement)
@@ -188,17 +191,16 @@ func TestActivityWorkflowHTTPCollectsOrdinaryProjectlessT3Receipts(t *testing.T)
 	at := func(seconds int) time.Time { return base.Add(time.Duration(seconds) * time.Second) }
 	stamp := func(seconds int) string { return quote(at(seconds).Format(time.RFC3339Nano)) }
 	const task = "B-1"
-	for _, f := range []struct {
-		kind string
-		at   time.Time
-	}{{"registered", at(3)}, {"completed", at(5)}} {
+	record := func(kind string, occurred, recorded time.Time) {
+		t.Helper()
 		if _, err := backlog.RecordLifecycleTransition(project, backlog.LifecycleTransition{
-			EventID: f.kind, TaskID: task, Kind: f.kind, Actor: "/root/controller/pairi",
-			EvidenceSource: "worker_report", OccurredAt: f.at.Format(time.RFC3339Nano),
-		}, at(6)); err != nil {
+			EventID: kind, TaskID: task, Kind: kind, Actor: "/root/controller/pairi",
+			EvidenceSource: "worker_report", OccurredAt: occurred.Format(time.RFC3339Nano),
+		}, recorded); err != nil {
 			t.Fatal(err)
 		}
 	}
+	record("registered", at(3), at(6))
 	backlogDir := filepath.Join(project, "_task_mecca", "data", "backlog")
 	if err := os.MkdirAll(backlogDir, 0700); err != nil {
 		t.Fatal(err)
@@ -261,6 +263,7 @@ func TestActivityWorkflowHTTPCollectsOrdinaryProjectlessT3Receipts(t *testing.T)
 	if failures := collectT3ProjectActivity(stdcontext.Background(), project, at(2), time.Now().UTC(), runtimeobs.CollectT3Activity); len(failures) != 0 {
 		t.Fatalf("default monitor source failures: %v", failures)
 	}
+	record("completed", at(5), time.Now().UTC())
 	receipts, err := runtimeobs.ReadCollectionReceipts(project)
 	if err != nil {
 		t.Fatal(err)

@@ -294,8 +294,14 @@ func RecordCollectionReceipt(project string, r CollectionReceipt) (CollectionRec
 	if err := collectionPathSafe(project); err != nil {
 		return r, err
 	}
-	if _, err := ReadCollectionReceipts(project); err != nil {
+	rows, err := ReadCollectionReceipts(project)
+	if err != nil {
 		return r, err
+	}
+	for _, prior := range rows {
+		if prior.ID == r.ID {
+			return prior, nil
+		}
 	}
 	f, err := os.OpenFile(CollectionOutboxPath(project), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
