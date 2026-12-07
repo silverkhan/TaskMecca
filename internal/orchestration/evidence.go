@@ -82,23 +82,56 @@ type EvidenceManifest struct {
 	Files   []EvidenceFile `json:"files"`
 }
 
-// OpenSanitizedEvidence resolves a clean relative path by holding a directory
-// handle at each step. The opened object itself must be a regular file.
-func OpenSanitizedEvidence(root, name string) (*os.File, error) {
-	if !filepath.IsLocal(name) || filepath.ToSlash(filepath.Clean(name)) != name || name == "." ||
-		strings.ContainsAny(name, "\\:") {
-		return nil, errors.New("expected a clean relative evidence path")
-	}
-	absoluteRoot, err := filepath.Abs(root)
+// EvidenceRoot holds one directory identity across all reads in an operation.
+type EvidenceRoot struct {
+	dir *os.File
+}
+
+func OpenEvidenceRoot(root string) (*EvidenceRoot, error) {
+	absolute, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
 	}
-	return openEvidencePath(absoluteRoot, name)
+	dir, err := openEvidenceDirectory(absolute)
+	if err != nil {
+		return nil, err
+	}
+	return &EvidenceRoot{dir: dir}, nil
 }
 
-// BuildEvidenceManifest computes the raw hashes and validates each declaration
-// that supplies a hash. Callers select the complete scope of each proof.
+func (root *EvidenceRoot) Close() error {
+	return root.dir.Close()
+}
+
+// Open reads a regular file relative to the pinned root without following links.
+func (root *EvidenceRoot) Open(name string) (*os.File, error) {
+	if !filepath.IsLocal(name) || filepath.ToSlash(filepath.Clean(name)) != name || name == "." ||
+		strings.ContainsAny(name, "\\:") {
+		return nil, errors.New("expected clean relative evidence path")
+	}
+	return openEvidenceInDirectory(root.dir, name)
+}
+
+func OpenSanitizedEvidence(root, name string) (*os.File, error) {
+	dir, err := OpenEvidenceRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return dir.Open(name)
+}
+
 func BuildEvidenceManifest(root, scope string, files []EvidenceFile) (EvidenceManifest, error) {
+	dir, err := OpenEvidenceRoot(root)
+	if err != nil {
+		return EvidenceManifest{}, err
+	}
+	defer dir.Close()
+	return dir.BuildManifest(scope, files)
+}
+
+// BuildManifest computes original hashes from a single pinned evidence root.
+func (root *EvidenceRoot) BuildManifest(scope string, files []EvidenceFile) (EvidenceManifest, error) {
 	if strings.TrimSpace(scope) == "" || len(files) == 0 {
 		return EvidenceManifest{}, errors.New("evidence scope and file declarations required")
 	}
@@ -116,7 +149,7 @@ func BuildEvidenceManifest(root, scope string, files []EvidenceFile) (EvidenceMa
 		if declaration.SHA256 != "" && !validEvidenceHash(declaration.SHA256) {
 			return EvidenceManifest{}, fmt.Errorf("invalid declared evidence SHA-256 for %q", declaration.Path)
 		}
-		file, err := OpenSanitizedEvidence(root, declaration.Path)
+		file, err := root.Open(declaration.Path)
 		if err != nil {
 			return EvidenceManifest{}, err
 		}

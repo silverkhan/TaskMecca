@@ -16,6 +16,16 @@ var ErrUnverifiedActor = errors.New("activity actor identity is not verified")
 // authentication: CLI flags alone cannot prove which OS process invoked it.
 // A write API must also enforce a trusted caller boundary before publishing.
 func ValidateAttribution(e Event, attempts []runtimeobs.Attempt, assignments []runtimeobs.Assignment) error {
+	return validateAttribution(e, attempts, assignments, nil)
+}
+
+// ValidateReviewerAttribution permits a Worker-shaped path only when the
+// current policy designates that exact bound actor as the Reviewer.
+func ValidateReviewerAttribution(e Event, attempts []runtimeobs.Attempt, assignments []runtimeobs.Assignment, policy *rolepolicy.Policy) error {
+	return validateAttribution(e, attempts, assignments, policy)
+}
+
+func validateAttribution(e Event, attempts []runtimeobs.Attempt, assignments []runtimeobs.Assignment, reviewerPolicy *rolepolicy.Policy) error {
     deny:=func(reason string)error{return fmt.Errorf("%w: %s",ErrUnverifiedActor,reason)}
     if strings.TrimSpace(e.AssignmentID)==""{return deny("missing assignment")}
     matches:=0
@@ -48,7 +58,7 @@ func ValidateAttribution(e Event, attempts []runtimeobs.Attempt, assignments []r
     case found.AgentPath=="/root/registrar":expectedRole=string(RoleRegistrar)
     case found.AgentPath=="/root/controller":expectedRole=string(RoleController)
     case strings.HasPrefix(found.AgentPath,"/root/controller/sub-"):expectedRole=string(RoleSubController)
-    case rolepolicy.ReviewerPath(found.AgentPath):expectedRole=string(RoleReviewer)
+    case rolepolicy.ReviewerPath(found.AgentPath), rolepolicy.MatchesReviewerOwner(reviewerPolicy, found.AgentPath, found.RuntimeAgentID):expectedRole=string(RoleReviewer)
     case strings.HasPrefix(found.AgentPath,"/root/controller/"):expectedRole=string(RoleWorker)
     }
     if expectedRole==""||string(e.Role)!=expectedRole{return deny("role does not match bound agent path")}

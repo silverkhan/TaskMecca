@@ -42,10 +42,15 @@ func runOrchestrationEvidenceCLI(args []string, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	dir, err := orchestration.OpenEvidenceRoot(*root)
+	if err != nil {
+		return fail(err)
+	}
+	defer dir.Close()
 	var result any
 	switch action {
 	case "page":
-		input, err := orchestration.OpenSanitizedEvidence(*root, *file)
+		input, err := dir.Open(*file)
 		if err != nil {
 			return fail(err)
 		}
@@ -59,20 +64,20 @@ func runOrchestrationEvidenceCLI(args []string, out, stderr io.Writer) int {
 		}
 		result = page
 	case "manifest":
-		declared, err := readEvidenceManifest(*root, *declaration)
+		declared, err := readEvidenceManifest(dir, *declaration)
 		if err != nil {
 			return fail(err)
 		}
-		result, err = orchestration.BuildEvidenceManifest(*root, declared.Scope, declared.Files)
+		result, err = dir.BuildManifest(declared.Scope, declared.Files)
 		if err != nil {
 			return fail(err)
 		}
 	case "compare":
-		retained, err := readEvidenceManifest(*root, *first)
+		retained, err := readEvidenceManifest(dir, *first)
 		if err != nil {
 			return fail(err)
 		}
-		final, err := readEvidenceManifest(*root, *current)
+		final, err := readEvidenceManifest(dir, *current)
 		if err != nil {
 			return fail(err)
 		}
@@ -80,7 +85,7 @@ func runOrchestrationEvidenceCLI(args []string, out, stderr io.Writer) int {
 		if err != nil {
 			return fail(err)
 		}
-		if _, err := orchestration.BuildEvidenceManifest(*root, final.Scope, final.Files); err != nil {
+		if _, err := dir.BuildManifest(final.Scope, final.Files); err != nil {
 			return fail(err)
 		}
 		result = comparison
@@ -94,9 +99,9 @@ func runOrchestrationEvidenceCLI(args []string, out, stderr io.Writer) int {
 	return 0
 }
 
-func readEvidenceManifest(root, path string) (orchestration.EvidenceManifest, error) {
+func readEvidenceManifest(root *orchestration.EvidenceRoot, path string) (orchestration.EvidenceManifest, error) {
 	var result orchestration.EvidenceManifest
-	file, err := orchestration.OpenSanitizedEvidence(root, path)
+	file, err := root.Open(path)
 	if err != nil {
 		return result, err
 	}

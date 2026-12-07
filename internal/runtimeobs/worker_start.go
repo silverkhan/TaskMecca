@@ -37,16 +37,20 @@ func ObserveT3WorkerStart(in WorkerStart, now time.Time) (WorkerStartResult, err
 }
 
 func observeWorkerStart(in WorkerStart, now time.Time, observe func(string, T3Selector, time.Time) (Attempt, T3Receipt, error)) (WorkerStartResult, error) {
-	return observeRoleStart(in, now, observe, false)
+	role := "worker"
+	if rolepolicy.ReviewerPath(in.WorkerPath) {
+		role = "reviewer"
+	}
+	return observeRoleStart(in, now, observe, role)
 }
 
 // Controller collection is operational binding only. Worker implementation
 // authorization remains in its original path below.
-func observeRoleStart(in WorkerStart, now time.Time, observe func(string, T3Selector, time.Time) (Attempt, T3Receipt, error), controller bool) (WorkerStartResult, error) {
+func observeRoleStart(in WorkerStart, now time.Time, observe func(string, T3Selector, time.Time) (Attempt, T3Receipt, error), role string) (WorkerStartResult, error) {
 	out := WorkerStartResult{Status: "collection_gap", Stage: "identity", Context: in, ReceivedAt: now.UTC().Format(time.RFC3339Nano)}
 	fail := func(err error) (WorkerStartResult, error) { out.Diagnostic = err.Error(); return out, err }
 	validPath := strings.HasPrefix(in.WorkerPath, "/root/controller/") && !strings.HasPrefix(in.WorkerPath, "/root/controller/sub-")
-	if controller {
+	if role == "controller" {
 		validPath = in.WorkerPath == "/root/controller"
 	}
 	if in.CanonicalProject == "" || in.SourceWorktree == "" || in.TaskID == "" || in.AssignmentID == "" || !validPath || in.Selector.ThreadID == "" || in.Selector.SessionID == "" || in.Selector.RuntimeAgentID != in.Selector.SessionID || in.Selector.ThreadID == in.Selector.SessionID {
@@ -93,7 +97,7 @@ func observeRoleStart(in WorkerStart, now time.Time, observe func(string, T3Sele
 		return fail(fmt.Errorf("observed native/T3 execution does not match current START"))
 	}
 	out.Stage = "binding"
-	if !controller {
+	if role != "controller" {
 		raw, policyErr := rolepolicy.TaskMarkdown(project, in.TaskID)
 		if policyErr != nil && !errors.Is(policyErr, os.ErrNotExist) {
 			return fail(policyErr)
@@ -109,7 +113,7 @@ func observeRoleStart(in WorkerStart, now time.Time, observe func(string, T3Sele
 		identity.TaskID = in.TaskID
 		identity.AgentPath = in.WorkerPath
 		view := rolepolicy.Evaluate(policy, identity, source, approved)
-		if rolepolicy.ReviewerPath(in.WorkerPath) {
+		if role == "reviewer" {
 			if policy == nil {
 				return fail(errors.New("structured_reviewer_policy_required"))
 			}

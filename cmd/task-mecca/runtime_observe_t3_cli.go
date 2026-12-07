@@ -252,7 +252,7 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 		if formalMode && *role == "registrar" {
 			reportRole, reportAssignment = activity.RoleRegistrar, ""
 		}
-		if rolepolicy.ReviewerPath(result.Attempt.AgentPath) {
+		if (formalMode && *role == "reviewer") || rolepolicy.ReviewerPath(result.Attempt.AgentPath) {
 			reportRole = activity.RoleReviewer
 		}
 		if reportRole == activity.RoleWorker || reportRole == activity.RoleReviewer {

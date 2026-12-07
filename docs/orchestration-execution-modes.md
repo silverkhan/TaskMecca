@@ -255,7 +255,8 @@ Each file contains a relative `path`, a `kind`, and an optional pinned
 receipt. Capture the first manifest when the proof is produced so the result
 hash and its inputs are retained together. Generate the final manifest from
 the candidate and compare hashes. Comparison rechecks the current files
-against their declared hashes.
+against their declared hashes. Each manifest or comparison uses one pinned
+evidence root for its declarations and all selected files.
 
 The first formal independent review checks authority, role, exact source,
 provenance, freshness, and full required coverage. The manifest is supporting

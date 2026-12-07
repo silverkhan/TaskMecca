@@ -83,3 +83,55 @@ func TestEvidenceOpenRejectsDirectorySubstitutionAndFIFO(t *testing.T) {
 		t.Fatal("opened nonregular evidence")
 	}
 }
+
+func TestEvidenceManifestKeepsOneRootAcrossDeclarationAndFiles(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "selected")
+	write := func(dir, content string) {
+		t.Helper()
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"declarations.json", "input.txt", "result.txt"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	write(root, "original")
+	pinned, err := OpenEvidenceRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
+	declaration, err := pinned.Open("declarations.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := io.ReadAll(declaration)
+	declaration.Close()
+	if err != nil || string(content) != "original" {
+		t.Fatalf("declaration=%q err=%v", content, err)
+	}
+	if err := os.Rename(root, filepath.Join(base, "previous")); err != nil {
+		t.Fatal(err)
+	}
+	write(root, "replacement")
+	files := []EvidenceFile{{Kind: "input", Path: "input.txt"}, {Kind: "result", Path: "result.txt"}}
+	manifest, err := pinned.BuildManifest("same operation", files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := BuildEvidenceManifest(root, "same operation", files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, file := range manifest.Files {
+		if file.SHA256 != manifest.Files[0].SHA256 || file.SHA256 == fresh.Files[i].SHA256 {
+			t.Fatalf("wrong root for %s", file.Path)
+		}
+	}
+}

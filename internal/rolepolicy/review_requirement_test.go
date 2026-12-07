@@ -51,3 +51,27 @@ func TestA90RiskDecisionAndOmission(t *testing.T) {
 		t.Fatal("free prose accepted as risk enum")
 	}
 }
+
+func TestA117DesignatedReviewerRetainsExactIdentityAndIndependence(t *testing.T) {
+	implementation := Identity{TaskID: "A-117", AgentPath: "/root/controller/implementer", NativeID: "implementation", RuntimeAgentID: "implementation", Provider: "codex", Bound: true, Observed: true}
+	for _, reviewPath := range []string{"/root/controller/reviewer/naong", "/root/controller/naong"} {
+		reviewer := Identity{TaskID: implementation.TaskID, AgentPath: reviewPath, NativeID: "review", RuntimeAgentID: "review", Provider: "codex", Bound: true, Observed: true}
+		policy := &Policy{
+			Implementation: Owner{AgentPath: implementation.AgentPath, NativeID: implementation.NativeID, Role: "worker"},
+			Reviewer:       Owner{AgentPath: reviewer.AgentPath, NativeID: reviewer.NativeID, Role: Role(reviewPath)},
+			Workspace:      "/product",
+			Scope:          []string{"main.go"},
+		}
+		source := Source{Files: map[string]string{"main.go": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+		if view := EvaluateReviewer(policy, reviewer, policy.Workspace, source, []Identity{implementation}); !view.Allowed || view.Implementation != "reviewer_readonly" {
+			t.Fatalf("valid reviewer %s: %+v", reviewPath, view)
+		}
+		if view := EvaluateReviewer(policy, reviewer, policy.Workspace, source, []Identity{implementation, reviewer}); view.Allowed {
+			t.Fatalf("Reviewer with implementation history admitted: %s", reviewPath)
+		}
+		reviewer.NativeID = "other"
+		if view := EvaluateReviewer(policy, reviewer, policy.Workspace, source, []Identity{implementation}); view.Allowed {
+			t.Fatalf("wrong native identity admitted: %s", reviewPath)
+		}
+	}
+}

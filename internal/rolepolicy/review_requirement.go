@@ -159,6 +159,17 @@ func ReviewerPath(path string) bool {
 
 // ValidateImplementationHistory consumes verified runtime/Activity identities,
 // not names or a caller's claim of independence. A changed turn is immaterial.
+func MatchesReviewerOwner(p *Policy, path, native string) bool {
+	if p == nil || native == "" || p.Reviewer.AgentPath != path || p.Reviewer.NativeID != native {
+		return false
+	}
+	if p.Implementation.NativeID == "" || p.Implementation.NativeID == native || p.Implementation.AgentPath == path {
+		return false
+	}
+	role := Role(path)
+	return (role == "reviewer" || role == "worker") && p.Reviewer.Role == role
+}
+
 func ValidateImplementationHistory(task string, reviewer Identity, history []Identity) error {
 	if reviewer.TaskID != task {
 		return errors.New("reviewer_task_mismatch")
@@ -176,8 +187,7 @@ func ValidateImplementationHistory(task string, reviewer Identity, history []Ide
 func EvaluateReviewer(p *Policy, reviewer Identity, workspace string, source Source, history []Identity) View {
 	v := View{Policy: p, Implementation: "reviewer_readonly", Review: "unknown", Reason: "reviewer_identity_or_source_unverified"}
 	if p == nil || !reviewer.Bound || !reviewer.Observed || reviewer.NativeID == "" || reviewer.Provider == "" || reviewer.TaskID == "" ||
-		p.Reviewer.Role != "reviewer" || !ReviewerPath(reviewer.AgentPath) || p.Reviewer.AgentPath != reviewer.AgentPath || p.Reviewer.NativeID != reviewer.NativeID ||
-		p.Implementation.NativeID == "" || p.Implementation.NativeID == reviewer.NativeID || p.Workspace != workspace || !validScope(p.Scope) {
+		!MatchesReviewerOwner(p, reviewer.AgentPath, reviewer.NativeID) || p.Workspace != workspace || !validScope(p.Scope) {
 		return v
 	}
 	if p.ReviewRequirement != nil {

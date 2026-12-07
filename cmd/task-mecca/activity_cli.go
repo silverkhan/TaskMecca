@@ -454,9 +454,6 @@ func runActivityCLI(args []string, out, errOut io.Writer) int {
 			if err != nil {
 				return fmt.Errorf("assignment evidence unavailable: %w", err)
 			}
-			if err := activity.ValidateAttribution(e, reviewRuntime.Attempts, assignments); err != nil {
-				return err
-			}
 			decision, err := projectContractDecision(root, e.TaskID)
 			if err != nil {
 				return err
@@ -465,6 +462,9 @@ func runActivityCLI(args []string, out, errOut io.Writer) int {
 				return fmt.Errorf("Reviewer Activity requires current execution authorization and structured review policy")
 			}
 			p := decision.RolePolicy
+			if err := activity.ValidateReviewerAttribution(e, reviewRuntime.Attempts, assignments, p); err != nil {
+				return err
+			}
 			assessment, err := handoff.AssessReviewerPolicy(root, e.TaskID, e.RuntimeAttemptID, p.Workspace, time.Now().UTC())
 			if err != nil {
 				return fmt.Errorf("Reviewer Activity readonly gate: %w", err)
@@ -494,7 +494,7 @@ func runActivityCLI(args []string, out, errOut io.Writer) int {
 			if err != nil {
 				return err
 			}
-			return activity.ValidateAttribution(e, currentRuntime.Attempts, currentAssignments)
+			return activity.ValidateReviewerAttribution(e, currentRuntime.Attempts, currentAssignments, fresh.RolePolicy)
 		case activity.RoleWorker:
 			assignments, err := runtimeobs.ListAssignments(root)
 			if err != nil {

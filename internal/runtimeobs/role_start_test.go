@@ -203,3 +203,88 @@ func TestA81FormalWorkerRetainsImplementationPolicyWorkspaceGate(t *testing.T) {
 		t.Fatalf("policy retry %+v %v", retry, e)
 	}
 }
+
+func TestA117WorkerShapedReviewerReachesExactHostScope(t *testing.T) {
+	in, _, _, now := roleFixture(t, "worker")
+	in.Role = "reviewer"
+	hostDenied := errors.New("host scope rejected")
+	called := false
+	result, err := observeRoleCollection(in, now, func(got RoleStart) error {
+		called = true
+		if got.Role != "reviewer" || got.AgentPath != in.AgentPath {
+			t.Fatalf("Reviewer identity changed: %+v", got)
+		}
+		return hostDenied
+	}, func(string, T3Selector, time.Time) (Attempt, T3Receipt, error) {
+		t.Fatal("observed a Reviewer after exact host scope was denied")
+		return Attempt{}, T3Receipt{}, nil
+	})
+	if !called || result.Stage != "scope" || err == nil || err.Error() != hostDenied.Error() {
+		t.Fatalf("result=%+v err=%v called=%t", result, err, called)
+	}
+}
+
+func TestA117FormalReviewerUsesPolicyBeforeBinding(t *testing.T) {
+	for _, path := range []string{"/root/controller/naong", "/root/controller/reviewer/naong"} {
+		t.Run(path, func(t *testing.T) {
+			in, store, _, now := roleFixture(t, "worker")
+			in.Role = "reviewer"
+			in.AgentPath = path
+			in.AssignmentID = "review-assignment"
+			project := in.CanonicalProject
+			if _, err := RecordAssignment(project, in.AssignmentID, in.TaskID, path, now); err != nil {
+				t.Fatal(err)
+			}
+			const implementer = "implementation-native"
+			implPath := "/root/controller/pairi"
+			if err := AppendExecutionEvent(project, ExecutionEvent{
+				EventKind: "state", AttemptID: "implementation", Provider: "codex",
+				SessionID: implementer, RuntimeAgentID: implementer, State: StateCompleted, Terminal: true,
+				ObservedAt: now.Add(-time.Minute).Format(time.RFC3339Nano), EvidenceSource: EvidenceHook, ObservationQuality: QualityObserved,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := BindAttempt(project, "implementation", in.TaskID, implPath, "explicit", "", nil, now); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(project, "product.go"), []byte("package fixture\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			policy := rolepolicy.Policy{
+				SchemaVersion: 1, Method: "worker", Workspace: project, Scope: []string{"product.go"},
+				Operational:    rolepolicy.Owner{Role: "controller", AgentPath: "/root/controller"},
+				Implementation: rolepolicy.Owner{Role: "worker", AgentPath: implPath, NativeID: implementer},
+				Reviewer:       rolepolicy.Owner{Role: rolepolicy.Role(path), AgentPath: path, NativeID: "wrong-native"},
+			}
+			dir := filepath.Join(project, "_task_mecca", "data", "backlog")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			writePolicy := func() {
+				t.Helper()
+				raw, err := json.Marshal(policy)
+				if err != nil {
+					t.Fatal(err)
+				}
+				md := "# A-81 Fixture\n\n## 요건 정의서\n" + rolepolicy.Fence + string(raw) + "\n```\n\n## 실행 정보\n"
+				if err := os.WriteFile(filepath.Join(dir, "000081.A-81.fixture.todo.md"), []byte(md), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			observe := func(p string, s T3Selector, n time.Time) (Attempt, T3Receipt, error) {
+				return observeT3Execution(p, s, n, store.read)
+			}
+			writePolicy()
+			rejected, err := observeRoleCollection(in, now, store.verifyRoleScope, observe)
+			if err == nil || rejected.Stage != "binding" || rejected.Attempt.BindingState == BindingBound {
+				t.Fatalf("wrong reviewer passed: %+v err=%v", rejected, err)
+			}
+			policy.Reviewer.NativeID = in.Selector.SessionID
+			writePolicy()
+			bound, err := observeRoleCollection(in, now.Add(time.Second), store.verifyRoleScope, observe)
+			if err != nil || bound.Status != "bound" || bound.Attempt.TaskID != in.TaskID || bound.Attempt.BindingEvidence["assignment_id"] != in.AssignmentID {
+				t.Fatalf("exact reviewer not admitted: %+v err=%v", bound, err)
+			}
+		})
+	}
+}

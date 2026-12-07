@@ -685,9 +685,11 @@ func observeRoleCollection(in RoleStart, now time.Time, scope func(RoleStart) er
 	fail := func(stage, reason string) (WorkerStartResult, error) {
 		return WorkerStartResult{Status: "collection_gap", Stage: stage, Context: legacy, ReceivedAt: now.UTC().Format(time.RFC3339Nano), Diagnostic: reason}, errors.New(reason)
 	}
-	validRolePath := rolepolicy.Role(in.AgentPath) == in.Role || (in.Role == "registrar" && in.AgentPath == "/root/registrar")
+	validRolePath := rolepolicy.Role(in.AgentPath) == in.Role ||
+		(in.Role == "registrar" && in.AgentPath == "/root/registrar") ||
+		(in.Role == "reviewer" && rolepolicy.WorkerPath(in.AgentPath))
 	if (in.Role != "controller" && in.Role != "worker" && in.Role != "reviewer" && in.Role != "registrar") || !validRolePath {
-		return fail("role", "role_path_mismatch: controller requires /root/controller; registrar requires /root/registrar; worker requires a direct Worker child path")
+		return fail("role", "role_path_mismatch: use the exact Controller, Registrar, Worker or policy-designated Reviewer path")
 	}
 	if in.ParentThreadID == "" || in.ParentThreadID == in.Selector.ThreadID {
 		return fail("scope", "parent_identity_required: use exact host parent thread, never native ID or display name")
@@ -711,7 +713,7 @@ func observeRoleCollection(in RoleStart, now time.Time, scope func(RoleStart) er
 	if in.Role == "registrar" {
 		return observeRegistrarCollection(legacy, now, verifiedObserve)
 	}
-	return observeRoleStart(legacy, now, verifiedObserve, in.Role == "controller")
+	return observeRoleStart(legacy, now, verifiedObserve, in.Role)
 }
 
 // Registration is operational attribution, not Worker implementation consent.

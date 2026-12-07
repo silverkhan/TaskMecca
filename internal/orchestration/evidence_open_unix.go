@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func openEvidencePath(root, name string) (*os.File, error) {
+func openEvidenceDirectory(root string) (*os.File, error) {
 	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -28,8 +28,11 @@ func openEvidencePath(root, name string) (*os.File, error) {
 		}
 		fd = next
 	}
-	defer unix.Close(fd)
-	return openEvidenceRelative(fd, name)
+	return os.NewFile(uintptr(fd), root), nil
+}
+
+func openEvidenceInDirectory(root *os.File, name string) (*os.File, error) {
+	return openEvidenceRelative(int(root.Fd()), name)
 }
 
 func openEvidenceRelative(root int, name string) (*os.File, error) {

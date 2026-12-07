@@ -12,7 +12,7 @@ import (
 
 const evidenceWindowsShare = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 
-func openEvidencePath(root, name string) (*os.File, error) {
+func openEvidenceDirectory(root string) (*os.File, error) {
 	volume := filepath.VolumeName(root)
 	if volume == "" || strings.HasPrefix(volume, `\\?\`) || strings.HasPrefix(volume, `\\.\`) {
 		return nil, errors.New("evidence root requires a standard absolute volume path")
@@ -26,26 +26,46 @@ func openEvidencePath(root, name string) (*os.File, error) {
 	if err != nil {
 		return nil, &os.PathError{Op: "open evidence volume", Path: volume, Err: err}
 	}
-	defer func() { _ = windows.CloseHandle(parent) }()
+	defer windows.CloseHandle(parent)
 	if err := checkWindowsEvidenceHandle(parent, true); err != nil {
 		return nil, err
 	}
 	rootParts := strings.Trim(filepath.ToSlash(strings.TrimPrefix(root, volume)), "/")
-	relative := name
 	if rootParts != "" {
-		relative = rootParts + "/" + name
+		return openWindowsEvidenceRelative(parent, rootParts, true)
 	}
+	var duplicate windows.Handle
+	process := windows.CurrentProcess()
+	if err := windows.DuplicateHandle(process, parent, process, &duplicate, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(duplicate), root), nil
+}
+
+func openEvidenceInDirectory(root *os.File, name string) (*os.File, error) {
+	return openWindowsEvidenceRelative(windows.Handle(root.Fd()), name, false)
+}
+
+func openWindowsEvidenceRelative(root windows.Handle, relative string, finalDirectory bool) (*os.File, error) {
+	parent := root
+	defer func() {
+		if parent != root {
+			_ = windows.CloseHandle(parent)
+		}
+	}()
 	parts := strings.Split(relative, "/")
 	for i, part := range parts {
-		directory := i < len(parts)-1
-		child, err := openWindowsEvidenceChild(parent, part, directory)
+		last := i == len(parts)-1
+		child, err := openWindowsEvidenceChild(parent, part, !last || finalDirectory)
 		if err != nil {
 			return nil, &os.PathError{Op: "open evidence without reparses", Path: relative, Err: err}
 		}
-		if !directory {
-			return os.NewFile(uintptr(child), filepath.FromSlash(name)), nil
+		if last {
+			return os.NewFile(uintptr(child), filepath.FromSlash(relative)), nil
 		}
-		_ = windows.CloseHandle(parent)
+		if parent != root {
+			_ = windows.CloseHandle(parent)
+		}
 		parent = child
 	}
 	return nil, errors.New("evidence path is empty")
