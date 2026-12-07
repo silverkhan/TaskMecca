@@ -22,6 +22,8 @@ type ToolEvidence struct {
 type Environment struct {
 	Host                string                  `json:"host"` // t3, native, other, unknown
 	Provider            string                  `json:"provider"`
+	RootProjectID       string                  `json:"root_project_id,omitempty"`
+	RootCWD             string                  `json:"root_cwd,omitempty"`
 	RootSessionID       string                  `json:"root_session_id"`
 	T3ThreadID          string                  `json:"t3_thread_id,omitempty"`
 	CollaborationHandle string                  `json:"collaboration_handle,omitempty"`
@@ -36,6 +38,8 @@ type Environment struct {
 // Creator is the actual tool caller, which can be a Controller below the Root.
 // Its independently observed identity must never be replaced with the Root ID.
 type CreatorIdentity struct {
+	CWD             string    `json:"cwd,omitempty"`
+	RootThreadID    string    `json:"root_thread_id,omitempty"`
 	NativeSessionID string    `json:"native_session_id"`
 	T3ThreadID      string    `json:"t3_thread_id"`
 	ProjectID       string    `json:"project_id"`
@@ -64,18 +68,20 @@ type DispatchRequest struct {
 }
 
 type DispatchPlan struct {
-	Allowed             bool     `json:"allowed"`
-	ExecutionAuthorized bool     `json:"execution_authorized"` // always false for a plan
-	Tool                string   `json:"tool,omitempty"`
-	Isolation           string   `json:"isolation,omitempty"`
-	Reasons             []string `json:"reasons"`
-	Owner               string   `json:"owner,omitempty"`
-	ResumeWhen          string   `json:"resume_when,omitempty"`
-	RequiredEvidence    []string `json:"required_evidence"`
-	Instructions        []string `json:"instructions"`
-	Visibility          string   `json:"visibility"`
-	VerificationMethod  string   `json:"verification_method"`
-	EvidenceKind        string   `json:"evidence_kind"`
+	PreflightStatus     string     `json:"preflight_status"`
+	PreflightExpiresAt  *time.Time `json:"preflight_expires_at,omitempty"`
+	Allowed             bool       `json:"allowed"`
+	ExecutionAuthorized bool       `json:"execution_authorized"` // always false for a plan
+	Tool                string     `json:"tool,omitempty"`
+	Isolation           string     `json:"isolation,omitempty"`
+	Reasons             []string   `json:"reasons"`
+	Owner               string     `json:"owner,omitempty"`
+	ResumeWhen          string     `json:"resume_when,omitempty"`
+	RequiredEvidence    []string   `json:"required_evidence"`
+	Instructions        []string   `json:"instructions"`
+	Visibility          string     `json:"visibility"`
+	VerificationMethod  string     `json:"verification_method"`
+	EvidenceKind        string     `json:"evidence_kind"`
 }
 
 const EnvironmentMaxAge = 5 * time.Minute
@@ -87,7 +93,7 @@ func fresh(at, now time.Time) bool {
 // PlanDispatch selects a tool, never another provider, mode or isolation. Even a
 // fully populated caller profile cannot authorize execution or prove linkage.
 func PlanDispatch(e Environment, req DispatchRequest, mode Mode, now time.Time) DispatchPlan {
-	p := DispatchPlan{EvidenceKind: "diagnostic_profile_not_verified_tool_support_or_creation", Reasons: []string{}, RequiredEvidence: []string{}, Instructions: []string{
+	p := DispatchPlan{PreflightStatus: "independent_observation_required", EvidenceKind: "diagnostic_profile_not_verified_tool_support_or_creation", Reasons: []string{}, RequiredEvidence: []string{}, Instructions: []string{
 		"Immediately before the actual tool call re-observe this exact Root environment and current callable tool schema, and run fresh canonical Full Access preflight; cached profiles are not authorization.",
 		"Keep canonical contract, runtime, assignment and handoff authorization gates. Use the existing naming directive and exact selected provider/model/settings; do not substitute a mode or provider.",
 		"The host agent calls the selected tool. CLI does not invoke MCP. Record request, assignment preparation, creation, START and tracking verification separately.",
@@ -95,6 +101,9 @@ func PlanDispatch(e Environment, req DispatchRequest, mode Mode, now time.Time) 
 	}}
 	block := func(reason string) DispatchPlan {
 		p.Reasons = append(p.Reasons, reason)
+		if strings.Contains(reason, "stale") {
+			p.PreflightStatus = "refresh_required"
+		}
 		p.Owner = "dispatching_host"
 		p.ResumeWhen = "Obtain fresh exact creator/project/tool-schema/role-name evidence for the selected route; preserve saved mode and retry without fallback."
 		p.RequiredEvidence = append(p.RequiredEvidence, "Re-observe exact current Root, selected tool schema and actual host receipt; retry the same requested route after verification.")
@@ -224,6 +233,7 @@ type CreationObservation struct {
 	NativeLink *NativeLinkObservation
 
 	CreationReceipt
+	WorkspaceHead    string // Independently observed committed HEAD in the created workspace.
 	ParentT3ThreadID string // Legacy field retained; T3 proof must use independent T3Read/T3List.
 	Provider         string
 	Source           string
@@ -269,16 +279,38 @@ func CheckDispatchBoundary(ctx context.Context, host HostAdapter, req DispatchRe
 		return p, errors.New("independent exact Root identity/linkage observation required")
 	}
 	// A boundary proof must belong to this check, rather than the profile TTL.
-	if err != nil || !a.Passed || a.CanonicalProject != req.CanonicalProject || a.Source == "" || a.CheckedAt.Before(started) || a.CheckedAt.After(now) {
+	if err != nil || !a.Passed || a.CanonicalProject != req.CanonicalProject || a.Source == "" || a.CheckedAt.Before(started) || !fresh(a.CheckedAt, now) {
+		p.PreflightStatus = "refresh_required"
 		return p, errors.New("fresh Full Access proof required at dispatch boundary")
 	}
 	if e.CheckedAt.Before(started) || e.Tools[p.Tool].CheckedAt.Before(started) {
+		p.PreflightStatus = "refresh_required"
 		return p, errors.New("fresh environment and current tool support required at dispatch boundary")
 	}
-	if e.Host == "t3" && e.Creator.CheckedAt.Before(started) {
-		return p, errors.New("fresh actual creator identity proof required at dispatch boundary")
+	expiry := minEvidenceTime(a.CheckedAt, e.CheckedAt, e.Tools[p.Tool].CheckedAt)
+	if e.Host == "t3" {
+		if e.Creator.CheckedAt.Before(started) {
+			p.PreflightStatus = "refresh_required"
+			return p, errors.New("fresh actual creator identity proof required at dispatch boundary")
+		}
+		if e.RootProjectID != req.T3ProjectID || e.RootCWD != req.CanonicalProject ||
+			e.Creator.CWD != req.SourceCWD || e.Creator.RootThreadID != req.T3ThreadID {
+			return p, errors.New("independent Root project/cwd or creator lineage/cwd mismatch")
+		}
+		expiry = minEvidenceTime(expiry, e.Creator.CheckedAt)
 	}
+	expiry = expiry.Add(EnvironmentMaxAge)
+	p.PreflightStatus, p.PreflightExpiresAt = "verified_for_current_check", &expiry
 	return p, nil
+}
+
+func minEvidenceTime(first time.Time, others ...time.Time) time.Time {
+	for _, other := range others {
+		if other.Before(first) {
+			first = other
+		}
+	}
+	return first
 }
 
 func dispatchName(req DispatchRequest) (string, error) {
@@ -341,6 +373,9 @@ func VerifyCreation(ctx context.Context, host HostAdapter, req DispatchRequest, 
 		if receipt.T3ThreadID == "" || receipt.T3ThreadID == req.CreatorT3ThreadID || receipt.T3ThreadID == req.T3ThreadID || req.CreatorT3ThreadID == "" || req.T3ProjectID == "" {
 			return fail("distinct_child_and_explicit_creator_required")
 		}
+		if o.WorkspaceHead != req.Base {
+			return fail("independent_workspace_head_missing_or_mismatch")
+		}
 		for _, proof := range []*ThreadObservation{o.T3Read, o.T3List} {
 			if proof == nil || proof.Source == "" || !fresh(proof.CheckedAt, now) {
 				return fail("official_exact_thread_read_and_list_required")
@@ -356,6 +391,9 @@ func VerifyCreation(ctx context.Context, host HostAdapter, req DispatchRequest, 
 			if proof.Workspace != "" && proof.Workspace != receipt.Worktree {
 				return fail("official_workspace_mismatch")
 			}
+		}
+		if o.T3Read.Source == o.T3List.Source {
+			return fail("independent_thread_read_and_list_sources_required")
 		}
 		if o.T3Read.ParentThreadID == "" && o.T3List.ParentThreadID == "" {
 			return fail("official_parent_unknown")

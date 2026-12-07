@@ -180,3 +180,116 @@ profiles expire after five minutes, and cached support is never dispatch authori
 An existing instruction violation, missing product environment input, and an unknown historical interruption
 cause are different findings. Preserve the evidence for each; do not infer a historical cause or phase from
 missing collection. Dev integration/CI/release/operating installation also remain separate Controller-owned results.
+
+## Dispatch and evidence recovery
+
+Keep the saved Root native identity and project separate from the actual
+creator. The dispatch host checks the Root's T3 project and canonical cwd,
+the creator's T3 lineage and source cwd, the requested role and generation,
+the selected tool schema, and effective Full Access. The current check expires
+five minutes after its earliest observation. On expiry refresh the observations
+for the same request. A diagnostic CLI profile never supplies that proof.
+
+Keep the creation receipt and use that exact child on recovery. Independently
+check the native session, T3 read and T3 list, actual creator, generated name,
+worktree, and committed HEAD. If a T3 surface omits parent or workspace, use
+independent official evidence to reconcile the existing child before
+continuing. A different HEAD must be resolved before changing source. For
+naming, distinguish an apply result such as already applied from native verify
+and independent T3 read/list. The CLI's `naming_complete` remains false when a
+T3 readback is required, even with verified native naming.
+
+Use `runtime observe-t3` on the current exact native identity and T3 run. A
+START assertion is followed by an official observation and then an exact
+binding to the assignment. `receipt_steps` reports which stages were checked.
+Report actual Activity through the reporting action for that binding, then
+read back the Activity receipt. Use the existing role-policy command and the
+existing handoff journal to check authorization, delivery, claim and application.
+The steps remain separately verifiable after retry. For a wrong role, recover
+through the exact role assignment. For a current run conflict, read the exact
+thread again and confirm whether it is active, queued, stale, or unavailable
+before reconnecting. For failed observation or binding, a
+`controller_candidate` marked `verified_active` identifies a current candidate
+for the task's structured operational owner. Other statuses require recovery
+against the existing assignment and live state. A queued follow-up does not
+identify the current native run.
+
+Use the handoff journal to reuse the same delivery and milestone after a
+retry. A repeated notification with recorded transport needs no second send.
+An unresolved transport needs reconciliation on the same handoff. The CLI
+notification direction is Controller to Root. Root's acknowledgement,
+forwarding, or manual relay is separate from the actual approval event and
+from completion. Retain the actual recipient, direction, and source event
+for each observed send.
+
+### Sanitized transport and immutable proof
+
+Provide only selected sanitized exports under an explicit evidence root.
+Use the physical root path without symbolic links or reparse points. The CLI
+checks file paths and hashes. The producer remains responsible for
+sanitizing the selected input and keeping raw runtime logs, settings, command
+arguments, and credentials out of the export.
+
+```sh
+task-mecca orchestration evidence page --root EVIDENCE --sanitized \
+  --file report.md --max-bytes 4096
+task-mecca orchestration evidence page --root EVIDENCE --sanitized \
+  --file report.md --offset NEXT_OFFSET --sha256 ORIGINAL_SHA256
+task-mecca orchestration evidence manifest --root EVIDENCE --sanitized \
+  --declaration first-declaration.json > EVIDENCE/first-manifest.json
+task-mecca orchestration evidence manifest --root EVIDENCE --sanitized \
+  --declaration final-declaration.json > EVIDENCE/final-manifest.json
+task-mecca orchestration evidence compare --root EVIDENCE --sanitized \
+  --first first-manifest.json --current final-manifest.json
+```
+
+Use the same page size throughout. Advancing by `next_offset` preserves UTF-8
+boundaries. The SHA-256 and byte count describe the original, including bytes
+omitted from the output. Stop when `next_offset` equals `total_bytes`.
+`truncated` indicates that the returned text covers only part of the original.
+
+Each version 1 declaration contains a `scope` string and `files` array.
+Each file contains a relative `path`, a `kind`, and an optional pinned
+`sha256`. Set kind to `source`, `adapter`, `boundary`, `product`,
+`input`, `environment`, or `result`. Supply a separate sanitized environment
+receipt. Capture the first manifest when the proof is produced so the result
+hash and its inputs are retained together. Generate the final manifest from
+the candidate and compare hashes. Comparison rechecks the current files
+against their declared hashes.
+
+The first formal independent review checks authority, role, exact source,
+provenance, freshness, and full required coverage. The manifest is supporting
+evidence. Link its scope to the verified formal receipt by the accepted
+declaration digest and format. Reuse a prior full regression only for the
+same scope, source, input, environment, and result and after the independent
+review verifies those conditions. Recheck changed source adapters, boundaries,
+or product files with their dependency and integration impact. Move to full
+review when scope, provenance, source coverage, or integration risk leaves
+the impact uncertain. A limited review after repair must cover the original
+failure and the adjacent boundary cases that the repair can affect.
+
+In the sanitized B-667 precedent, G7 ran the original 94 core tests
+independently and reused them where the expansion left their sources unchanged.
+G8 found an actual P1 around nonfinite values at a held-exposure boundary.
+G9 used the original reproducer and 35 focused tests, including adjacent
+boundary cases. The three phases provide separate regression scenarios for
+unchanged proof, changed boundary, and focused repair. Their different scopes
+prevent a direct comparison of elapsed time.
+
+### Round-trip measurement
+
+For a before/after comparison, use the same Mode B role mix, exact-source
+checks, approval/acceptance gates, evidence scope, and equivalent work in
+isolated projects. Record each binary revision and retain only sanitized
+operation IDs, event IDs, outcomes, and timestamps. Use official approval and
+completion events for the end-to-end wall interval. Record dispatch request,
+provider start, binding, Activity and handoff milestones when observed.
+Request-to-start wall time may include multiple causes.
+
+Count Root manual relays by the direction and source ID of the actual relay.
+Count failed or retried operations by their stable operation IDs, independently
+of successful reconciliation. Treat direction errors, work phases, and
+tool/policy operations separately. Count duplicate verifications only when
+the scope and proof identity match. Exclude overlapping intervals from sums
+and report exclusive wait or active time only when source boundaries establish
+it. Where coverage is missing, record the metric as unmeasured.

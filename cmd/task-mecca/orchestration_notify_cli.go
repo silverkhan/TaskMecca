@@ -92,6 +92,10 @@ func priorRootDelivery(row handoff.Handoff)(action,reason,note string,alreadyHan
 }
 
 type rootNotificationPlan struct {
+ Direction string `json:"direction"`
+ UserDecisionStatus string `json:"user_decision_status"`
+ DeliveryStatus string `json:"delivery_status"`
+
  Mode orchestration.Mode `json:"mode"`
  TaskID string `json:"task_id"`
  Decision orchestration.Decision `json:"decision"`
@@ -141,7 +145,7 @@ func runOrchestrationNotifyCLI(args []string,stdout,stderr io.Writer) int {
   Capabilities:caps,DurableRecorded:durable,
  })
  if err!=nil{fmt.Fprintln(stderr,err);return 2}
- plan:=rootNotificationPlan{Mode:group.Mode,TaskID:*task,Decision:decision,Delivered:false,Note:"Policy only; no native send has occurred"}
+ plan:=rootNotificationPlan{Mode:group.Mode,TaskID:*task,Decision:decision,Delivered:false,Direction:"controller_to_root",UserDecisionStatus:"requires_separate_user_decision_evidence",DeliveryStatus:"no_transport_evidence",Note:"Policy only; no native send has occurred"}
  if decision.Action=="send_to_root" {
   if *source==""||*target=="" {
    plan.Decision.Allowed=false
@@ -183,6 +187,14 @@ func runOrchestrationNotifyCLI(args []string,stdout,stderr io.Writer) int {
      plan.Decision.Allowed=false;plan.Decision.Action=action
      plan.Decision.Reasons=append(plan.Decision.Reasons,priorReason)
      plan.Note=note
+     plan.DeliveryStatus="reconciliation_required"
+     if action=="root_notification_already_dispatched" {
+      plan.DeliveryStatus="transport_recorded"
+      plan.Delivered=true
+     }
+     if action=="root_handoff_already_claimed" {
+      plan.DeliveryStatus="claim_or_apply_recorded"
+     }
     }else{
     switch prepared.Action {
     case handoff.ActionMessageRunning:plan.NativeAction="message_running"

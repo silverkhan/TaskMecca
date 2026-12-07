@@ -9,6 +9,7 @@ import (
 	"github.com/silverkhan/TaskMecca/internal/runtimeobs"
 	"io"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -26,11 +27,11 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 	assignment := f.String("assignment", "", "exact existing assignment for formal Worker or task-specific Controller collection")
 	task := f.String("task-id", "", "exact registered task for formal task collection")
 	worker := f.String("worker-path", "", "exact internal Worker path from START")
-	role := f.String("role", "", "formal collection role: controller, registrar or worker; never implementation authorization")
+	role := f.String("role", "", "formal collection role: controller, registrar, worker or reviewer; never implementation authorization")
 	agentPath := f.String("agent-path", "", "exact assigned role path for formal collection")
 	parent := f.String("parent-thread-id", "", "exact managed parent verified against the live host store")
 	handoff := f.String("handoff", "", "exact already claimed Controller handoff, never a claim request")
-	phase := f.String("phase", "requirements_started", "actual current Worker phase reminder only; never records Activity")
+	phase := f.String("phase", "requirements_started", "actual current phase reminder only; never records Activity")
 	source := f.String("source-worktree", "", "source cwd, never the canonical ledger destination")
 	dry := f.Bool("dry-run", false, "verify actual source without writing any project ledger")
 	asJSON := f.Bool("json", false, "JSON result")
@@ -140,8 +141,8 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 	}
 	formalMode := *role != "" || *agentPath != "" || *parent != ""
 	startMode := *assignment != "" || *task != "" || *worker != "" || *source != "" || formalMode
-	if formalMode && (*worker != "" || (*role != "controller" && *role != "worker" && *role != "registrar") || *agentPath == "" || *parent == "") {
-		fmt.Fprintln(stderr, "formal collection requires --role controller|registrar|worker --agent-path EXACT --parent-thread-id EXACT; do not mix --worker-path")
+	if formalMode && (*worker != "" || (*role != "controller" && *role != "worker" && *role != "registrar" && *role != "reviewer") || *agentPath == "" || *parent == "") {
+		fmt.Fprintln(stderr, "formal collection requires --role controller|registrar|worker|reviewer --agent-path EXACT --parent-thread-id EXACT; do not mix --worker-path")
 		return 2
 	}
 	if *handoff != "" && (!formalMode || *role != "controller") {
@@ -163,6 +164,10 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "unsupported Worker phase; use actual supported activity report event")
 			return 2
 		}
+	}
+	if formalMode && *role == "reviewer" && *phase != "review_started" && *phase != "review_outcome" && *phase != "review_accepted" && *phase != "review_rejected" && *phase != "review_needs_changes" {
+		fmt.Fprintln(stderr, "Reviewer collection requires its actual --phase review_started or review outcome")
+		return 2
 	}
 	if formalMode && *role == "registrar" && *assignment == "" && !*dry {
 		result, err := runtimeobs.ObserveT3RoleStart(runtimeobs.RoleStart{CanonicalProject: *project, SourceWorktree: *source, TaskID: *task, Role: *role, AgentPath: *agentPath, ParentThreadID: *parent, Selector: sel}, time.Now().UTC())
@@ -194,7 +199,8 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 		} else {
 			result, err = runtimeobs.ObserveT3WorkerStart(runtimeobs.WorkerStart{CanonicalProject: *project, SourceWorktree: *source, TaskID: *task, AssignmentID: *assignment, WorkerPath: *worker, Selector: sel}, time.Now())
 		}
-		response := map[string]any{"verified": err == nil, "worker_start": result, "binding_verified": err == nil, "activity_written": false}
+		steps := t3StartSteps(result)
+		response := map[string]any{"verified": err == nil, "worker_start": result, "binding_verified": err == nil, "activity_written": false, "receipt_steps": steps}
 		if formalMode {
 			delete(response, "worker_start")
 			response["role_start"] = result
@@ -204,6 +210,18 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 		}
 		if err != nil {
 			response["collection_gap"] = err.Error()
+			switch {
+			case result.Stage == "role":
+				response["failure_kind"] = "role_path_mismatch"
+			case result.Stage == "observation" && *run != "" && strings.Contains(err.Error(), "current run conflict"):
+				response["failure_kind"] = "current_run_conflict"
+			case result.Stage == "binding" && strings.HasPrefix(err.Error(), "role_policy_hold:"):
+				response["failure_kind"] = "role_policy_hold"
+				steps["role_policy"] = "held"
+			}
+			if result.Context.TaskID != "" && (result.Stage == "assignment" || result.Stage == "observation" || result.Stage == "binding") {
+				response["controller_candidate"] = t3ControllerRecovery(result.Context.CanonicalProject, result.Context.TaskID, time.Now())
+			}
 			response["next_action"] = "Controller: diagnose exact identity/binding, retry current START; Worker: report current phase only after exact bound query. Partial observation may have persisted."
 			if !formalMode && *worker == "/root/controller" {
 				response["failure_kind"] = "worker_role_path_mismatch"
@@ -220,11 +238,13 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 			} else {
 				reporting := activity.CheckReporting(result.Context.CanonicalProject, *task, activity.RoleController, result.Attempt.AttemptID, "", *handoff, *phase, time.Now())
 				response["activity_reporting"] = reporting
+				steps["activity"] = reporting.Status
 				if reporting.Status == "unverified" || reporting.Status == "error" {
 					response["collection_gap"] = reporting.Diagnostic
 					writeT3Result(out, *asJSON, response)
 					return 1
 				}
+				steps["handoff_claim"] = "checked_for_activity_attribution"
 			}
 			return writeT3Result(out, *asJSON, response)
 		}
@@ -235,8 +255,12 @@ func runRuntimeObserveT3CLI(args []string, out, stderr io.Writer) int {
 		if rolepolicy.ReviewerPath(result.Attempt.AgentPath) {
 			reportRole = activity.RoleReviewer
 		}
+		if reportRole == activity.RoleWorker || reportRole == activity.RoleReviewer {
+			steps["role_policy"] = "checked_for_binding"
+		}
 		reporting := activity.CheckReporting(result.Context.CanonicalProject, *task, reportRole, result.Attempt.AttemptID, reportAssignment, "", *phase, time.Now())
 		response["activity_reporting"] = reporting
+		steps["activity"] = reporting.Status
 		if reporting.Status == "unverified" || reporting.Status == "error" {
 			response["collection_gap"] = reporting.Diagnostic
 			writeT3Result(out, *asJSON, response)
@@ -323,6 +347,94 @@ func verifyStaffControllerWrite(project, task, phase, path, requiredAttempt stri
 	}
 	return fmt.Errorf("current staffed-fixture Controller episode required")
 }
+
+// These are the scopes established by observe-t3 and its reporting check.
+func t3StartSteps(result runtimeobs.WorkerStartResult) map[string]string {
+	steps := map[string]string{
+		"input_identity":     "unverified",
+		"current_execution":  "unverified",
+		"binding":            "unverified",
+		"role_policy":        "separate_evidence_required",
+		"activity":           "unverified",
+		"dispatch":           "separate_evidence_required",
+		"handoff_claim":      "separate_evidence_required",
+		"execution_approval": "separate_evidence_required",
+	}
+	switch result.Stage {
+	case "assignment", "observation", "binding", "activity_reporting":
+		steps["input_identity"] = "checked"
+	}
+	if result.Stage == "binding" || result.Status == "bound" {
+		steps["current_execution"] = "verified"
+	}
+	if result.Status == "bound" {
+		steps["binding"] = "verified"
+	}
+	return steps
+}
+
+type t3RecoveryCandidate struct {
+	Status    string `json:"status"`
+	AttemptID string `json:"attempt_id,omitempty"`
+	ThreadID  string `json:"thread_id,omitempty"`
+	RunID     string `json:"run_id,omitempty"`
+}
+
+func t3ControllerRecovery(project, task string, now time.Time) t3RecoveryCandidate {
+	decision, err := projectContractDecision(project, task)
+	if err != nil || decision.RolePolicyError != "" || decision.RolePolicy == nil ||
+		decision.RolePolicy.Operational.AgentPath != "/root/controller" {
+		return t3RecoveryCandidate{Status: "no_exact_role_evidence"}
+	}
+	ledger, err := runtimeobs.BuildLedger(project, 0, now)
+	if err != nil {
+		return t3RecoveryCandidate{Status: "read_unavailable"}
+	}
+	return findT3ControllerCandidate(ledger.Attempts, task, decision.RolePolicy.Operational.NativeID, func(selector runtimeobs.T3Selector) (runtimeobs.T3Receipt, error) {
+		return runtimeobs.ReadT3Execution(selector, now)
+	})
+}
+
+// The current role owner is selected from exact, observed task bindings. A
+// live provider read must agree with the bound episode before suggesting it.
+func findT3ControllerCandidate(attempts []runtimeobs.Attempt, task, native string, read func(runtimeobs.T3Selector) (runtimeobs.T3Receipt, error)) t3RecoveryCandidate {
+	result := t3RecoveryCandidate{Status: "no_exact_binding_evidence"}
+	if native == "" {
+		return result
+	}
+	var candidate *runtimeobs.Attempt
+	for i := range attempts {
+		a := &attempts[i]
+		if a.TaskID != task || a.AgentPath != "/root/controller" || a.RuntimeAgentID != native ||
+			a.BindingState != runtimeobs.BindingBound || !runtimeobs.HasObservedExecution(*a) || a.NativeReceipt == nil ||
+			a.NativeReceipt.ThreadID == "" || a.NativeReceipt.CanonicalProject == "" {
+			continue
+		}
+		if result.Status == "no_exact_binding_evidence" {
+			result.Status = "stale_binding"
+		}
+		if a.Terminal {
+			continue
+		}
+		if candidate != nil {
+			return t3RecoveryCandidate{Status: "ambiguous_binding"}
+		}
+		candidate = a
+	}
+	if candidate == nil {
+		return result
+	}
+	prior := candidate.NativeReceipt
+	live, err := read(runtimeobs.T3Selector{CanonicalProject: prior.CanonicalProject, ThreadID: prior.ThreadID, SessionID: prior.SessionID, RuntimeAgentID: native})
+	if err != nil {
+		return t3RecoveryCandidate{Status: "current_run_unverified"}
+	}
+	if live.State != runtimeobs.StateRunning || live.RunID != prior.RunID || live.NativeAttemptID != prior.NativeAttemptID {
+		return t3RecoveryCandidate{Status: "stale_binding"}
+	}
+	return t3RecoveryCandidate{Status: "verified_active", AttemptID: candidate.AttemptID, ThreadID: live.ThreadID, RunID: live.RunID}
+}
+
 func writeT3Result(out io.Writer, asJSON bool, v map[string]any) int {
 	if asJSON {
 		_ = json.NewEncoder(out).Encode(v)

@@ -241,3 +241,59 @@ func TestObserveT3CLIFormalRoleReportingHints(t *testing.T) {
 		})
 	}
 }
+
+func TestT3StartReceiptKeepsAuthoritySeparate(t *testing.T) {
+	for _, tc := range []struct {
+		stage, status, observation, binding string
+	}{
+		{"identity", "collection_gap", "unverified", "unverified"},
+		{"observation", "collection_gap", "unverified", "unverified"},
+		{"binding", "collection_gap", "verified", "unverified"},
+		{"activity_reporting", "bound", "verified", "verified"},
+	} {
+		steps := t3StartSteps(runtimeobs.WorkerStartResult{Stage: tc.stage, Status: tc.status})
+		if steps["current_execution"] != tc.observation || steps["binding"] != tc.binding ||
+			steps["activity"] != "unverified" || steps["execution_approval"] != "separate_evidence_required" {
+			t.Fatalf("unexpected receipt for %+v: %v", tc, steps)
+		}
+	}
+}
+
+func TestT3ControllerRecoveryRequiresCurrentBoundRun(t *testing.T) {
+	prior := runtimeobs.T3Receipt{
+		CanonicalProject: "/fixture", Origin: "t3_local_projection_v2", Provider: "codex",
+		SessionID: "native", ThreadID: "t3", RunID: "current-run",
+		NativeAttemptID: "native-attempt", ObservedAt: "2026-12-07T12:00:00Z", State: runtimeobs.StateRunning,
+	}
+	bound := runtimeobs.Attempt{
+		AttemptID: "bound", TaskID: "A-117", AgentPath: "/root/controller",
+		BindingState: runtimeobs.BindingBound, NativeReceipt: &prior,
+		Provider: prior.Provider, SessionID: prior.SessionID, TurnID: prior.NativeAttemptID,
+		RuntimeAgentID: prior.SessionID, CurrentState: prior.State, LastObservedAt: prior.ObservedAt,
+		StateEvidenceSource: runtimeobs.EvidenceT3, StateObservationQuality: runtimeobs.QualityObserved,
+	}
+	for _, tc := range []struct {
+		name, native, liveRun, want string
+		terminal                    bool
+	}{
+		{"active", prior.SessionID, prior.RunID, "verified_active", false},
+		{"new run", prior.SessionID, "new-run", "stale_binding", false},
+		{"terminal", prior.SessionID, prior.RunID, "stale_binding", true},
+		{"foreign role", "other-native", prior.RunID, "no_exact_binding_evidence", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bound.Terminal = tc.terminal
+			got := findT3ControllerCandidate([]runtimeobs.Attempt{bound}, bound.TaskID, tc.native, func(selector runtimeobs.T3Selector) (runtimeobs.T3Receipt, error) {
+				if selector.RunID != "" || selector.ThreadID != prior.ThreadID || selector.SessionID != prior.SessionID {
+					t.Fatalf("expected an exact current thread read: %+v", selector)
+				}
+				live := prior
+				live.RunID = tc.liveRun
+				return live, nil
+			})
+			if got.Status != tc.want || (got.AttemptID == bound.AttemptID) != (tc.want == "verified_active") {
+				t.Fatalf("unexpected candidate: %+v", got)
+			}
+		})
+	}
+}

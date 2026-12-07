@@ -17,6 +17,8 @@ func dispatchFixture() (Environment, DispatchRequest, time.Time) {
 	e.IdentityLinkage = "verified"
 	e.Creator = &CreatorIdentity{NativeSessionID: "native-controller", T3ThreadID: "t3-controller", ProjectID: "project", Source: "fixture:official-current-creator", CheckedAt: now, Linkage: "verified"}
 	r := DispatchRequest{CreatorNativeID: "native-controller", CreatorT3ThreadID: "t3-controller", T3ProjectID: "project", GroupID: "D1112_01", Role: "worker", Worker: "isanghaessi", Generation: 4, CanonicalProject: "/fixture/canonical", Provider: "codex", RootSessionID: "native-root", T3ThreadID: "t3-root", SeparateWorktree: true, SourceCWD: "/fixture/parent", Base: strings.Repeat("a", 40)}
+	e.RootProjectID, e.RootCWD = r.T3ProjectID, r.CanonicalProject
+	e.Creator.CWD, e.Creator.RootThreadID = r.SourceCWD, r.T3ThreadID
 	return e, r, now
 }
 
@@ -217,7 +219,7 @@ func linkedObservation(r DispatchRequest, receipt CreationReceipt, now time.Time
 	read := &ThreadObservation{ThreadID: receipt.T3ThreadID, ParentThreadID: r.CreatorT3ThreadID, ProjectID: r.T3ProjectID, Relationship: "subagent", Title: name, Workspace: receipt.Worktree, Source: "fixture:official-read", CheckedAt: now}
 	list := *read
 	list.Source = "fixture:official-list"
-	return CreationObservation{CreationReceipt: receipt, Provider: r.Provider, SourceCWD: r.SourceCWD, Source: "fixture:official-host", CheckedAt: now, T3Read: read, T3List: &list, NativeLink: &NativeLinkObservation{NativeSessionID: receipt.NativeSessionID, T3ThreadID: receipt.T3ThreadID, Provider: r.Provider, Kind: "provider_native_session", Source: "fixture:trusted-supported-native-projection", CheckedAt: now}}
+	return CreationObservation{CreationReceipt: receipt, Provider: r.Provider, SourceCWD: r.SourceCWD, Source: "fixture:official-host", WorkspaceHead: receipt.Base, CheckedAt: now, T3Read: read, T3List: &list, NativeLink: &NativeLinkObservation{NativeSessionID: receipt.NativeSessionID, T3ThreadID: receipt.T3ThreadID, Provider: r.Provider, Kind: "provider_native_session", Source: "fixture:trusted-supported-native-projection", CheckedAt: now}}
 }
 func TestAllManagedRolesAndIsolation(t *testing.T) {
 	for _, role := range []string{"controller", "registrar", "worker", "reviewer"} {
@@ -324,6 +326,8 @@ func TestManagedIndependentCreationProofMatrix(t *testing.T) {
 		{"stale native", func(o *CreationObservation) { o.NativeLink.CheckedAt = o.CheckedAt.Add(-time.Hour) }},
 		{"wrong source cwd", func(o *CreationObservation) { o.SourceCWD = "/foreign" }},
 		{"wrong base", func(o *CreationObservation) { o.Base = "other" }},
+		{"wrong observed workspace HEAD", func(o *CreationObservation) { o.WorkspaceHead = "other" }},
+		{"same read and list sources", func(o *CreationObservation) { o.T3List.Source = o.T3Read.Source }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, r, now := dispatchFixture()

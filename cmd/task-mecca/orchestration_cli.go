@@ -35,7 +35,7 @@ func runtimeOrchestrationCapabilities(project, provider string) (orchestration.C
 // Read-only decisions and durable Root selection. Native provider transport is external.
 func runOrchestrationCLI(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: task-mecca orchestration modes|decide|configure|status|name|session-name|notify")
+		fmt.Fprintln(stderr, "usage: task-mecca orchestration modes|decide|configure|status|name|session-name|notify|environment|evidence")
 		return 2
 	}
 	action := strings.ToLower(strings.TrimSpace(args[0]))
@@ -44,6 +44,9 @@ func runOrchestrationCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	if action == "notify" {
 		return runOrchestrationNotifyCLI(args[1:], stdout, stderr)
+	}
+	if action == "evidence" {
+		return runOrchestrationEvidenceCLI(args[1:], stdout, stderr)
 	}
 	if action == "environment" {
 		return runOrchestrationEnvironmentCLI(args[1:], stdout, stderr)
@@ -283,7 +286,7 @@ func runOrchestrationCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, name)
 		return 0
 	default:
-		fmt.Fprintln(stderr, "usage: task-mecca orchestration modes|decide|configure|status|name|session-name|notify")
+		fmt.Fprintln(stderr, "usage: task-mecca orchestration modes|decide|configure|status|name|session-name|notify|environment|evidence")
 		return 2
 	}
 }
