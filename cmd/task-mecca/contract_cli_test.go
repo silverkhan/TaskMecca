@@ -84,3 +84,102 @@ func TestContractHelp(t *testing.T){
 	if exit:=runContractCLI([]string{"help"},&out,&stderr);exit!=0{t.Fatalf("exit=%d",exit)}
 	if !strings.Contains(out.String(),"validate")||!strings.Contains(out.String(),"preview"){t.Fatal("missing discoverable usage")}
 }
+
+func TestContractDetectsLossInRenderedFields(t *testing.T) {
+	for _, kind := range []string{"simple", "defined"} {
+		t.Run(kind, func(t *testing.T) {
+			task := contractTask{
+				Title: "등록 — 검증", Kind: kind, Goal: "목표\n\n- 두 번째 줄",
+				AcceptanceCriteria: []string{"첫 번째", "두 번째 **강조**"},
+				Constraints:        "원본 보존\n> 인용\n- 제약",
+				SourceText:         "## 제목\r\n> 인용\n- 목록\n\n끝\n",
+			}
+			markdown := renderContract(task)
+			if err := verifyRenderedContract(task, markdown); err != nil {
+				t.Fatalf("valid rendering: %v", err)
+			}
+			for _, change := range []struct{ name, old, replacement string }{
+				{"constraints", "### 제약 및 보존 조건\n\n" + task.Constraints + "\n\n", ""},
+				{"constraints", task.Constraints, "다른 제약"},
+				{"goal", task.Goal, "다른 목표"},
+				{"acceptance_criteria", "- [ ] 첫 번째\n", ""},
+				{"source_text", "> > 인용", "> 인용"},
+				{"source_text", "> ## 제목\r\n", "> ## 제목\n"},
+				{"source_text", contractSourceDigest(task.SourceText), strings.Repeat("a", 64)},
+			} {
+				broken := strings.Replace(markdown, change.old, change.replacement, 1)
+				if err := verifyRenderedContract(task, broken); err == nil || !strings.Contains(err.Error(), change.name) {
+					t.Errorf("expected %s failure, got %v", change.name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestContractPreservesVerifiedLegacyRegistrationEvidence(t *testing.T) {
+	task := contractTask{
+		Key: "fixture:old", Title: "과거 계약", Kind: "simple", Goal: "목표",
+		AcceptanceCriteria: []string{"기존 판단"}, Constraints: "예전 렌더러에서 누락",
+	}
+	legacy := renderLegacyRegisteredContract(task, "B-1", nil)
+	item := batchTask{Key: task.Key, ID: "B-1", ContentSHA256: hashBatchBytes([]byte(legacy))}
+	manifest := contractManifest{Tasks: []contractTask{task}}
+	if current := renderRegisteredContract(task, item.ID, nil); current == legacy ||
+		strings.Contains(legacy, task.Constraints) {
+		t.Fatal("fixture must represent the historical omission")
+	}
+	if got := originalBatchDocument(&manifest, item, 0); string(got) != legacy {
+		t.Fatal("the original applied bytes must still be identifiable")
+	}
+	item.ContentSHA256 = contractSourceDigest("different original")
+	if got := originalBatchDocument(&manifest, item, 0); got != nil {
+		t.Fatal("unverified historical bytes must not be accepted")
+	}
+}
+
+func TestContractRejectsInvalidUTF8(t *testing.T) {
+	result, code, _ := runContractTest(t, "preview", "{\"schema_version\":1,\"tasks\":[{\"source_text\":\"\xff\"}]}")
+	if code != 2 || result.OK || len(result.Findings) != 1 ||
+		result.Findings[0].Code != "INPUT_ERROR" || !strings.Contains(result.Findings[0].Message, "UTF-8") {
+		t.Fatalf("invalid bytes should fail before JSON replacement: code=%d result=%+v", code, result)
+	}
+}
+
+func TestContractMarkdownHeadingBoundary(t *testing.T) {
+	for _, heading := range []string{"### 사용자가 쓴 제목", "### 수용 기준", "## 실행 정보", "#### 포함"} {
+		t.Run(heading, func(t *testing.T) {
+			task := contractTask{
+				Key: "fixture:heading", Kind: "simple", Title: "제목 경계", Goal: "목표",
+				AcceptanceCriteria: []string{"경계 보존"},
+				Constraints:        "첫 줄\n\n" + heading + "\n\n- 목록",
+			}
+			preview := func() (contractResult, int) {
+				t.Helper()
+				raw, err := json.Marshal(contractManifest{SchemaVersion: 1, Tasks: []contractTask{task}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, code, _ := runContractTest(t, "preview", string(raw))
+				return result, code
+			}
+			result, code := preview()
+			if code != 2 || len(result.Findings) != 1 ||
+				result.Findings[0].Code != "HEADING_COLLISION" || result.Findings[0].Path != "tasks[0].constraints" {
+				t.Fatalf("expected field-specific heading rejection: code=%d result=%+v", code, result)
+			}
+
+			task.SourceText = task.Constraints + "\n> 기존 인용\n"
+			task.Constraints = "첫 줄\n\n- 목록\n> 자체 인용 🎯"
+			result, code = preview()
+			if code != 0 || len(result.Documents) != 1 {
+				t.Fatalf("supported Markdown was rejected: code=%d result=%+v", code, result)
+			}
+			doc := result.Documents[0]
+			if doc.SourceSHA256 != contractSourceDigest(task.SourceText) ||
+				!strings.Contains(doc.Markdown, "\n> "+heading+"\n") ||
+				!strings.Contains(doc.Markdown, "\n### 제약 및 보존 조건\n\n"+task.Constraints+"\n\n") {
+				t.Fatal("quoted source heading or multiline constraints changed")
+			}
+		})
+	}
+}

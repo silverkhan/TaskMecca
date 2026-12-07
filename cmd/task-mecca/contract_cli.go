@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"unicode/utf8"
  "github.com/silverkhan/TaskMecca/internal/rolepolicy"
 )
 
@@ -123,13 +124,23 @@ func runContractCLI(args []string, out, stderr io.Writer) int {
 		result.Status="invalid"
 		return emitContractResult(result,*jsonOutput,out,stderr,2)
 	}
-	if action=="preview" {
-		for _,task:=range manifest.Tasks {
-			digest:=sha256.Sum256([]byte(task.SourceText))
-			document:=contractDocument{Key:task.Key,Markdown:renderContract(task)}
-			if task.SourceText!="" {document.SourceSHA256=hex.EncodeToString(digest[:])}
-			result.Documents=append(result.Documents,document)
+	for i, task := range manifest.Tasks {
+		document := contractDocument{Key: task.Key, Markdown: renderContract(task)}
+		if task.SourceText != "" {
+			document.SourceSHA256 = contractSourceDigest(task.SourceText)
 		}
+		if err := verifyRenderedContract(task, document.Markdown); err != nil {
+			result.Findings = append(result.Findings, contractFinding{
+				Code: "FIELD_PRESERVATION", Path: fmt.Sprintf("tasks[%d]", i), Message: err.Error(),
+			})
+		}
+		if action == "preview" {
+			result.Documents = append(result.Documents, document)
+		}
+	}
+	if len(result.Findings) > 0 {
+		result.OK, result.Status, result.Documents = false, "failed", nil
+		return emitContractResult(result, *jsonOutput, out, stderr, 2)
 	}
 	return emitContractResult(result,*jsonOutput,out,stderr,0)
 }
@@ -146,6 +157,9 @@ func readContractInput(path string)([]byte,error) {
 	if err!=nil {return nil,err}
 	if len(body)>contractMaxInputBytes {return nil,fmt.Errorf("manifest exceeds %d bytes",contractMaxInputBytes)}
 	if len(bytes.TrimSpace(body))==0{return nil,errors.New("empty JSON manifest")}
+	if !utf8.Valid(body) {
+		return nil, errors.New("manifest must be valid UTF-8")
+	}
 	return body,nil
 }
 
@@ -182,7 +196,7 @@ func validateContractManifest(manifest contractManifest) []contractFinding {
 		if task.Kind!="simple" && task.Kind!="defined" {add("INVALID_KIND",prefix+".kind","kind must be simple or defined")}
 		if strings.TrimSpace(task.Goal)=="" {add("REQUIRED_FIELD",prefix+".goal","goal is required")}
 		if markdownHeading(task.Title) || strings.Contains(task.Title,"\n") {add("HEADING_COLLISION",prefix+".title","title must be a single line without Markdown headings")}
-		for _,field:=range []struct{name,value string}{{"goal",task.Goal},{"background",task.Background},{"requirements",task.Requirements},{"constraints",task.Constraints}} {
+		for _,field:=range []struct{name,value string}{{"goal",task.Goal},{"background",task.Background},{"requirements",task.Requirements},{"constraints",task.Constraints},{"summary",task.Summary},{"registered_by",task.RegisteredBy}} {
 			if containsHeading(field.value){add("HEADING_COLLISION",prefix+"."+field.name,"standalone Markdown headings would change the canonical contract structure")}
 		}
 		if len(task.AcceptanceCriteria)==0 {add("REQUIRED_FIELD",prefix+".acceptance_criteria","provide at least one acceptance criterion")}
@@ -240,32 +254,74 @@ func containsHeading(value string)bool {
 	return false
 }
 
-func renderContract(task contractTask)string {
+type contractRenderOptions struct {
+	id           string
+	dependencies []string
+	legacy       bool
+}
+
+func renderContract(task contractTask) string {
+	return renderContractMarkdown(task, contractRenderOptions{})
+}
+
+func renderContractMarkdown(task contractTask, options contractRenderOptions) string {
 	var b strings.Builder
-	add:=func(s string){b.WriteString(s);b.WriteByte('\n')}
-	fallback:=func(s string)string{if strings.TrimSpace(s)==""{return "-"};return s}
-	add("# <ID> "+task.Title)
+	add := func(s string) { b.WriteString(s); b.WriteByte('\n') }
+	fallback := func(s string) string {
+		if s == "" || (options.legacy && strings.TrimSpace(s) == "") {
+			return "-"
+		}
+		return s
+	}
+	id := options.id
+	if id == "" {
+		id = "<ID>"
+	}
+	add("# " + id + " " + task.Title)
 	add("")
 	add("## 작업 개요")
 	add("")
-	add("- 등록자: "+fallback(task.RegisteredBy))
-	if task.SourceURL!="" {
-		add("- 출처: ["+task.SourceLabel+"](<"+task.SourceURL+">)")
-	}else{add("- 출처: -")}
+	add("- 등록자: " + fallback(task.RegisteredBy))
+	if task.SourceURL != "" {
+		add("- 출처: [" + task.SourceLabel + "](<" + task.SourceURL + ">)")
+	} else if task.SourceLabel != "" && !options.legacy {
+		add("- 출처: " + task.SourceLabel)
+	} else {
+		add("- 출처: -")
+	}
 	add("- Agent: -")
 	add("- 변경범위: -")
-	if len(task.DependsOn)>0{add("- 선행: 미연결 외부 키 ["+strings.Join(task.DependsOn,", ")+"]")}else{add("- 선행: -")}
+	switch {
+	case len(task.DependsOn) == 0:
+		add("- 선행: -")
+	case options.id != "":
+		add("- 선행: " + strings.Join(options.dependencies, ", "))
+	default:
+		add("- 선행: 미연결 외부 키 [" + strings.Join(task.DependsOn, ", ") + "]")
+	}
 	add("- 연관: -")
-	if len(task.Tags)>0{add("- Tags: "+strings.Join(task.Tags,", "))}else{add("- Tags: -")}
+	if len(task.Tags) > 0 {
+		add("- Tags: " + strings.Join(task.Tags, ", "))
+	} else {
+		add("- Tags: -")
+	}
 	add("")
+	if options.id != "" {
+		add("- 외부키: " + task.Key)
+	}
 	add("## 핵심 요약")
 	add("")
-	add("- 목적: "+fallback(task.Summary))
+	add("- 목적: " + fallback(task.Summary))
 	add("- 핵심 변경: -")
-	add("- 상태·결과: 등록 전 검토")
-	add("- 확인·후속: ID 및 선행관계는 실제 등록 시 확정")
+	if options.id == "" {
+		add("- 상태·결과: 등록 전 검토")
+		add("- 확인·후속: ID 및 선행관계는 실제 등록 시 확정")
+	} else {
+		add("- 상태·결과: 등록됨")
+		add("- 확인·후속: 등록 완료; 실행 승인·구현 완료와 별개")
+	}
 	add("")
-	if task.Kind=="defined" {
+	if task.Kind == "defined" {
 		add("## 요건 정의서")
 		add("")
 		add("### 배경 및 문제")
@@ -279,7 +335,10 @@ func renderContract(task contractTask)string {
 		add("### 요구사항")
 		add("")
 		add(fallback(task.Requirements))
- if task.RolePolicy!=nil { b,_:=json.MarshalIndent(task.RolePolicy,"","  ");add("");add(rolepolicy.Fence+string(b)+"\n```") }
+		if task.RolePolicy != nil {
+			add("")
+			add(contractPolicyMarkdown(task.RolePolicy))
+		}
 		add("")
 		add("### 범위")
 		add("")
@@ -291,18 +350,36 @@ func renderContract(task contractTask)string {
 		add("")
 		add("-")
 		add("")
-	}else{
+	} else {
 		add("## 작업 정의")
 		add("")
+		if !options.legacy && task.Background != "" {
+			add("### 배경 및 문제")
+			add("")
+			add(task.Background)
+			add("")
+		}
 		add("### 목표")
 		add("")
 		add(task.Goal)
+		if !options.legacy && (task.Requirements != "" || task.RolePolicy != nil) {
+			add("")
+			add("### 요구사항")
+			add("")
+			add(fallback(task.Requirements))
+			if task.RolePolicy != nil {
+				add("")
+				add(contractPolicyMarkdown(task.RolePolicy))
+			}
+		}
 		add("")
 	}
 	add("### 수용 기준")
 	add("")
-	for _,item:=range task.AcceptanceCriteria {add("- [ ] "+item)}
-	if task.Kind=="defined"{
+	for _, item := range task.AcceptanceCriteria {
+		add("- [ ] " + item)
+	}
+	if task.Kind == "defined" || (!options.legacy && task.Constraints != "") {
 		add("")
 		add("### 제약 및 보존 조건")
 		add("")
@@ -331,16 +408,123 @@ func renderContract(task contractTask)string {
 	add("## 검증")
 	add("")
 	add("-")
-	if task.SourceText!="" {
+	if task.SourceText != "" {
 		add("")
-		add("## 원천 전문 (변경 금지)")
+		add(contractSourceHeading)
 		add("")
-		sum:=sha256.Sum256([]byte(task.SourceText))
-		add("SHA-256: "+hex.EncodeToString(sum[:]))
+		add("SHA-256: " + contractSourceDigest(task.SourceText))
 		add("")
 		// Prefix every source line, including Markdown headings, to prevent
 		// source text from being mistaken for canonical contract sections.
-		for _,line:=range strings.Split(task.SourceText,"\n") {add("> "+line)}
+		for _, line := range strings.Split(task.SourceText, "\n") {
+			add("> " + line)
+		}
 	}
-	return strings.TrimRight(b.String(),"\n")+"\n"
+	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+const contractSourceHeading = "## 원천 전문 (변경 금지)"
+
+func contractSourceDigest(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+func contractPolicyMarkdown(policy *rolepolicy.Policy) string {
+	body, _ := json.MarshalIndent(policy, "", "  ")
+	return rolepolicy.Fence + string(body) + "\n```"
+}
+
+// Verify the actual section bodies and boundaries separately from rendering.
+// A digest of the rendered Markdown alone cannot detect a dropped input field.
+func verifyRenderedContract(task contractTask, markdown string) error {
+	definition := "## 작업 정의"
+	if task.Kind == "defined" {
+		definition = "## 요건 정의서"
+	}
+	_, afterDefinition, found := strings.Cut(markdown, "\n"+definition+"\n\n")
+	body, _, ended := strings.Cut(afterDefinition, "\n## 실행 정보\n")
+	if !found || !ended {
+		return errors.New("definition section missing")
+	}
+
+	body += "\n"
+	sections := make(map[string]string)
+	var heading string
+	var start, offset int
+	for _, line := range strings.SplitAfter(body, "\n") {
+		if strings.HasPrefix(line, "### ") || strings.HasPrefix(line, "#### ") {
+			if heading != "" {
+				sections[heading] = body[start:offset]
+			}
+			heading = strings.TrimSuffix(line, "\n")
+			if _, duplicate := sections[heading]; duplicate {
+				return fmt.Errorf("duplicate definition heading %q", heading)
+			}
+			start = offset + len(line)
+		}
+		offset += len(line)
+	}
+	if heading != "" {
+		sections[heading] = body[start:]
+	}
+
+	criteria := "- [ ] " + strings.Join(task.AcceptanceCriteria, "\n- [ ] ")
+	background, requirements, constraints := task.Background, task.Requirements, task.Constraints
+	if task.Kind == "defined" {
+		if background == "" {
+			background = "-"
+		}
+		if constraints == "" {
+			constraints = "-"
+		}
+	}
+	if requirements == "" && (task.Kind == "defined" || task.RolePolicy != nil) {
+		requirements = "-"
+	}
+	if task.RolePolicy != nil {
+		requirements += "\n\n" + contractPolicyMarkdown(task.RolePolicy)
+	}
+	for _, field := range []struct{ field, heading, value string }{
+		{"goal", "### 목표", task.Goal},
+		{"acceptance_criteria", "### 수용 기준", criteria},
+		{"background", "### 배경 및 문제", background},
+		{"requirements/role_policy", "### 요구사항", requirements},
+		{"constraints", "### 제약 및 보존 조건", constraints},
+	} {
+		rendered, present := sections[field.heading]
+		if field.value == "" && !present {
+			continue
+		}
+		if !present || rendered != "\n"+field.value+"\n\n" {
+			return fmt.Errorf("%s missing or changed in %s", field.field, field.heading)
+		}
+	}
+	return verifyContractSource(markdown, task.SourceText != "", contractSourceDigest(task.SourceText))
+}
+
+func verifyContractSource(markdown string, expected bool, digest string) error {
+	_, source, present := strings.Cut(markdown, "\n"+contractSourceHeading+"\n\n")
+	if !expected && !present {
+		return nil
+	}
+	if !expected || !present {
+		return errors.New("source_text section missing or unexpected")
+	}
+	header, quoted, found := strings.Cut(source, "\n\n")
+	if !found || header != "SHA-256: "+digest || !strings.HasSuffix(quoted, "\n") {
+		return errors.New("source_text digest or quotation header differs")
+	}
+	lines := strings.Split(strings.TrimSuffix(quoted, "\n"), "\n")
+	for i, line := range lines {
+		unquoted, ok := strings.CutPrefix(line, "> ")
+		if !ok {
+			return errors.New("source_text contains an unquoted line")
+		}
+		lines[i] = unquoted
+	}
+	if contractSourceDigest(strings.Join(lines, "\n")) != digest {
+		return errors.New("source_text differs after removing quotation prefixes")
+	}
+	return nil
 }

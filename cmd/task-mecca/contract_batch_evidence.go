@@ -383,6 +383,11 @@ func checkBatchCandidate(plan batchPlan, item batchTask, row backlog.Record, can
 	if digest != expected {
 		return "current registration contract or source differs from the registered original"
 	}
+	if item.SourceSHA256 != "" {
+		if err := verifyContractSource(row.RawMarkdown, true, item.SourceSHA256); err != nil {
+			return err.Error()
+		}
+	}
 	return ""
 }
 
@@ -390,11 +395,17 @@ func originalBatchDocument(manifest *contractManifest, item batchTask, index int
 	if manifest == nil || len(manifest.Tasks) <= index || manifest.Tasks[index].Key != item.Key {
 		return nil
 	}
-	raw := []byte(renderRegisteredContract(manifest.Tasks[index], item.ID, item.DependsOn))
-	if hashBatchBytes(raw) != item.ContentSHA256 {
-		return nil
+	task := manifest.Tasks[index]
+	raw := []byte(renderRegisteredContract(task, item.ID, item.DependsOn))
+	if hashBatchBytes(raw) == item.ContentSHA256 {
+		return raw
 	}
-	return raw
+
+	raw = []byte(renderLegacyRegisteredContract(task, item.ID, item.DependsOn))
+	if hashBatchBytes(raw) == item.ContentSHA256 {
+		return raw
+	}
+	return nil
 }
 
 func retainedBatchManifest(plan batchPlan) *contractManifest {

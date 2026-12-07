@@ -19,6 +19,23 @@ task-mecca contract help
 - 위험 입력(누락 goal/acceptance, 중복 key, 없는 dependency, cycle, 무효 URL, 외부 URL인데 source_text 누락, 원문과 충돌하는 canonical heading)은 계획 단계에서 거부한다.
 - 이 문서의 **validate/preview만** 등록이나 승인을 수행하지 않는다. 실제 등록은 아래 `contract plan/apply/status`를 사용하며 실행 승인은 별도 `contract decision`으로 기록한다.
 
+
+## 승인 필드 보존 기준
+
+| 입력 필드 | 미리보기와 등록 정본에서 확인할 위치 |
+| --- | --- |
+| `goal`, `acceptance_criteria` | Simple은 `작업 정의`, Defined는 `요건 정의서`. 목표의 줄바꿈과 기준의 문구·순서를 유지한다. 체크박스 접두어는 표시용이며 등록 후 체크 상태는 운영 기록이다. |
+| `constraints` | Simple·Defined의 `제약 및 보존 조건`. 제공된 제약은 여러 줄의 문구와 순서를 그대로 보존한다. 미입력 Simple은 섹션을 생략하며, 미입력 Defined는 `-`로 표시한다. |
+| `background`, `requirements`, `role_policy` | 각 종류의 정의 섹션 안에서 배경, 요구사항, 정책 블록을 보존한다. Simple의 선택 필드는 제공된 경우에 표시한다. |
+| `source_text` | `원천 전문 (변경 금지)`의 SHA-256과 인용 본문. 각 줄에서 생성된 `> ` 접두어 하나를 제거하면 기존 인용, Markdown 제목·목록, 빈 줄과 마지막 줄바꿈을 포함해 원래 UTF-8 텍스트가 복원된다. |
+| 제목, 외부키, 출처, 등록자, 요약, 태그, 선행 | 제목과 출처 등은 해당 표시에 있다. 미리보기의 `documents[].key`는 정본의 외부키가 되고 `<ID>`는 실제 ID가 된다. 태그 별칭은 활성 정식 이름으로, 선행 외부키는 계획된 ID로 변환된다. 등록 상태 문구는 실제 등록 단계를 표시한다. |
+
+`validate`와 `preview`는 정의 필드 및 원문 인용을 렌더링 결과에서 대조한다. 필드가 사라지거나 달라지면 `FIELD_PRESERVATION`으로 실패한다. `plan`과 `apply`도 정본을 쓰기 전에 같은 검사를 실행한다. 계획의 `content_sha256`은 예정 정본, `source_sha256`은 원문을 검증한다. 정상 등록 뒤 같은 요청·입력·계획을 재실행하면 기존 ID, 등록 파일과 사건을 확인하며 실행 승인 이력을 그대로 유지한다.
+
+계약 필드의 여러 줄, 목록과 인용 표기는 지원한다. `goal`, `background`, `requirements`, `constraints`에서 앞뒤 공백을 제거한 행이 `## `, `### ` 또는 `#### `로 시작하면 `HEADING_COLLISION`으로 거부한다. 이 접두어는 정본의 정의·수용 기준 등 구조 경계에 쓰인다. `source_text`에는 사용자 제목과 정본과 같은 제목을 모두 넣을 수 있다. 생성된 인용 접두어가 원문 제목을 정본의 구조와 구별한다.
+
+기존 완료 배치는 원래 계획과 증거를 유지한다. 예전 렌더링으로 만든 미완료 배치에서 정본 내용이 달라지는 경우에는 새 파일을 쓰기 전에 재조정을 요구한다. 지원하지 않는 플래그는 호출 오류다. 이미 성공한 handoff dispatch를 다른 증거로 덮어쓰는 요청은 append-only 보호에 따라 거부된다.
+
 ## JSON manifest 예시
 
 ```json

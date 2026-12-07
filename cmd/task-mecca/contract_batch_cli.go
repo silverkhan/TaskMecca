@@ -406,6 +406,9 @@ func makeContractBatchPlan(project, prefix, request string, m contractManifest, 
 		slugHash := hashBatchBytes([]byte(task.Key))[:10]
 		path := filepath.Join(folder, fmt.Sprintf("%06d.%s.item-%s.todo.md", number, id, slugHash))
 		content := renderRegisteredContract(task, id, deps)
+		if err := verifyRenderedContract(task, content); err != nil {
+			return plan, fmt.Errorf("FIELD_PRESERVATION %s: %w", task.Key, err)
+		}
 		item := batchTask{Key: task.Key, ID: id, Path: path, ContentSHA256: hashBatchBytes([]byte(content)), EventID: backlog.LifecycleEventID(id, "registered", "cli-batch:"+request+":"+task.Key), DependsOn: deps}
 		item.RegistrationSHA256, err = batchRegistrationDigest(content, id, task.Key)
 		if err != nil {
@@ -458,7 +461,13 @@ func safeBatchFolder(folder, project string) error {
 }
 
 func renderRegisteredContract(task contractTask, id string, deps []string) string {
-	source := renderContract(task)
+	return renderContractMarkdown(task, contractRenderOptions{id: id, dependencies: deps})
+}
+
+// Reconstruct historical evidence only. New plans render directly with the
+// assigned ID so replacement text can never change a manifest field.
+func renderLegacyRegisteredContract(task contractTask, id string, deps []string) string {
+	source := renderContractMarkdown(task, contractRenderOptions{legacy: true})
 	source = strings.Replace(source, "# <ID> ", "# "+id+" ", 1)
 	source = strings.Replace(source, "- 상태·결과: 등록 전 검토", "- 상태·결과: 등록됨", 1)
 	source = strings.Replace(source, "- 확인·후속: ID 및 선행관계는 실제 등록 시 확정", "- 확인·후속: 등록 완료; 실행 승인·구현 완료와 별개", 1)
@@ -570,9 +579,15 @@ func applyContractBatch(plan batchPlan, m contractManifest, admitted ...*registr
 	documents := make([][]byte, len(evidence.pending))
 	for n, i := range evidence.pending {
 		item := plan.Tasks[i]
-		raw := originalBatchDocument(&m, item, i)
-		digest, err := batchRegistrationDigest(string(raw), item.ID, item.Key)
-		if raw == nil || err != nil || digest != item.RegistrationSHA256 {
+		content := renderRegisteredContract(m.Tasks[i], item.ID, item.DependsOn)
+		if err := verifyRenderedContract(m.Tasks[i], content); err != nil {
+			r.Status, r.NextAction = "unknown", batchReconcileAction
+			r.Tasks[i].Error = fmt.Sprintf("FIELD_PRESERVATION %s: %v", item.Key, err)
+			return r
+		}
+		raw := []byte(content)
+		digest, err := batchRegistrationDigest(content, item.ID, item.Key)
+		if hashBatchBytes(raw) != item.ContentSHA256 || err != nil || digest != item.RegistrationSHA256 {
 			r.Status, r.NextAction = "unknown", batchReconcileAction
 			r.Tasks[i].Error = "manifest and journal do not reproduce the original registration document"
 			return r
