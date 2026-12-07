@@ -83,11 +83,14 @@ func CheckReporting(project, task string, role Role, attempt, assignment, handof
 		// The reminder must not suggest a runnable command for a different
 		// assignment, role or task. Actual report still enforces attribution.
 		validPath := role == RoleWorker && rolepolicy.WorkerPath(actual.AgentPath) || role == RoleReviewer && rolepolicy.ReviewerPath(actual.AgentPath)
-		if role == RoleReviewer && rolepolicy.WorkerPath(actual.AgentPath) {
-			raw, readErr := rolepolicy.TaskMarkdown(project, task)
-			if readErr == nil {
-				policy, _, policyErr := rolepolicy.Load(project, task, raw)
-				validPath = policyErr == nil && rolepolicy.MatchesReviewerOwner(policy, actual.AgentPath, actual.RuntimeAgentID)
+		if rolepolicy.WorkerPath(actual.AgentPath) {
+			policy, err := ReadAttributionPolicy(project, task)
+			if err != nil {
+				out.Diagnostic = err.Error()
+				return out
+			}
+			if rolepolicy.MatchesReviewerOwner(policy, actual.AgentPath, actual.RuntimeAgentID) {
+				validPath = role == RoleReviewer || Suggest(role, phase, 0).Type != Implementation
 			}
 		}
 		if actual.TaskID != task || !validPath || actual.BindingEvidence["assignment_id"] != assignment || (role == RoleReviewer && (assignment == "" || handoff != "")) {

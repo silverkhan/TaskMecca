@@ -21,7 +21,7 @@ func VerifyReviewPurpose(project string, p *rolepolicy.Policy, attempts []runtim
 	fail := func() (runtimeobs.Attempt, rolepolicy.Source, error) {
 		return runtimeobs.Attempt{}, rolepolicy.Source{}, errors.New("exact independent review purpose/task/native/assignment/source is unverified")
 	}
-	if p == nil || p.ReviewRequirement == nil || rolepolicy.ValidateRequirementScope(p) != nil || p.Reviewer.Role != string(e.Role) || (e.Role != RoleWorker && e.Role != RoleReviewer) || e.Type == Implementation {
+	if p == nil || p.ReviewRequirement == nil || rolepolicy.ValidateRequirementScope(p) != nil || (e.Role != RoleWorker && e.Role != RoleReviewer) || (e.Role == RoleWorker && p.Reviewer.Role != "worker") || e.Type == Implementation {
 		return fail()
 	}
 	d, err := p.ReviewRequirement.Decide()
@@ -37,6 +37,9 @@ func VerifyReviewPurpose(project string, p *rolepolicy.Policy, attempts []runtim
 		}
 	}
 	if count != 1 || actual.TaskID != e.TaskID || actual.BindingState != runtimeobs.BindingBound || !runtimeobs.HasObservedExecution(actual) || actual.Provider == "" || actual.SessionID == "" || actual.SessionID != e.AgentID || actual.RuntimeAgentID != e.AgentID || actual.AgentPath != p.Reviewer.AgentPath || actual.SessionID != p.Reviewer.NativeID || p.Implementation.NativeID == actual.SessionID || actual.BindingEvidence["assignment_id"] != e.AssignmentID || e.AssignmentID == "" || (e.Provider != "" && e.Provider != actual.Provider) || (e.SessionID != "" && e.SessionID != actual.SessionID) {
+		return fail()
+	}
+	if e.Role == RoleReviewer && !rolepolicy.MatchesReviewerOwner(p, actual.AgentPath, actual.SessionID) {
 		return fail()
 	}
 	count = 0

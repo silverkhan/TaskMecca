@@ -3,6 +3,7 @@ package activity
 import (
     "errors"
     "fmt"
+    "os"
     "strings"
 
     "github.com/silverkhan/TaskMecca/internal/runtimeobs"
@@ -19,10 +20,24 @@ func ValidateAttribution(e Event, attempts []runtimeobs.Attempt, assignments []r
 	return validateAttribution(e, attempts, assignments, nil)
 }
 
-// ValidateReviewerAttribution permits a Worker-shaped path only when the
-// current policy designates that exact bound actor as the Reviewer.
-func ValidateReviewerAttribution(e Event, attempts []runtimeobs.Attempt, assignments []runtimeobs.Assignment, policy *rolepolicy.Policy) error {
+// ValidatePolicyAttribution uses the exact current Reviewer owner in addition
+// to the canonical runtime binding and assignment.
+func ValidatePolicyAttribution(e Event, attempts []runtimeobs.Attempt, assignments []runtimeobs.Assignment, policy *rolepolicy.Policy) error {
 	return validateAttribution(e, attempts, assignments, policy)
+}
+
+// ReadAttributionPolicy loads the canonical task policy for Activity role
+// checks. Projects with legacy Activity and no task document have no policy.
+func ReadAttributionPolicy(project, task string) (*rolepolicy.Policy, error) {
+	raw, err := rolepolicy.TaskMarkdown(project, task)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	policy, _, err := rolepolicy.Load(project, task, raw)
+	return policy, err
 }
 
 func validateAttribution(e Event, attempts []runtimeobs.Attempt, assignments []runtimeobs.Assignment, reviewerPolicy *rolepolicy.Policy) error {
@@ -58,7 +73,7 @@ func validateAttribution(e Event, attempts []runtimeobs.Attempt, assignments []r
     case found.AgentPath=="/root/registrar":expectedRole=string(RoleRegistrar)
     case found.AgentPath=="/root/controller":expectedRole=string(RoleController)
     case strings.HasPrefix(found.AgentPath,"/root/controller/sub-"):expectedRole=string(RoleSubController)
-    case rolepolicy.ReviewerPath(found.AgentPath), rolepolicy.MatchesReviewerOwner(reviewerPolicy, found.AgentPath, found.RuntimeAgentID):expectedRole=string(RoleReviewer)
+    case rolepolicy.ReviewerPath(found.AgentPath), (e.Role == RoleReviewer || e.Type == Implementation) && rolepolicy.MatchesReviewerOwner(reviewerPolicy, found.AgentPath, found.RuntimeAgentID):expectedRole=string(RoleReviewer)
     case strings.HasPrefix(found.AgentPath,"/root/controller/"):expectedRole=string(RoleWorker)
     }
     if expectedRole==""||string(e.Role)!=expectedRole{return deny("role does not match bound agent path")}

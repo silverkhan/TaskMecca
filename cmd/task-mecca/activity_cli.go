@@ -462,7 +462,7 @@ func runActivityCLI(args []string, out, errOut io.Writer) int {
 				return fmt.Errorf("Reviewer Activity requires current execution authorization and structured review policy")
 			}
 			p := decision.RolePolicy
-			if err := activity.ValidateReviewerAttribution(e, reviewRuntime.Attempts, assignments, p); err != nil {
+			if err := activity.ValidatePolicyAttribution(e, reviewRuntime.Attempts, assignments, p); err != nil {
 				return err
 			}
 			assessment, err := handoff.AssessReviewerPolicy(root, e.TaskID, e.RuntimeAttemptID, p.Workspace, time.Now().UTC())
@@ -494,13 +494,17 @@ func runActivityCLI(args []string, out, errOut io.Writer) int {
 			if err != nil {
 				return err
 			}
-			return activity.ValidateReviewerAttribution(e, currentRuntime.Attempts, currentAssignments, fresh.RolePolicy)
+			return activity.ValidatePolicyAttribution(e, currentRuntime.Attempts, currentAssignments, fresh.RolePolicy)
 		case activity.RoleWorker:
 			assignments, err := runtimeobs.ListAssignments(root)
 			if err != nil {
 				return fmt.Errorf("assignment evidence unavailable: %w", err)
 			}
-			return activity.ValidateAttribution(e, runtimeLedger.Attempts, assignments)
+			policy, err := activity.ReadAttributionPolicy(root, e.TaskID)
+			if err != nil {
+				return fmt.Errorf("Activity role policy unavailable: %w", err)
+			}
+			return activity.ValidatePolicyAttribution(e, runtimeLedger.Attempts, assignments, policy)
 		case activity.RoleRegistrar:
 			observed := false
 			for _, a := range runtimeLedger.Attempts {

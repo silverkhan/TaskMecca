@@ -31,8 +31,8 @@ func Suggest(role Role,event string,round int)Advice {
         advice.Type=Handoff
     case "recovery","recovery_started":
         advice.Type=Recovery
-    case "review","review_started","review_rejected","review_accepted":
-        if role==RoleController||role==RoleSubController {
+    case "review","review_started","review_rejected","review_accepted","review_needs_changes":
+        if role==RoleController||role==RoleSubController||role==RoleReviewer {
             if round>0{advice.Type=ControllerReReview}else{advice.Type=ControllerReview}
         }
     }

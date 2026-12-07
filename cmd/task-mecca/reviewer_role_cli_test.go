@@ -58,6 +58,11 @@ func TestA90RepairControllerCLIStillRequiresActualClaim(t *testing.T) {
 // substitute a helper-level attribution result for an Activity recording.
 func a90RepairReviewerFixture(t *testing.T, approved bool) (string, string, *rolepolicy.Policy) {
 	t.Helper()
+	return reviewerActivityFixture(t, approved, "/root/controller/reviewer/raichyu")
+}
+
+func reviewerActivityFixture(t *testing.T, approved bool, reviewerPath string) (string, string, *rolepolicy.Policy) {
+	t.Helper()
 	project, source := makeDecisionFixture(t), t.TempDir()
 	if out, err := exec.Command("git", "init", "-q", source).CombinedOutput(); err != nil {
 		t.Fatal(string(out), err)
@@ -65,7 +70,7 @@ func a90RepairReviewerFixture(t *testing.T, approved bool) (string, string, *rol
 	if err := os.WriteFile(filepath.Join(source, "source.go"), []byte("package candidate\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	p := &rolepolicy.Policy{SchemaVersion: 1, Method: "worker", Workspace: source, Scope: []string{"source.go"}, Implementation: rolepolicy.Owner{Role: "worker", AgentPath: "/root/controller/isanghaessi", NativeID: "implementation-native"}, Operational: rolepolicy.Owner{Role: "controller", AgentPath: "/root/controller"}, Reviewer: rolepolicy.Owner{Role: "reviewer", AgentPath: "/root/controller/reviewer/raichyu", NativeID: "review-native"}, ReviewRequirement: &rolepolicy.ReviewRequirement{Scope: []string{"source.go"}, Rationale: "authority boundary requires independent review", Risk: rolepolicy.ReviewRisk{Impact: "high", Complexity: "complex", Reversibility: "difficult", Verifiability: "limited", BehaviorChanged: true, ExplicitRequired: true, TrustBoundary: true}}}
+	p := &rolepolicy.Policy{SchemaVersion: 1, Method: "worker", Workspace: source, Scope: []string{"source.go"}, Implementation: rolepolicy.Owner{Role: "worker", AgentPath: "/root/controller/isanghaessi", NativeID: "implementation-native"}, Operational: rolepolicy.Owner{Role: "controller", AgentPath: "/root/controller"}, Reviewer: rolepolicy.Owner{Role: rolepolicy.Role(reviewerPath), AgentPath: reviewerPath, NativeID: "review-native"}, ReviewRequirement: &rolepolicy.ReviewRequirement{Scope: []string{"source.go"}, Rationale: "authority boundary requires independent review", Risk: rolepolicy.ReviewRisk{Impact: "high", Complexity: "complex", Reversibility: "difficult", Verifiability: "limited", BehaviorChanged: true, ExplicitRequired: true, TrustBoundary: true}}}
 	raw, _ := json.Marshal(p)
 	body := filepath.Join(t.TempDir(), "policy.md")
 	if err := os.WriteFile(body, []byte(rolepolicy.Fence+string(raw)+"\n```"), 0600); err != nil {
@@ -333,10 +338,64 @@ func TestA99NamedWorkerReviewPurposeUsesActualCLIAndPinsSource(t *testing.T) {
 		}
 	}
 	implementation = append(implementation, "--event-id", "actual-prior-implementation")
-	if code, _, msg := invokeActivity(t, implementation...); code != 0 {
-		t.Fatal("original Worker attribution changed", code, msg)
+	if code, _, msg := invokeActivity(t, implementation...); code == 0 || !strings.Contains(msg, "role does not match") {
+		t.Fatal("policy-designated Reviewer acquired Worker implementation attribution", code, msg)
+	}
+	// Preserve the self-review gate for implementations recorded under older
+	// role handling, before this write path rejected the misattribution.
+	prior := event
+	prior.EventID = "historical-implementation"
+	prior.Action = activity.Switch
+	prior.Type = activity.Implementation
+	prior.TaskRevision = ""
+	prior.ContractSHA256 = ""
+	prior.OccurredAt = time.Now().UTC()
+	prior.RecordedAt = prior.OccurredAt
+	if applied, err := (activity.Ledger{Project: project}).Apply(prior); err != nil || !applied {
+		t.Fatalf("historical implementation fixture: applied=%t err=%v", applied, err)
 	}
 	if code, _, msg := call("switch", "self-review-trace", true); code == 0 || !strings.Contains(msg, "independent review") {
 		t.Fatal("actual prior implementation became independent self-review", code, msg)
+	}
+}
+
+
+func TestA117WorkerShapedReviewerCannotReportImplementation(t *testing.T) {
+	project, _, _ := reviewerActivityFixture(t, true, "/root/controller/raichyu")
+	now := time.Now()
+	common := []string{"report", "B-1", "--project", project, "--agent", "review-native",
+		"--attempt", "review-run", "--assignment", "review-assignment", "--evidence", "isolated reviewer activity", "--json"}
+	workerReport := append(append([]string{}, common...), "--role", "worker", "--event", "implementation_started", "--event-id", "misattributed")
+	if code, _, msg := invokeActivity(t, workerReport...); code == 0 || !strings.Contains(msg, "role does not match") {
+		t.Fatalf("implementation attributed to reviewer: %d %s", code, msg)
+	}
+	if req := activity.CheckReporting(project, "B-1", activity.RoleWorker, "review-run", "review-assignment", "", "implementation_started", now); req.Status != "unverified" {
+		t.Fatalf("Worker report reminder issued to Reviewer: %+v", req)
+	}
+	reviewerReport := append(append([]string{}, common...), "--role", "reviewer", "--event", "review_started", "--event-id", "review-start-a117")
+	if code, response, msg := invokeActivity(t, reviewerReport...); code != 0 || response["recorded"] != true {
+		t.Fatalf("exact reviewer report rejected: %d %v %s", code, response, msg)
+	}
+
+	end := runtimeobs.ExecutionEvent{
+		EventKind: "state", AttemptID: "review-run", Provider: "codex", SessionID: "review-native",
+		RuntimeAgentID: "review-native", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		State: runtimeobs.StateCompleted, Terminal: true, EvidenceSource: runtimeobs.EvidenceHook, ObservationQuality: runtimeobs.QualityObserved,
+	}
+	if err := runtimeobs.AppendExecutionEvent(project, end); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := activity.RecordTerminal(project, end); err != nil || !changed {
+		t.Fatalf("Reviewer terminal close: changed=%t err=%v", changed, err)
+	}
+	if changed, err := activity.RecordTerminal(project, end); err != nil || changed {
+		t.Fatalf("Reviewer terminal retry: changed=%t err=%v", changed, err)
+	}
+	rows, err := (activity.Ledger{Project: project}).List("B-1")
+	if err != nil || len(rows) != 2 || rows[1].Role != activity.RoleReviewer || rows[1].Action != activity.Abandon {
+		t.Fatalf("unexpected reviewer activity: %+v err=%v", rows, err)
+	}
+	if summary := activity.Summarize("B-1", rows); summary.OpenActivities != 0 || summary.AgentTimeMillis != 0 {
+		t.Fatalf("Reviewer terminal closure must be unmeasured: %+v", summary)
 	}
 }

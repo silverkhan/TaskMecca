@@ -65,6 +65,7 @@ func RecordTerminal(project string, hook runtimeobs.ExecutionEvent) (bool, error
 		when = completed
 	}
 	var role Role
+	legacyWorkerReviewer := false
 	switch {
 	case bound.AgentPath == "/root/controller":
 		role = RoleController
@@ -76,6 +77,16 @@ func RecordTerminal(project string, hook runtimeobs.ExecutionEvent) (bool, error
 		role = RoleReviewer
 	case strings.HasPrefix(bound.AgentPath, "/root/controller/"):
 		role = RoleWorker
+		if rolepolicy.WorkerPath(bound.AgentPath) {
+			policy, err := ReadAttributionPolicy(project, bound.TaskID)
+			if err != nil {
+				return false, err
+			}
+			if rolepolicy.MatchesReviewerOwner(policy, bound.AgentPath, bound.RuntimeAgentID) {
+				legacyWorkerReviewer = true
+				role = RoleReviewer
+			}
+		}
 	default:
 		return false, nil
 	}
@@ -94,7 +105,8 @@ func RecordTerminal(project string, hook runtimeobs.ExecutionEvent) (bool, error
 	var active *Event
 	for i := len(rows) - 1; i >= 0; i-- {
 		r := &rows[i]
-		if r.Role == role && r.AgentID == bound.RuntimeAgentID && r.RuntimeAttemptID == hook.AttemptID && r.Action != Correct {
+		roleMatches := r.Role == role || (legacyWorkerReviewer && r.Role == RoleWorker)
+		if roleMatches && r.AgentID == bound.RuntimeAgentID && r.RuntimeAttemptID == hook.AttemptID && r.Action != Correct {
 			if r.Action == Start || r.Action == Switch {
 				active = r
 			}

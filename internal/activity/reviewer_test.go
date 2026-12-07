@@ -65,7 +65,7 @@ func TestA117ReviewerActivityUsesExactPolicyOwnerForWorkerPath(t *testing.T) {
 			case "self review":
 				reviewPolicy.Implementation.NativeID = candidate.AgentID
 			}
-			if err := ValidateReviewerAttribution(candidate, []runtimeobs.Attempt{attempt}, assignments, &reviewPolicy); (err == nil) != want {
+			if err := ValidatePolicyAttribution(candidate, []runtimeobs.Attempt{attempt}, assignments, &reviewPolicy); (err == nil) != want {
 				t.Fatalf("attributed=%t err=%v", err == nil, err)
 			}
 		})
