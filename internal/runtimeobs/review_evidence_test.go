@@ -178,6 +178,12 @@ func TestG9ReviewFormsRequireExactPublication(t *testing.T) {
 		{name: "invalid inline blocks reference", final: "TASK_MECCA_REVIEW {malformed}\n" + ref, code: "exact_native_review_result_missing_or_ambiguous", present: true},
 		{name: "duplicate authority", final: inline + "\n" + inline, code: "exact_native_review_result_missing_or_ambiguous", present: true},
 		{name: "malformed authoritative inline", final: "TASK_MECCA_REVIEW", code: "review_inline_declaration_invalid", present: true},
+		{name: "tab inline alone", final: "TASK_MECCA_REVIEW\t{malformed}", code: "review_inline_declaration_invalid", present: true},
+		{name: "tab inline plus authority", final: "TASK_MECCA_REVIEW\t{malformed}\n" + inline, code: "exact_native_review_result_missing_or_ambiguous", present: true},
+		{name: "tab reference alone", final: "TASK_MECCA_REVIEW_REF\t{malformed}", code: "review_reference_invalid", present: true},
+		{name: "tab reference plus authority", final: "TASK_MECCA_REVIEW_REF\t{malformed}\n" + inline, code: "exact_native_review_result_missing_or_ambiguous", present: true},
+		{name: "no separator", final: "TASK_MECCA_REVIEW{malformed}", code: "review_inline_declaration_invalid", present: true},
+		{name: "different marker", final: "TASK_MECCA_REVIEW_EXAMPLE {example}"},
 		{name: "verdict conflict", final: "Verdict: needs_changes\n" + ref, code: "structured_review_conflicts_with_native_verdict", present: true, read: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

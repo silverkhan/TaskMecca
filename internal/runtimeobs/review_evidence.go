@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/silverkhan/TaskMecca/internal/rolepolicy"
 )
@@ -385,6 +387,26 @@ func ReadWorkflowReviewFinals(ctx context.Context, project string, a Attempt, ta
 	return workflowNativeFinalStatements(raw, a.SessionID, turn)
 }
 
+// Detect the authority token even if its required ASCII separator is missing.
+func reviewPublication(line, marker string) (string, bool) {
+	token := strings.TrimSuffix(marker, " ")
+	tail, found := strings.CutPrefix(line, token)
+	if !found {
+		return "", false
+	}
+	if tail != "" {
+		next, _ := utf8.DecodeRuneInString(tail)
+		if unicode.IsLetter(next) || unicode.IsDigit(next) || next == '_' {
+			return "", false
+		}
+	}
+	payload, canonical := strings.CutPrefix(line, marker)
+	if !canonical {
+		return "", true
+	}
+	return payload, true
+}
+
 // Resolve distinguishes absence from invalid declared authority. A present
 // malformed or conflicting inline/ref marker always blocks fallback.
 func (answers WorkflowReviewFinals) Resolve(task, reportSHA, attempt string, read func(rolepolicy.ReviewReference) (rolepolicy.ReviewStatement, error)) (rolepolicy.ReviewStatement, *rolepolicy.ReviewReference, bool, error) {
@@ -394,14 +416,13 @@ func (answers WorkflowReviewFinals) Resolve(task, reportSHA, attempt string, rea
 	for _, answer := range answers {
 		for _, line := range strings.Split(answer, "\n") {
 			line = strings.TrimSpace(line)
-			switch {
-			case line == strings.TrimSpace(rolepolicy.ReviewMarker), strings.HasPrefix(line, rolepolicy.ReviewMarker):
-				inline = strings.TrimPrefix(line, rolepolicy.ReviewMarker)
-				isReference = false
-				declarations++
-			case line == strings.TrimSpace(rolepolicy.ReviewReferenceMarker), strings.HasPrefix(line, rolepolicy.ReviewReferenceMarker):
-				reference = strings.TrimPrefix(line, rolepolicy.ReviewReferenceMarker)
+			if payload, declared := reviewPublication(line, rolepolicy.ReviewReferenceMarker); declared {
+				reference = payload
 				isReference = true
+				declarations++
+			} else if payload, declared := reviewPublication(line, rolepolicy.ReviewMarker); declared {
+				inline = payload
+				isReference = false
 				declarations++
 			}
 		}
