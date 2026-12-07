@@ -201,35 +201,11 @@ func runContractBatchCLI(action string, args []string, out, stderr io.Writer) (e
 		fmt.Fprintln(stderr, "manifest must contain one JSON document")
 		return 2
 	}
-	findings := validateContractManifest(manifest)
-	for i, t := range manifest.Tasks {
-		if !safeBatchKey.MatchString(t.Key) {
-			findings = append(findings, contractFinding{Code: "INVALID_KEY", Path: fmt.Sprintf("tasks[%d].key", i), Message: "use stable ASCII source keys without spaces or newlines"})
-		}
-	}
-	if len(findings) > 0 {
-		result := contractResult{Status: "invalid", TaskCount: len(manifest.Tasks), Findings: findings, Written: false}
-		return emitContractResult(result, *asJSON, out, stderr, 2)
-	}
-	// Reuse the project's active canonical taxonomy; never silently create tags.
-	for i := range manifest.Tasks {
-		for j, tag := range manifest.Tasks[i].Tags {
-			answer, tagErr := backlog.TagResolve(abs, tag)
-			if tagErr != nil {
-				fmt.Fprintln(stderr, tagErr)
-				return 2
-			}
-			found, _ := answer["found"].(bool)
-			definition, _ := answer["tag"].(backlog.TagDefinition)
-			if !found || definition.Status != "active" {
-				fmt.Fprintf(stderr, "UNKNOWN_TAG tasks[%d].tags[%d]: %q must resolve to an active project tag\n", i, j, tag)
-				return 2
-			}
-			manifest.Tasks[i].Tags[j] = definition.Canonical
-		}
-	}
 	manifestHash := hashBatchBytes(raw)
 	if action == "plan" {
+		if code := validateContractBatchInput(abs, &manifest, *asJSON, out, stderr); code != 0 {
+			return code
+		}
 		plan, err := makeContractBatchPlan(abs, *prefix, *requestID, manifest, manifestHash)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
@@ -262,7 +238,29 @@ func runContractBatchCLI(action string, args []string, out, stderr io.Writer) (e
 		return 1
 	}
 	plan, err := readBatchPlan(path)
-	if errors.Is(err, os.ErrNotExist) {
+	newPlan := errors.Is(err, os.ErrNotExist)
+	var completedReplay *batchResult
+	if !newPlan {
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if plan.ManifestSHA256 != manifestHash || plan.Prefix != *prefix || plan.PlanDigest != *expect || plan.Project != abs || plan.RequestID != *requestID {
+			fmt.Fprintln(stderr, "IDEMPOTENCY_CONFLICT: request already used different manifest, project, prefix or plan digest")
+			return 3
+		}
+		// Exact, fully registered replays use the original durable evidence.
+		// Current input rules apply only when registration can still write.
+		if evidence := batchStatus(plan); evidence.Status == "success" {
+			completedReplay = &evidence
+		}
+	}
+	if completedReplay == nil {
+		if code := validateContractBatchInput(abs, &manifest, *asJSON, out, stderr); code != 0 {
+			return code
+		}
+	}
+	if newPlan {
 		plan, err = makeContractBatchPlan(abs, *prefix, *requestID, manifest, manifestHash)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
@@ -276,12 +274,6 @@ func runContractBatchCLI(action string, args []string, out, stderr io.Writer) (e
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-	} else if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	} else if plan.ManifestSHA256 != manifestHash || plan.Prefix != *prefix || plan.PlanDigest != *expect || plan.Project != abs || plan.RequestID != *requestID {
-		fmt.Fprintln(stderr, "IDEMPOTENCY_CONFLICT: request already used with different manifest, project, prefix or plan digest")
-		return 3
 	}
 	collection.phase("registration_apply")
 	collection.bestEffort = !*requireCollection && *collectionProject == ""
@@ -294,7 +286,12 @@ func runContractBatchCLI(action string, args []string, out, stderr io.Writer) (e
 			return 1
 		}
 	}
-	result := applyContractBatch(plan, manifest, collection)
+	var result batchResult
+	if completedReplay != nil {
+		result = *completedReplay
+	} else {
+		result = applyContractBatch(plan, manifest, collection)
+	}
 	collection.linkRegisteredItems(plan, result)
 	resultCode := 0
 	if result.Status != "success" {
@@ -321,6 +318,37 @@ func runContractBatchCLI(action string, args []string, out, stderr io.Writer) (e
 	}
 	if result.Status != "success" {
 		return 3
+	}
+	return 0
+}
+
+func validateContractBatchInput(project string, manifest *contractManifest, asJSON bool, out, stderr io.Writer) int {
+	findings := validateContractManifest(*manifest)
+	for i, t := range manifest.Tasks {
+		if !safeBatchKey.MatchString(t.Key) {
+			findings = append(findings, contractFinding{Code: "INVALID_KEY", Path: fmt.Sprintf("tasks[%d].key", i), Message: "use stable ASCII source keys without spaces or newlines"})
+		}
+	}
+	if len(findings) > 0 {
+		result := contractResult{Status: "invalid", TaskCount: len(manifest.Tasks), Findings: findings, Written: false}
+		return emitContractResult(result, asJSON, out, stderr, 2)
+	}
+	// Reuse the project's active canonical taxonomy; never silently create tags.
+	for i := range manifest.Tasks {
+		for j, tag := range manifest.Tasks[i].Tags {
+			answer, tagErr := backlog.TagResolve(project, tag)
+			if tagErr != nil {
+				fmt.Fprintln(stderr, tagErr)
+				return 2
+			}
+			found, _ := answer["found"].(bool)
+			definition, _ := answer["tag"].(backlog.TagDefinition)
+			if !found || definition.Status != "active" {
+				fmt.Fprintf(stderr, "UNKNOWN_TAG tasks[%d].tags[%d]: %q must resolve to an active project tag\n", i, j, tag)
+				return 2
+			}
+			manifest.Tasks[i].Tags[j] = definition.Canonical
+		}
 	}
 	return 0
 }

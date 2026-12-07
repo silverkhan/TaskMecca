@@ -333,8 +333,17 @@ func TestAgentOperationalE2E_DispatchReceiptIsAppendOnly(t *testing.T) {
 }
 
 func TestAgentOperationalE2E_LegacyPlanEvidence(t *testing.T) {
-	for _, alreadyApplied := range []bool{false, true} {
-		t.Run(fmt.Sprintf("applied=%t", alreadyApplied), func(t *testing.T) {
+	for _, scenario := range []struct {
+		name           string
+		alreadyApplied bool
+		headingField   string
+	}{
+		{name: "pending"},
+		{name: "applied", alreadyApplied: true},
+		{name: "applied with heading in summary", alreadyApplied: true, headingField: "summary"},
+		{name: "applied with heading in registrant", alreadyApplied: true, headingField: "registered_by"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
 			t.Setenv("TASK_MECCA_HOME", t.TempDir())
 			project := t.TempDir()
 			if err := os.Mkdir(filepath.Join(project, "_task_mecca"), 0755); err != nil {
@@ -343,6 +352,15 @@ func TestAgentOperationalE2E_LegacyPlanEvidence(t *testing.T) {
 			task := contractTask{
 				Key: "fixture:legacy", Title: "과거 계약", Kind: "simple", Goal: "목표",
 				AcceptanceCriteria: []string{"보존"}, Constraints: "예전 정본에서는 누락",
+			}
+			const headingValue = "기존 값\n\n### 보존된 제목\n"
+			switch scenario.headingField {
+			case "summary":
+				task.Kind = "defined"
+				task.Summary = headingValue
+			case "registered_by":
+				task.Kind = "defined"
+				task.RegisteredBy = headingValue
 			}
 			manifest := contractManifest{SchemaVersion: 1, Tasks: []contractTask{task}}
 			raw, err := json.Marshal(manifest)
@@ -353,6 +371,17 @@ func TestAgentOperationalE2E_LegacyPlanEvidence(t *testing.T) {
 			if err := os.WriteFile(input, raw, 0600); err != nil {
 				t.Fatal(err)
 			}
+			if scenario.headingField != "" {
+				code, primary, diagnostic := qaContract(t, "plan", "--project", project, "--input", input, "--request-id", "fresh", "--json")
+				var validation contractResult
+				decodeErr := json.Unmarshal(primary, &validation)
+				if code != 2 || decodeErr != nil || len(validation.Findings) != 1 ||
+					validation.Findings[0].Code != "HEADING_COLLISION" ||
+					validation.Findings[0].Path != "tasks[0]."+scenario.headingField {
+					t.Fatalf("new registration must enforce current heading rules: code=%d result=%+v %v %s", code, validation, decodeErr, diagnostic)
+				}
+			}
+
 			const request = "fixture-legacy"
 			plan, err := makeContractBatchPlan(project, "B", request, manifest, hashBatchBytes(raw))
 			if err != nil {
@@ -369,7 +398,7 @@ func TestAgentOperationalE2E_LegacyPlanEvidence(t *testing.T) {
 			if err := writeBatchPlan(batchJournalPath(project, request), plan); err != nil {
 				t.Fatal(err)
 			}
-			if alreadyApplied {
+			if scenario.alreadyApplied {
 				if err := os.MkdirAll(plan.Folder, 0755); err != nil {
 					t.Fatal(err)
 				}
@@ -385,7 +414,7 @@ func TestAgentOperationalE2E_LegacyPlanEvidence(t *testing.T) {
 			}
 
 			actual, readErr := os.ReadFile(item.Path)
-			if alreadyApplied {
+			if scenario.alreadyApplied {
 				if code != 0 || result.Status != "success" || !result.Tasks[0].LifecycleRecorded ||
 					readErr != nil || string(actual) != legacy {
 					t.Fatal("legacy registered evidence was rejected or rewritten")
