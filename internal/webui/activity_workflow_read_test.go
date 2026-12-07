@@ -123,3 +123,26 @@ func TestActivityWorkflowSettlesMeasurementAtOfficialCompletion(t *testing.T) {
 		t.Fatalf("reopened workflow lost live observation: %+v, %+v", reopened.Axis, reopened.Measurement)
 	}
 }
+
+func TestActivityReadPayloadExcludesLateReviewFromSettledSummary(t *testing.T) {
+	project := t.TempDir()
+	const task = "A-116"
+	start := time.Date(2026, 12, 7, 1, 0, 0, 0, time.UTC)
+	closed := start.Add(2 * time.Minute)
+	facts := []activity.LifecycleFact{
+		{EventID: "registered", TaskID: task, Kind: "registered", OccurredAt: start, RecordedAt: start},
+		{EventID: "completed", TaskID: task, Kind: "completed", OccurredAt: closed, RecordedAt: closed},
+	}
+	late := activity.Event{
+		EventID: "late-review", TaskID: task, Role: activity.RoleController, Action: activity.Stop,
+		Type: activity.ControllerReview, ReviewOutcome: "accepted", OccurredAt: closed.Add(-time.Second),
+		RecordedAt: closed.Add(time.Second),
+	}
+	payload := activityReadPayload(project, task, []activity.Event{late}, facts, 0, closed.Add(time.Minute))
+	if got := payload["review_report"].(activity.ReviewReport).Accepted; got != 0 {
+		t.Fatalf("late review changed settled report: accepted=%d", got)
+	}
+	if got := payload["events"].([]activity.Event); len(got) != 1 || got[0].EventID != late.EventID {
+		t.Fatalf("late evidence disappeared from raw events: %+v", got)
+	}
+}

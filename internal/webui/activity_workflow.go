@@ -37,8 +37,9 @@ func activityReadPayload(project, task string, events []activity.Event, facts []
 	boundaries = workflowBoundariesAt(boundaries, now)
 	facts = workflowFactsAt(facts, now)
 	cutoff := activity.WorkflowCompletionCutoff(task, facts, now)
-	summary := activity.SummarizeWithOperationSources(task, workflowActivityAt(events, cutoff), workflowBoundariesAt(boundaries, cutoff))
-	return map[string]any{"task_id": task, "events": events, "summary": summary, "test_report": activity.SummarizeTests(summary.Segments), "review_report": activity.SummarizeReviews(events, summary.Segments), "lifecycle_coverage": activity.SummarizeLifecycle(task, workflowFactsAt(facts, cutoff), summary.Segments), "lifecycle_findings": findings, "workflow": readActivityWorkflowFrom(project, task, events, summary, facts, boundaries, boundaryErr, now)}
+	confirmedEvents := workflowActivityAt(events, cutoff)
+	summary := activity.SummarizeWithOperationSources(task, confirmedEvents, workflowBoundariesAt(boundaries, cutoff))
+	return map[string]any{"task_id": task, "events": events, "summary": summary, "test_report": activity.SummarizeTests(summary.Segments), "review_report": activity.SummarizeReviews(confirmedEvents, summary.Segments), "lifecycle_coverage": activity.SummarizeLifecycle(task, workflowFactsAt(facts, cutoff), summary.Segments), "lifecycle_findings": findings, "workflow": readActivityWorkflowFrom(project, task, events, summary, facts, boundaries, boundaryErr, now)}
 }
 
 func workflowActivityAt(events []activity.Event, now time.Time) []activity.Event {
