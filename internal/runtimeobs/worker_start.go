@@ -136,7 +136,7 @@ func observeRoleStart(in WorkerStart, now time.Time, observe func(string, T3Sele
 			return fail(err)
 		}
 	}
-	bound, err := BindRuntimeAgentForAssignment(project, in.AssignmentID, in.Selector.RuntimeAgentID, "", now)
+	bound, err := bindRuntimeAgent(project, in.Selector.RuntimeAgentID, assignment.TaskID, assignment.AgentPath, "", assignment.AssignmentID, out.Attempt.AttemptID, now)
 	if err != nil {
 		return fail(err)
 	}

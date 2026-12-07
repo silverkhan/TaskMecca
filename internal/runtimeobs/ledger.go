@@ -48,33 +48,33 @@ const (
 )
 
 type ExecutionEvent struct {
-	RootName *RootNameObservation `json:"root_name,omitempty"`
-	NativeReceipt      *T3Receipt         `json:"native_receipt,omitempty"`
-	EventID            string             `json:"event_id"`
-	EventKind          string             `json:"event_kind"`
-	ObservedAt         string             `json:"observed_at"`
-	AttemptID          string             `json:"attempt_id"`
-	Provider           string             `json:"provider,omitempty"`
-	SessionID          string             `json:"session_id,omitempty"`
-	SessionName        string             `json:"session_name,omitempty"`
-	SessionTitle       string             `json:"session_title,omitempty"`
-	TurnID             string             `json:"turn_id,omitempty"`
-	RuntimeAgentID     string             `json:"runtime_agent_id,omitempty"`
-	AgentType          string             `json:"agent_type,omitempty"`
-	State              CanonicalState     `json:"state,omitempty"`
-	Terminal           bool               `json:"terminal,omitempty"`
-	HookEventName      string             `json:"hook_event_name,omitempty"`
-	ToolName           string             `json:"tool_name,omitempty"`
-	ToolUseID          string             `json:"tool_use_id,omitempty"`
-	Reason             string             `json:"reason,omitempty"`
-	EvidenceSource     EvidenceSource     `json:"evidence_source"`
-	ObservationQuality ObservationQuality `json:"observation_quality"`
-	RawSHA256          string             `json:"raw_sha256,omitempty"`
-	TaskID             string             `json:"task_id,omitempty"`
-	AgentPath          string             `json:"agent_path,omitempty"`
-	ParentAttemptID    string             `json:"parent_attempt_id,omitempty"`
-	BindingSource      string             `json:"binding_source,omitempty"`
-	BindingEvidence    map[string]string  `json:"binding_evidence,omitempty"`
+	RootName           *RootNameObservation `json:"root_name,omitempty"`
+	NativeReceipt      *T3Receipt           `json:"native_receipt,omitempty"`
+	EventID            string               `json:"event_id"`
+	EventKind          string               `json:"event_kind"`
+	ObservedAt         string               `json:"observed_at"`
+	AttemptID          string               `json:"attempt_id"`
+	Provider           string               `json:"provider,omitempty"`
+	SessionID          string               `json:"session_id,omitempty"`
+	SessionName        string               `json:"session_name,omitempty"`
+	SessionTitle       string               `json:"session_title,omitempty"`
+	TurnID             string               `json:"turn_id,omitempty"`
+	RuntimeAgentID     string               `json:"runtime_agent_id,omitempty"`
+	AgentType          string               `json:"agent_type,omitempty"`
+	State              CanonicalState       `json:"state,omitempty"`
+	Terminal           bool                 `json:"terminal,omitempty"`
+	HookEventName      string               `json:"hook_event_name,omitempty"`
+	ToolName           string               `json:"tool_name,omitempty"`
+	ToolUseID          string               `json:"tool_use_id,omitempty"`
+	Reason             string               `json:"reason,omitempty"`
+	EvidenceSource     EvidenceSource       `json:"evidence_source"`
+	ObservationQuality ObservationQuality   `json:"observation_quality"`
+	RawSHA256          string               `json:"raw_sha256,omitempty"`
+	TaskID             string               `json:"task_id,omitempty"`
+	AgentPath          string               `json:"agent_path,omitempty"`
+	ParentAttemptID    string               `json:"parent_attempt_id,omitempty"`
+	BindingSource      string               `json:"binding_source,omitempty"`
+	BindingEvidence    map[string]string    `json:"binding_evidence,omitempty"`
 }
 
 type Transition struct {
@@ -372,7 +372,7 @@ func bindAttempt(project, attemptID, taskID, agentPath, source, parentAttemptID 
 // identity resolves to exactly one live attempt. It deliberately refuses
 // ambiguous matches instead of correlating by time order.
 func BindRuntimeAgent(project, runtimeAgentID, taskID, agentPath, parentAttemptID string, now time.Time) (Attempt, error) {
-	return bindRuntimeAgent(project, runtimeAgentID, taskID, agentPath, parentAttemptID, "", now)
+	return bindRuntimeAgent(project, runtimeAgentID, taskID, agentPath, parentAttemptID, "", "", now)
 }
 
 // BindRuntimeAgentForAssignment carries the dispatch identifier into the
@@ -382,10 +382,10 @@ func BindRuntimeAgentForAssignment(project, assignmentID, runtimeAgentID, parent
 	if err != nil {
 		return Attempt{}, err
 	}
-	return bindRuntimeAgent(project, runtimeAgentID, assignment.TaskID, assignment.AgentPath, parentAttemptID, assignment.AssignmentID, now)
+	return bindRuntimeAgent(project, runtimeAgentID, assignment.TaskID, assignment.AgentPath, parentAttemptID, assignment.AssignmentID, "", now)
 }
 
-func bindRuntimeAgent(project, runtimeAgentID, taskID, agentPath, parentAttemptID, assignmentID string, now time.Time) (Attempt, error) {
+func bindRuntimeAgent(project, runtimeAgentID, taskID, agentPath, parentAttemptID, assignmentID, expectedAttempt string, now time.Time) (Attempt, error) {
 	release, lockErr := lockHookEvents(project)
 	if lockErr != nil {
 		return Attempt{}, lockErr
@@ -404,6 +404,9 @@ func bindRuntimeAgent(project, runtimeAgentID, taskID, agentPath, parentAttemptI
 		if attempt.RuntimeAgentID == runtimeAgentID && !attempt.Terminal {
 			matches = append(matches, attempt)
 		}
+	}
+	if expectedAttempt != "" && (len(matches) != 1 || matches[0].AttemptID != expectedAttempt) {
+		return Attempt{}, errors.New("observed START episode is no longer the unique active attempt")
 	}
 	if len(matches) > 1 {
 		return Attempt{}, fmt.Errorf("runtime agent %s matches %d live attempts; refusing ambiguous binding", runtimeAgentID, len(matches))

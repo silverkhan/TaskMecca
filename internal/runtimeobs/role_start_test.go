@@ -305,3 +305,42 @@ func TestA117FormalReviewerUsesPolicyBeforeBinding(t *testing.T) {
 		})
 	}
 }
+
+func TestA117AssignmentBindingDoesNotFollowReplacementEpisode(t *testing.T) {
+	project := t.TempDir()
+	now := time.Now().UTC()
+	path := "/root/controller/naong"
+	assignment, err := RecordAssignment(project, "review-assignment", "A-117", path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []struct {
+		attempt string
+		state   CanonicalState
+	}{
+		{"observed-episode", StateCompleted},
+		{"replacement-episode", StateRunning},
+	} {
+		if err := AppendExecutionEvent(project, ExecutionEvent{
+			EventKind: "state", AttemptID: state.attempt, ObservedAt: now.Format(time.RFC3339Nano),
+			Provider: "codex", SessionID: "review-native", RuntimeAgentID: "review-native",
+			State: state.state, Terminal: state.state == StateCompleted,
+			EvidenceSource: EvidenceHook, ObservationQuality: QualityObserved,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = bindRuntimeAgent(project, "review-native", assignment.TaskID, path, "", assignment.AssignmentID, "observed-episode", now)
+	if err == nil || !strings.Contains(err.Error(), "unique active attempt") {
+		t.Fatalf("binding followed a replacement episode: %v", err)
+	}
+	ledger, err := BuildLedger(project, 0, now)
+	if err != nil || len(ledger.Attempts) != 2 {
+		t.Fatalf("unexpected ledger: %+v err=%v", ledger, err)
+	}
+	for _, a := range ledger.Attempts {
+		if a.BindingState == BindingBound {
+			t.Fatalf("assignment written despite rejected START: %+v", a)
+		}
+	}
+}
