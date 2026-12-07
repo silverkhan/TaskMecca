@@ -4,6 +4,7 @@ import (
 	stdcontext "context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -492,5 +493,39 @@ func TestWorkflowSameRootReviewKeepsScopedVerdictSeparateFromGitRevision(t *test
 	c.link.Policy.Review = &review
 	if got := workflowReadReviewFiles(project, statement.TaskID, c.link, roots); got.digest != "" {
 		t.Fatal("same-root evidence outside the canonical handoff-evidence directory was read")
+	}
+}
+
+func TestWorkflowReviewReadbackFailureKeepsUnknownWithSanitizedCode(t *testing.T) {
+	terminal := time.Now().Add(-time.Second)
+	result := &activity.WorkflowReviewResult{Verdict: "accepted", EvidenceSource: "native_review_reference"}
+	for _, tc := range []struct {
+		name        string
+		providerErr error
+		verified    *activity.WorkflowReviewResult
+		wantCode    string
+	}{
+		{name: "official proof remains observed", verified: result},
+		{name: "unavailable provider", providerErr: errors.New("private launch error"), wantCode: "native_readback_unavailable"},
+		{name: "unverified provider episode relation", providerErr: &rolepolicy.ReviewCollectionError{Code: "review_provider_turn_link_unverified"}, wantCode: "provider_turn_link_unverified"},
+		{name: "completed provider reply with no authority"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, code := workflowVerifyReviewPublication(terminal, func() (runtimeobs.WorkflowReviewFinals, error) {
+				return nil, tc.providerErr
+			}, func(runtimeobs.WorkflowReviewFinals) *activity.WorkflowReviewResult {
+				return tc.verified
+			})
+			if got != tc.verified || code != tc.wantCode {
+				t.Fatalf("wrong publication status: result=%+v code=%q", got, code)
+			}
+		})
+	}
+	_, code := workflowVerifyReviewPublication(time.Time{}, func() (runtimeobs.WorkflowReviewFinals, error) {
+		t.Fatal("a nonterminal attempt must not initiate provider proof")
+		return nil, nil
+	}, func(runtimeobs.WorkflowReviewFinals) *activity.WorkflowReviewResult { return nil })
+	if code != "" {
+		t.Fatalf("nonterminal result reported dependency failure: %q", code)
 	}
 }

@@ -489,6 +489,7 @@ func workflowReviewProgressFrom(project, task, raw string, events []activity.Eve
 
 	const maxNewProofs = 96
 	checkedProofs := map[workflowReviewProofKey]bool{}
+	readbackFailures := map[string]string{}
 	for _, c := range workflowReviewRound(candidates, previous.cursor) {
 		if report := workflowReviewAt(current.verified[c.key], c.link, c.boundAt, now); report != nil {
 			publish(report)
@@ -507,7 +508,10 @@ func workflowReviewProgressFrom(project, task, raw string, events []activity.Eve
 		if files.digest == "" || workflowReviewKeyFor(c.link, c.attempt, files, c.terminal, c.implementationAttempt, c.contractSHA) != c.key {
 			continue
 		}
-		report := workflowVerifyReviewCandidate(ctx, project, task, c, files, roots, commitExists)
+		report, readbackCode := workflowVerifyReviewCandidate(ctx, project, task, c, files, roots, commitExists)
+		if readbackCode != "" {
+			readbackFailures[c.attempt.AttemptID] = readbackCode
+		}
 		if report == nil {
 			continue
 		}
@@ -560,6 +564,23 @@ func workflowReviewProgressFrom(project, task, raw string, events []activity.Eve
 		}
 	}
 	out.UnverifiedCount = out.LinkedCount - len(out.Reviews)
+	if len(readbackFailures) > 0 {
+		for _, review := range out.Reviews {
+			delete(readbackFailures, review.AttemptID)
+		}
+		affected := map[string]int{}
+		for _, code := range readbackFailures {
+			affected[code]++
+		}
+		for _, code := range []string{"provider_turn_link_unverified", "native_readback_unavailable"} {
+			if count := affected[code]; count > 0 {
+				out.Diagnostics = append(out.Diagnostics, activity.WorkflowReviewDiagnostic{
+					Stage: "native_episode", Code: code, AffectedCount: count,
+				})
+			}
+		}
+		out.RefreshIncomplete = out.RefreshIncomplete || len(out.Diagnostics) > 0
+	}
 	latest := links[len(links)-1]
 	revisionCtx, cancelRevision := stdcontext.WithTimeout(stdcontext.Background(), 400*time.Millisecond)
 	defer cancelRevision()

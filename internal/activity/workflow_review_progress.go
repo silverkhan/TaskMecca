@@ -5,17 +5,24 @@ import "time"
 // WorkflowReviewProgress keeps review outcomes, source revisions and
 // verification reports separate from elapsed Activity and task lifecycle.
 type WorkflowReviewProgress struct {
-	LinkedCount       int                     `json:"linked_count,omitempty"`
-	UnverifiedCount   int                     `json:"unverified_count,omitempty"`
-	RefreshIncomplete bool                    `json:"refresh_incomplete,omitempty"`
-	Status            string                  `json:"status"`
-	CompletedCount    *int                    `json:"completed_count,omitempty"`
-	Reviews           []WorkflowReviewResult  `json:"reviews"`
-	LatestReviewed    *WorkflowReviewResult   `json:"latest_reviewed,omitempty"`
-	Implementation    *WorkflowSourceRevision `json:"implementation,omitempty"`
-	ReviewState       string                  `json:"current_revision_review_state"`
-	CurrentReview     *WorkflowVerification   `json:"current_revision_review,omitempty"`
-	DBVerification    *WorkflowVerification   `json:"db_verification,omitempty"`
+	LinkedCount       int                        `json:"linked_count,omitempty"`
+	UnverifiedCount   int                        `json:"unverified_count,omitempty"`
+	RefreshIncomplete bool                       `json:"refresh_incomplete,omitempty"`
+	Diagnostics       []WorkflowReviewDiagnostic `json:"diagnostics,omitempty"`
+	Status            string                     `json:"status"`
+	CompletedCount    *int                       `json:"completed_count,omitempty"`
+	Reviews           []WorkflowReviewResult     `json:"reviews"`
+	LatestReviewed    *WorkflowReviewResult      `json:"latest_reviewed,omitempty"`
+	Implementation    *WorkflowSourceRevision    `json:"implementation,omitempty"`
+	ReviewState       string                     `json:"current_revision_review_state"`
+	CurrentReview     *WorkflowVerification      `json:"current_revision_review,omitempty"`
+	DBVerification    *WorkflowVerification      `json:"db_verification,omitempty"`
+}
+
+type WorkflowReviewDiagnostic struct {
+	Stage         string `json:"stage"`
+	Code          string `json:"code"`
+	AffectedCount int    `json:"affected_count"`
 }
 
 type WorkflowReviewResult struct {

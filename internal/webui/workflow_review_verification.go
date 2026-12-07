@@ -86,12 +86,33 @@ func latestReviewTime(a, b time.Time) time.Time {
 	return b
 }
 
-func workflowVerifyReviewCandidate(ctx stdcontext.Context, project, task string, c workflowReviewCandidate, files workflowReviewFiles, roots []string, commitExists func(string, string) bool) *activity.WorkflowReviewResult {
-	var finals runtimeobs.WorkflowReviewFinals
-	if !c.terminal.IsZero() {
-		finals, _ = runtimeobs.ReadWorkflowReviewFinals(ctx, project, c.attempt, task, c.terminal)
+func workflowVerifyReviewCandidate(ctx stdcontext.Context, project, task string, c workflowReviewCandidate, files workflowReviewFiles, roots []string,
+	commitExists func(string, string) bool) (*activity.WorkflowReviewResult, string) {
+	return workflowVerifyReviewPublication(c.terminal, func() (runtimeobs.WorkflowReviewFinals, error) {
+		return runtimeobs.ReadWorkflowReviewFinals(ctx, project, c.attempt, task, c.terminal)
+	}, func(finals runtimeobs.WorkflowReviewFinals) *activity.WorkflowReviewResult {
+		return workflowVerifyReviewFinals(ctx, project, task, c, files, roots, commitExists, finals)
+	})
+}
+
+func workflowVerifyReviewPublication(terminal time.Time, read func() (runtimeobs.WorkflowReviewFinals, error),
+	verify func(runtimeobs.WorkflowReviewFinals) *activity.WorkflowReviewResult) (*activity.WorkflowReviewResult, string) {
+	if terminal.IsZero() {
+		return verify(nil), ""
 	}
-	return workflowVerifyReviewFinals(ctx, project, task, c, files, roots, commitExists, finals)
+	finals, err := read()
+	if err != nil {
+		finals = nil
+	}
+	report := verify(finals)
+	if err == nil || report != nil {
+		return report, ""
+	}
+	var episode *rolepolicy.ReviewCollectionError
+	if errors.As(err, &episode) && episode.Code == "review_provider_turn_link_unverified" {
+		return nil, "provider_turn_link_unverified"
+	}
+	return nil, "native_readback_unavailable"
 }
 
 func workflowVerifyReviewFinals(ctx stdcontext.Context, project, task string, c workflowReviewCandidate, files workflowReviewFiles, roots []string,
