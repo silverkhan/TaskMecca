@@ -131,6 +131,11 @@ func observeRoleStart(in WorkerStart, now time.Time, observe func(string, T3Sele
 			return fail(fmt.Errorf("role_policy_hold: %s; resume: %s", view.Reason, view.ResumeWhen))
 		}
 	}
+	if role == "reviewer" {
+		if err := verifyReviewerAssignment(project, assignment, out.Attempt); err != nil {
+			return fail(err)
+		}
+	}
 	bound, err := BindRuntimeAgentForAssignment(project, in.AssignmentID, in.Selector.RuntimeAgentID, "", now)
 	if err != nil {
 		return fail(err)
@@ -142,4 +147,24 @@ func observeRoleStart(in WorkerStart, now time.Time, observe func(string, T3Sele
 	out.Status = "bound"
 	out.Stage = "activity_reporting"
 	return out, nil
+}
+
+func verifyReviewerAssignment(project string, requested Assignment, actual Attempt) error {
+	if actual.BindingState == BindingBound {
+		if actual.TaskID != requested.TaskID || actual.AgentPath != requested.AgentPath ||
+			actual.BindingEvidence["assignment_id"] != requested.AssignmentID {
+			return errors.New("reviewer_assignment_mismatch: the observed episode is bound to a different assignment")
+		}
+		return nil
+	}
+	assignments, err := ListAssignments(project)
+	if err != nil {
+		return err
+	}
+	for _, assignment := range assignments {
+		if assignment.TaskID == requested.TaskID && assignment.AgentPath == requested.AgentPath && assignment.AssignmentID != requested.AssignmentID {
+			return errors.New("reviewer_assignment_ambiguous: multiple assignments for the current task and reviewer path; verify the original dispatch and exact binding")
+		}
+	}
+	return nil
 }

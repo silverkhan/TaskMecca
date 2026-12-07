@@ -225,7 +225,7 @@ func TestA117WorkerShapedReviewerReachesExactHostScope(t *testing.T) {
 }
 
 func TestA117FormalReviewerUsesPolicyBeforeBinding(t *testing.T) {
-	for _, path := range []string{"/root/controller/naong", "/root/controller/reviewer/naong"} {
+	for _, path := range []string{"/root/controller/raichyu", "/root/controller/reviewer/raichyu"} {
 		t.Run(path, func(t *testing.T) {
 			in, store, _, now := roleFixture(t, "worker")
 			in.Role = "reviewer"
@@ -284,6 +284,23 @@ func TestA117FormalReviewerUsesPolicyBeforeBinding(t *testing.T) {
 			bound, err := observeRoleCollection(in, now.Add(time.Second), store.verifyRoleScope, observe)
 			if err != nil || bound.Status != "bound" || bound.Attempt.TaskID != in.TaskID || bound.Attempt.BindingEvidence["assignment_id"] != in.AssignmentID {
 				t.Fatalf("exact reviewer not admitted: %+v err=%v", bound, err)
+			}
+			alternate := in
+			alternate.AssignmentID = "alternate-review-assignment"
+			otherAssignment, err := RecordAssignment(project, alternate.AssignmentID, alternate.TaskID, path, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyReviewerAssignment(project, otherAssignment, rejected.Attempt); err == nil || !strings.Contains(err.Error(), "reviewer_assignment_ambiguous") {
+				t.Fatalf("unbound same-path assignments not held: %v", err)
+			}
+			rejectedRetry, err := observeRoleCollection(alternate, now.Add(2*time.Second), store.verifyRoleScope, observe)
+			if err == nil || rejectedRetry.Stage != "binding" || !strings.Contains(err.Error(), "reviewer_assignment_mismatch") {
+				t.Fatalf("alternate assignment accepted: %+v err=%v", rejectedRetry, err)
+			}
+			retry, err := observeRoleCollection(in, now.Add(3*time.Second), store.verifyRoleScope, observe)
+			if err != nil || retry.Attempt.AttemptID != bound.Attempt.AttemptID || retry.Attempt.BindingEvidence["assignment_id"] != in.AssignmentID {
+				t.Fatalf("exact bound retry did not survive: %+v err=%v", retry, err)
 			}
 		})
 	}
