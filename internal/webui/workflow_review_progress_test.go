@@ -317,3 +317,180 @@ func TestWorkflowLinkedReviewVerdictAgreement(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkflowPinnedReviewUsesExactContractAndImplementationRound(t *testing.T) {
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewer, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		output, err := exec.Command("git", append([]string{"-C", project}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("fixture Git error: %v: %s", err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	git("init", "-q")
+	product := []byte("original scoped product\n")
+	if err := os.WriteFile(filepath.Join(project, "source.txt"), product, 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "source.txt")
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture")
+	commit := git("rev-parse", "HEAD")
+	reportPath := filepath.Join(reviewer, "review.md")
+	report := []byte("Verdict: accepted\nReviewed commit: " + commit + "\n")
+	if err := os.WriteFile(reportPath, report, 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(report))
+	statement := rolepolicy.ReviewStatement{
+		TaskID: "B-2", ReviewerAttemptID: "reviewer-run", ImplementationNativeID: "worker-native",
+		ReportSHA256: digest, Result: "accepted",
+		Source: rolepolicy.Source{Files: map[string]string{"source.txt": fmt.Sprintf("%x", sha256.Sum256(product))}},
+	}
+	companion, err := json.Marshal(map[string]rolepolicy.ReviewStatement{"TASK_MECCA_REVIEW": statement})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reviewer, "review.json"), companion, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := workflowReviewCandidate{
+		link: rolepolicy.WorkflowReviewLink{
+			ID: "review-link", LinkedAt: time.Now(), Policy: rolepolicy.Policy{
+				Workspace: project, Scope: []string{"source.txt"}, Implementation: rolepolicy.Owner{NativeID: "worker-native"},
+				Review: &rolepolicy.Review{AttemptID: statement.ReviewerAttemptID, ReportFile: reportPath, SourceWorkspace: project, SourceCommit: commit, ReportSHA256: digest},
+			},
+		},
+		attempt:  runtimeobs.Attempt{TaskID: statement.TaskID, AttemptID: statement.ReviewerAttemptID, RuntimeAgentID: "reviewer-native"},
+		terminal: time.Now().Add(-time.Minute), implementationAttempt: "worker-run", contractSHA: strings.Repeat("a", 64),
+	}
+	ref, err := json.Marshal(rolepolicy.ReviewReference{
+		Path: "review.json", SHA256: fmt.Sprintf("%x", sha256.Sum256(companion)),
+		ImplementationAttemptID: c.implementationAttempt, ContractSHA256: c.contractSHA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finals := runtimeobs.WorkflowReviewFinals{rolepolicy.ReviewReferenceMarker + string(ref)}
+	roots := []string{project, reviewer}
+	files := workflowReadReviewFiles(project, statement.TaskID, c.link, roots)
+	ctx := stdcontext.Background()
+	verify := func(candidate workflowReviewCandidate, finals runtimeobs.WorkflowReviewFinals) *activity.WorkflowReviewResult {
+		return workflowVerifyReviewFinals(ctx, project, statement.TaskID, candidate, files, roots, func(string, string) bool { return true }, finals)
+	}
+	got := verify(c, finals)
+	if got == nil || got.Verdict != "accepted" || got.EvidenceSource != "native_review_reference" || got.Commit != commit {
+		t.Fatalf("exact native reference projected incorrectly: %+v", got)
+	}
+	oldKey := workflowReviewKeyFor(c.link, c.attempt, files, c.terminal, c.implementationAttempt, c.contractSHA)
+	for _, fields := range [][2]string{{"worker-new-round", c.contractSHA}, {c.implementationAttempt, strings.Repeat("b", 64)}} {
+		changed := c
+		changed.implementationAttempt, changed.contractSHA = fields[0], fields[1]
+		if key := workflowReviewKeyFor(changed.link, changed.attempt, files, changed.terminal, changed.implementationAttempt, changed.contractSHA); key == oldKey {
+			t.Fatal("changed authority reused the cached proof key")
+		}
+		if got := verify(changed, finals); got != nil {
+			t.Fatalf("stale authority projected as current: %+v", got)
+		}
+	}
+	if got := verify(c, append(finals, "TASK_MECCA_REVIEW malformed")); got != nil {
+		t.Fatalf("malformed inline was bypassed: %+v", got)
+	}
+}
+
+func TestWorkflowSameRootReviewKeepsScopedVerdictSeparateFromGitRevision(t *testing.T) {
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command("git", "-C", project, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("initialize fixture Git worktree: %v: %s", err, output)
+	}
+	evidence := filepath.Join(project, "_task_mecca", "data", "handoff-evidence", "historical-direct-review")
+	if err := os.MkdirAll(evidence, 0700); err != nil {
+		t.Fatal(err)
+	}
+	productPath := filepath.Join(project, "source.txt")
+	product := []byte("scope from the accepted review\n")
+	if err := os.WriteFile(productPath, product, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reportPath := filepath.Join(evidence, "review.md")
+	report := []byte("Verdict: accepted\n")
+	if err := os.WriteFile(reportPath, report, 0600); err != nil {
+		t.Fatal(err)
+	}
+	statement := rolepolicy.ReviewStatement{
+		TaskID: "B-2", ReviewerAttemptID: "reviewer-run", ImplementationNativeID: "worker-native",
+		ReportSHA256: fmt.Sprintf("%x", sha256.Sum256(report)), Result: "accepted",
+		Source: rolepolicy.Source{Files: map[string]string{"source.txt": fmt.Sprintf("%x", sha256.Sum256(product))}},
+	}
+	inline, err := json.Marshal(statement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := workflowReviewCandidate{
+		link: rolepolicy.WorkflowReviewLink{
+			ID: "review-link", LinkedAt: time.Now(), Policy: rolepolicy.Policy{
+				Workspace: project, Scope: []string{"source.txt"}, Implementation: rolepolicy.Owner{NativeID: "worker-native"},
+				Review: &rolepolicy.Review{AttemptID: statement.ReviewerAttemptID, ReportFile: reportPath, SourceWorkspace: project},
+			},
+		},
+		attempt:  runtimeobs.Attempt{TaskID: statement.TaskID, AttemptID: statement.ReviewerAttemptID, RuntimeAgentID: "reviewer-native"},
+		terminal: time.Now().Add(-time.Minute),
+	}
+	roots := []string{project}
+	files := workflowReadReviewFiles(project, statement.TaskID, c.link, roots)
+	if !files.sameRootNative || files.digest != statement.ReportSHA256 || files.typedRoot {
+		t.Fatalf("same-root native evidence was shadowed: %+v", files)
+	}
+	finals := runtimeobs.WorkflowReviewFinals{rolepolicy.ReviewMarker + string(inline)}
+	check := func(candidate workflowReviewCandidate, finals runtimeobs.WorkflowReviewFinals) *activity.WorkflowReviewResult {
+		return workflowVerifyReviewFinals(stdcontext.Background(), project, statement.TaskID, candidate, files, roots, func(string, string) bool { return false }, finals)
+	}
+	got := check(c, finals)
+	if got == nil || got.Verdict != "accepted" || got.Commit != "" || got.EvidenceSource != "native_review_scoped_source" {
+		t.Fatalf("exact reviewed snapshot did not yield a scoped verdict: %+v", got)
+	}
+	if got := check(c, runtimeobs.WorkflowReviewFinals{"Accepted. [Report](review.md)"}); got != nil {
+		t.Fatalf("same-root prose claimed authority: %+v", got)
+	}
+	if got := check(c, runtimeobs.WorkflowReviewFinals{"TASK_MECCA_REVIEW malformed"}); got != nil {
+		t.Fatalf("malformed authority projected a result: %+v", got)
+	}
+	wrongRound := c
+	wrongRound.attempt.AttemptID = "previous-round"
+	if got := check(wrongRound, finals); got != nil {
+		t.Fatalf("wrong reviewer round projected a result: %+v", got)
+	}
+	pinned := c
+	review := *pinned.link.Policy.Review
+	review.SourceCommit = strings.Repeat("a", 40)
+	pinned.link.Policy.Review = &review
+	if got := check(pinned, finals); got != nil {
+		t.Fatalf("unverified Git revision fell back to scoped verdict: %+v", got)
+	}
+	if err := os.WriteFile(productPath, []byte("changed snapshot"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := check(c, finals); got != nil {
+		t.Fatalf("changed product reconstructed an old result: %+v", got)
+	}
+	wrongRoot := filepath.Join(project, "review.md")
+	if err := os.WriteFile(wrongRoot, report, 0600); err != nil {
+		t.Fatal(err)
+	}
+	review = *c.link.Policy.Review
+	review.ReportFile = wrongRoot
+	c.link.Policy.Review = &review
+	if got := workflowReadReviewFiles(project, statement.TaskID, c.link, roots); got.digest != "" {
+		t.Fatal("same-root evidence outside the canonical handoff-evidence directory was read")
+	}
+}

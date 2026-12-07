@@ -43,6 +43,20 @@ func TestA78RoleApprovalIsSeparateAndDigestBound(t *testing.T) {
 	if code != 3 || !strings.Contains(out.String(), "exact_task_attempt_required") {
 		t.Fatal(code, out.String(), errs.String())
 	}
+	var gate struct {
+		OK         bool                        `json:"ok"`
+		Collection rolepolicy.ReviewCollection `json:"review_collection"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &gate); err != nil {
+		t.Fatal(err)
+	}
+	d := gate.Collection
+	if gate.OK || d.Status != "unknown" || d.Stage != "implementation" ||
+		d.Code != "exact_task_attempt_required" || d.Field != "implementation_attempt" ||
+		len(d.Verified) != 1 || d.Verified[0] != "current_contract_revision" || d.Unresolved == "" || d.Next == "" {
+		t.Fatalf("missing failure-only structured evidence: %+v", gate)
+	}
+
 }
 
 func TestA78ManifestKeepsStructuredPolicyAndOriginalSource(t *testing.T) {

@@ -91,8 +91,15 @@ func runRolePolicyCLI(args []string, out, stderr io.Writer) int {
 		assessment, e = handoff.AssessPolicy(*project, *task, *attempt, *workspace, *review, time.Now())
 	}
 	result := map[string]any{"execution_authorized": decision.ExecutionAuthorized, "role_policy": assessment, "ok": e == nil && decision.ExecutionAuthorized}
+	if assessment.ReviewCollection != nil {
+		result["review_collection"] = assessment.ReviewCollection
+	}
 	if e != nil {
-		result["error"] = e.Error()
+		if assessment.ReviewCollection != nil {
+			result["error"] = assessment.ReviewCollection.Code
+		} else {
+			result["error"] = e.Error()
+		}
 	}
 	if !decision.ExecutionAuthorized {
 		result["authorization_error"] = "existing_execution_authorization_required"

@@ -247,17 +247,25 @@ func ValidateReview(task string, implementation, reviewer Identity, p *Policy, s
 	if p.Reviewer.AgentPath != "" && p.Reviewer.AgentPath != reviewer.AgentPath {
 		return "unknown", errors.New("reviewer_path_mismatch")
 	}
-	// Older supported receipts named a Worker at this exact review-purpose
-	// path. Keep that stored identity, without admitting it to fresh formal
-	// Reviewer dispatch (EvaluateReviewer) or changing Role/WorkerPath.
-	historicalWorker := p.Reviewer.Role == "worker" &&
-		p.Reviewer.AgentPath == "/root/controller/reviewer" && reviewer.AgentPath == p.Reviewer.AgentPath &&
-		p.ReviewRequirement == nil && p.Review != nil && p.Review.AttemptID == reviewer.AttemptID
-	if !historicalWorker && (p.Reviewer.Role != Role(reviewer.AgentPath) || p.Reviewer.Role == "unknown") {
+	if !ReviewRoleMatches(p, reviewer) {
 		return "unknown", errors.New("reviewer_role_mismatch")
 	}
-	if statement.Result != "accepted" || reportSHA == "" || reportSHA != statement.ReportSHA256 || len(statement.Source.Files) == 0 || len(current.Files) == 0 || statement.Source.Digest() != current.Digest() {
-		return "unknown", errors.New("review_result_report_or_source_changed")
+	switch {
+	case statement.Result != "accepted":
+		return "unknown", &ReviewCollectionError{
+			Stage: "verdict", Code: "review_result_not_accepted", Field: "result",
+			Next: "Resolve the review findings and obtain a new independent review of the resulting product source.",
+		}
+	case reportSHA == "" || reportSHA != statement.ReportSHA256:
+		return "unknown", &ReviewCollectionError{
+			Stage: "report", Code: "review_declaration_report_sha256_mismatch", Field: "report_sha256",
+			Next: "Verify the original policy-linked Markdown byte digest and its declaration.",
+		}
+	case len(statement.Source.Files) == 0 || len(current.Files) == 0 || statement.Source.Digest() != current.Digest():
+		return "unknown", &ReviewCollectionError{
+			Stage: "source", Code: "review_declaration_source_mismatch", Field: "source.files",
+			Next: "Compare the original declared and current exact scoped file digests. Changed product input requires independent review.",
+		}
 	}
 	for path := range current.Files {
 		if !Covers(p.Scope, path) {

@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/silverkhan/TaskMecca/internal/activity"
@@ -129,6 +130,7 @@ type workflowReviewFiles struct {
 	digest              string
 	typedRoot           bool
 	companionMissing    bool
+	sameRootNative      bool
 }
 
 func workflowReadReviewFiles(project, task string, link rolepolicy.WorkflowReviewLink, roots []string) workflowReviewFiles {
@@ -139,7 +141,18 @@ func workflowReadReviewFiles(project, task string, link rolepolicy.WorkflowRevie
 	}
 	root := workflowReportWorktree(r.ReportFile, roots)
 	typed := root != "" && workflowReportWorktree(filepath.Join(p.Workspace, "HEAD"), roots) == p.Workspace
-	if !typed && project != "" && markdownPath == r.ReportFile {
+	sameRootNative := root == p.Workspace && root != ""
+	if sameRootNative {
+		// A registered canonical project can contain both product and
+		// separately owned operational review evidence. Admit only the
+		// exact linked Markdown beneath its configured evidence directory.
+		if root != project || markdownPath != r.ReportFile {
+			return workflowReviewFiles{}
+		}
+		evidenceRoot := filepath.Join(project, "_task_mecca", "data", "handoff-evidence")
+		root = workflowReportWorktree(r.ReportFile, []string{evidenceRoot})
+		typed = false
+	} else if !typed && project != "" && markdownPath == r.ReportFile {
 		root = workflowOfficialReportRoot(project, task, r.AttemptID, r.ReportFile, roots)
 	}
 	if root == "" || root == p.Workspace {
@@ -155,7 +168,7 @@ func workflowReadReviewFiles(project, task string, link rolepolicy.WorkflowRevie
 	}
 	digest := sha256.Sum256(markdown)
 	return workflowReviewFiles{markdown: markdown, companion: companion, digest: hex.EncodeToString(digest[:]),
-		typedRoot: typed, companionMissing: os.IsNotExist(err)}
+		typedRoot: typed, companionMissing: os.IsNotExist(err), sameRootNative: sameRootNative}
 }
 
 func workflowTypedReviewResult(task string, link rolepolicy.WorkflowReviewLink, files workflowReviewFiles, attempt runtimeobs.Attempt) *activity.WorkflowReviewResult {
@@ -338,13 +351,27 @@ func workflowReviewProgressFrom(project, task, raw string, events []activity.Eve
 	linkedAttempts := map[string]bool{}
 	implemented := map[string]bool{}
 	boundImplementers := map[string]time.Time{}
+	type implementationBinding struct {
+		at time.Time
+		id string
+	}
+	currentImplementers := map[string]implementationBinding{}
 	for _, a := range attempts {
 		if a.TaskID == task && a.BindingState == runtimeobs.BindingBound && runtimeobs.HasObservedExecution(a) &&
 			counts[a.AttemptID] == 1 {
 			key := a.AgentPath + "\x00" + a.RuntimeAgentID
 			at := workflowBindingAt(a, now)
-			if !at.IsZero() && a.BindingEvidence["assignment_id"] != "" && (boundImplementers[key].IsZero() || at.Before(boundImplementers[key])) {
+			if at.IsZero() || a.BindingEvidence["assignment_id"] == "" {
+				continue
+			}
+			if boundImplementers[key].IsZero() || at.Before(boundImplementers[key]) {
 				boundImplementers[key] = at
+			}
+			current := currentImplementers[key]
+			if at.After(current.at) {
+				currentImplementers[key] = implementationBinding{at, a.AttemptID}
+			} else if at.Equal(current.at) {
+				currentImplementers[key] = implementationBinding{at: at}
 			}
 		}
 	}
@@ -404,6 +431,9 @@ func workflowReviewProgressFrom(project, task, raw string, events []activity.Eve
 	}
 	out.LinkedCount = len(linkedAttempts)
 	var candidates []workflowReviewCandidate
+	loadContractSHA := sync.OnceValues(func() (string, error) {
+		return rolepolicy.ReviewContractDigest(project, task, raw)
+	})
 	for i := len(links) - 1; i >= 0 && ctx.Err() == nil; i-- {
 		link := links[i]
 		p, r := link.Policy, link.Policy.Review
@@ -411,7 +441,8 @@ func workflowReviewProgressFrom(project, task, raw string, events []activity.Eve
 			continue
 		}
 		a := exact[r.AttemptID]
-		implAt := boundImplementers[p.Implementation.AgentPath+"\x00"+p.Implementation.NativeID]
+		implKey := p.Implementation.AgentPath + "\x00" + p.Implementation.NativeID
+		implAt := boundImplementers[implKey]
 		if implAt.IsZero() || !workflowReviewBinding(task, link, a, now) {
 			continue
 		}
@@ -431,7 +462,17 @@ func workflowReviewProgressFrom(project, task, raw string, events []activity.Eve
 		// A formerly running episode can acquire an official final without
 		// another activity report. Recheck its publication authority.
 		terminal := terminalFor(a)
-		key := workflowReviewKeyFor(link, a, files, terminal)
+		var implementationAttempt, contractSHA string
+		if rolepolicy.IsReviewDeclarationCompanion(files.companion) {
+			implementationAttempt = currentImplementers[implKey].id
+			var err error
+			contractSHA, err = loadContractSHA()
+			if err != nil {
+				out.RefreshIncomplete = true
+				continue
+			}
+		}
+		key := workflowReviewKeyFor(link, a, files, terminal, implementationAttempt, contractSHA)
 		if report := workflowReviewAt(previous.verified[key], link, boundAt, now); report != nil {
 			current.verified[key] = *report
 			publish(report)
@@ -440,7 +481,10 @@ func workflowReviewProgressFrom(project, task, raw string, events []activity.Eve
 		if incomplete && priorResults[link.ID].ReportSHA256 != files.digest {
 			continue
 		}
-		candidates = append(candidates, workflowReviewCandidate{link: link, attempt: a, key: key, terminal: terminal, boundAt: boundAt, retainOnly: incomplete})
+		candidates = append(candidates, workflowReviewCandidate{
+			link: link, attempt: a, key: key, terminal: terminal, boundAt: boundAt, retainOnly: incomplete,
+			implementationAttempt: implementationAttempt, contractSHA: contractSHA,
+		})
 	}
 
 	const maxNewProofs = 96
@@ -460,7 +504,7 @@ func workflowReviewProgressFrom(project, task, raw string, events []activity.Eve
 		current.cursor = c.order()
 		checkedProofs[c.key] = true
 		files := workflowReadReviewFiles(project, task, c.link, roots)
-		if files.digest == "" || workflowReviewKeyFor(c.link, c.attempt, files, c.terminal) != c.key {
+		if files.digest == "" || workflowReviewKeyFor(c.link, c.attempt, files, c.terminal, c.implementationAttempt, c.contractSHA) != c.key {
 			continue
 		}
 		report := workflowVerifyReviewCandidate(ctx, project, task, c, files, roots, commitExists)
@@ -474,7 +518,9 @@ func workflowReviewProgressFrom(project, task, raw string, events []activity.Eve
 		if c.retainOnly && !workflowSameReview(priorResults[c.link.ID], *report) {
 			continue
 		}
-		current.verified[c.key] = *report
+		if report.Commit != "" {
+			current.verified[c.key] = *report
+		}
 		publish(report)
 	}
 	out.RefreshIncomplete = out.RefreshIncomplete || ctx.Err() != nil

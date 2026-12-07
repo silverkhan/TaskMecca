@@ -127,6 +127,51 @@ in its actual final assistant answer:
 TASK_MECCA_REVIEW {"task_id":"EXACT_TASK","reviewer_attempt_id":"EXACT_BOUND_REVIEWER_ATTEMPT","implementation_native_id":"ACTUAL_IMPLEMENTER_NATIVE","source":{"files":{"relative/source":"EXACT_FILE_SHA256"}},"report_sha256":"ACTUAL_REPORT_SHA256","result":"accepted"}
 ```
 
+The reviewer can instead publish one exact companion reference in that same
+provider final answer:
+
+```text
+TASK_MECCA_REVIEW_REF {"path":"review.json","sha256":"ACTUAL_COMPANION_SHA256","implementation_attempt_id":"EXACT_IMPLEMENTER_ATTEMPT","contract_sha256":"REVIEW_CONTRACT_SHA256"}
+```
+
+For this reference the policy links `review.md`. The companion must be its
+same-directory, same-stem JSON file and contain exactly one
+`{"TASK_MECCA_REVIEW": { ... }}` declaration using the inline schema. The
+reference SHA-256 covers the companion's exact bytes. The declaration's
+`report_sha256` covers the separate Markdown bytes. Use the hex digest of each
+file independently. Take `implementation_attempt_id` from the exact bound
+implementer and `contract_sha256` from `role_policy.review_contract_sha256`
+in the current role-policy check or snapshot. The digest covers normalized
+requirements and material contract decisions. It stays stable when the
+Controller links the finished report as operational metadata. The companion
+limit is 64 KiB. References to absolute,
+nested, traversing, symlinked or differently named files fail the gate.
+
+The collector resolves only one completed turn from the exact reviewer
+session and attempt. T3-backed collection revalidates the historical terminal
+receipt with the official adapter and rejects an ambiguous provider turn
+match. A path in prose, a caller-supplied JSON file, or a declaration from a
+different turn cannot establish authority. An invalid or conflicting marker
+blocks fallback. Same and adjacent source worktrees are compared against the
+actual implementation's full scoped snapshot. Changing product bytes, the
+report, the verdict, the reviewer identity, or the effective inputs invalidates
+recovery. Collection and retry remain read-only. Acceptance and application
+still use the ordinary handoff gates and their current-evidence revalidation.
+
+The Workflow view can read a same-worktree Markdown report when the exact
+policy-linked path lies beneath the canonical project's handoff-evidence
+directory and the native reviewer proof validates. A verified scoped
+source snapshot can establish the review verdict in history. The
+current Git revision's review status requires a verified Git target.
+
+When the CLI returns exit 3 for an unresolved review gate,
+`review_collection` reports the current `status`, `stage`, `code`, and
+`field`, the checks that actually passed in `verified`, any unresolved
+historical cause, and the `next` procedure. A verified reference includes
+`format: "pinned_companion"` and `declaration_sha256`. These are collection
+receipts. The existing acceptance and application events remain separate.
+
+
 The line contains actual values and the **complete** snapshot, not these
 placeholders. The report is separate from this final-answer statement, avoiding
 a self-referential report hash. A needs-changes result is not acceptance.
