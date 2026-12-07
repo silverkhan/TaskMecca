@@ -395,6 +395,15 @@ func bindRuntimeAgent(project, runtimeAgentID, taskID, agentPath, parentAttemptI
 	if runtimeAgentID == "" {
 		return Attempt{}, errors.New("runtime_agent_id is required")
 	}
+	if expectedAttempt != "" {
+		assignment, err := FindAssignment(project, assignmentID)
+		if err != nil {
+			return Attempt{}, err
+		}
+		if assignment.TaskID != taskID || assignment.AgentPath != agentPath {
+			return Attempt{}, errors.New("canonical assignment changed after START observation")
+		}
+	}
 	ledger, err := BuildLedger(project, 20, now)
 	if err != nil {
 		return Attempt{}, err
