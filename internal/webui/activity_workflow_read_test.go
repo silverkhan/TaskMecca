@@ -1,6 +1,7 @@
 package webui
 
 import (
+	stdcontext "context"
 	"github.com/silverkhan/TaskMecca/internal/activity"
 	"github.com/silverkhan/TaskMecca/internal/runtimeobs"
 	"testing"
@@ -102,7 +103,7 @@ func TestActivityWorkflowSettlesMeasurementAtOfficialCompletion(t *testing.T) {
 	}
 	recordACK(rows[0], completed)
 	read := func(cutoff time.Time) activity.Workflow {
-		return readActivityWorkflowFrom(project, task, nil, activity.Summary{}, facts, rows, nil, cutoff)
+		return readActivityWorkflowFrom(stdcontext.Background(), project, task, nil, activity.Summary{}, facts, rows, nil, cutoff, nil)
 	}
 	before := read(confirmed.Add(time.Second))
 	recordACK(rows[1], confirmed.Add(2*time.Second))
@@ -138,7 +139,7 @@ func TestActivityReadPayloadExcludesLateReviewFromSettledSummary(t *testing.T) {
 		Type: activity.ControllerReview, ReviewOutcome: "accepted", OccurredAt: closed.Add(-time.Second),
 		RecordedAt: closed.Add(time.Second),
 	}
-	payload := activityReadPayload(project, task, []activity.Event{late}, facts, 0, closed.Add(time.Minute))
+	payload := activityReadPayload(stdcontext.Background(), project, task, []activity.Event{late}, facts, 0, closed.Add(time.Minute), nil)
 	if got := payload["review_report"].(activity.ReviewReport).Accepted; got != 0 {
 		t.Fatalf("late review changed settled report: accepted=%d", got)
 	}

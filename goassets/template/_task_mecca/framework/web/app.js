@@ -7789,20 +7789,39 @@ function renderActivityDetailControls(taskID,project=state.project){
   if(typeof window!=='undefined'&&window.scrollY!==y)window.scrollTo?.({left:x,top:y,behavior:'auto'});
 }
 
+const ACTIVITY_DETAIL_TIMEOUT_MS=16000;
 async function loadTaskActivity(id,project=state.project,runtimeDiagnostic=false){
   const key=activityDetailKey(id,project);
   if(activityDetailPending.has(key))return activityDetailPending.get(key);
   const job=(async()=>{
-    let payload;
+    let payload,requestID='',failure='Activity request failed';
+    const controller=new AbortController();
+    let timedOut=false;
+    const deadline=setTimeout(()=>{timedOut=true;controller.abort()},ACTIVITY_DETAIL_TIMEOUT_MS);
     try{
+      if(globalThis.crypto?.getRandomValues){
+        const random=globalThis.crypto.getRandomValues(new Uint8Array(16));
+        requestID=Array.from(random,value=>value.toString(16).padStart(2,'0')).join('');
+      }
       const parameters=new URLSearchParams({project,task:id});
       if(runtimeDiagnostic)parameters.set('runtime_diagnostic','1');
-      const url='/api/activity?'+parameters;
-      const response=await fetch(url,{cache:'no-store'});
-      if(!response.ok)throw Error('Activity HTTP '+response.status);
+      const headers=requestID?{'X-Activity-Request-ID':requestID}:{};
+      const response=await fetch('/api/activity?'+parameters,{cache:'no-store',headers,signal:controller.signal});
+      if(!response.ok){
+        failure='Activity HTTP '+response.status;
+        throw Error(failure);
+      }
+      failure='Activity response could not be read';
       payload=await response.json();
       if(payload&&typeof payload==='object'&&!payload.error)payload._client_fetched_at=new Date().toISOString();
-    }catch(e){const previous=activityDetailCache.get(key);payload=previous?.workflow?{...previous,_client_error:String(e?.message||e),_client_failed_at:new Date().toISOString()}:{error:String(e?.message||e)}}
+    }catch{
+      if(timedOut)failure='Activity request timed out';
+      if(requestID)failure+=' · '+requestID;
+      const previous=activityDetailCache.get(key);
+      payload=previous?.workflow?{...previous,_client_error:failure,_client_failed_at:new Date().toISOString()}:{error:failure};
+    }finally{
+      clearTimeout(deadline);
+    }
     activityDetailCache.set(key,payload);
     if(state.project===project&&state.detail===id){
       const el=typeof document.getElementById==='function'?document.getElementById('activityMetricsBody'):null;

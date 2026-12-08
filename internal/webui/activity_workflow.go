@@ -31,7 +31,7 @@ import (
 // This exact payload constructor is shared by the ordinary product Activity
 // endpoint and the source-proven isolated read-only endpoint. Neither route
 // invents a fixture workflow or substitutes a custom timeline renderer.
-func activityReadPayload(project, task string, events []activity.Event, facts []activity.LifecycleFact, findings int, now time.Time) map[string]any {
+func activityReadPayload(ctx stdcontext.Context, project, task string, events []activity.Event, facts []activity.LifecycleFact, findings int, now time.Time, trace *activityRequestTrace) map[string]any {
 	boundaries, boundaryErr := runtimeobs.ReadOperationBoundaries(project)
 	events = workflowActivityAt(events, now)
 	boundaries = workflowBoundariesAt(boundaries, now)
@@ -39,7 +39,7 @@ func activityReadPayload(project, task string, events []activity.Event, facts []
 	cutoff := activity.WorkflowCompletionCutoff(task, facts, now)
 	confirmedEvents := workflowActivityAt(events, cutoff)
 	summary := activity.SummarizeWithOperationSources(task, confirmedEvents, workflowBoundariesAt(boundaries, cutoff))
-	return map[string]any{"task_id": task, "events": events, "summary": summary, "test_report": activity.SummarizeTests(summary.Segments), "review_report": activity.SummarizeReviews(confirmedEvents, summary.Segments), "lifecycle_coverage": activity.SummarizeLifecycle(task, workflowFactsAt(facts, cutoff), summary.Segments), "lifecycle_findings": findings, "workflow": readActivityWorkflowFrom(project, task, events, summary, facts, boundaries, boundaryErr, now)}
+	return map[string]any{"task_id": task, "events": events, "summary": summary, "test_report": activity.SummarizeTests(summary.Segments), "review_report": activity.SummarizeReviews(confirmedEvents, summary.Segments), "lifecycle_coverage": activity.SummarizeLifecycle(task, workflowFactsAt(facts, cutoff), summary.Segments), "lifecycle_findings": findings, "workflow": readActivityWorkflowFrom(ctx, project, task, events, summary, facts, boundaries, boundaryErr, now, trace)}
 }
 
 func workflowActivityAt(events []activity.Event, now time.Time) []activity.Event {
@@ -201,7 +201,7 @@ func collectionReadHandler(project, root, version string) (http.Handler, error) 
 				write(w, map[string]any{"error": err.Error()}, 500)
 				return
 			}
-			write(w, activityReadPayload(project, task, events, facts, findings, now), 200)
+			write(w, activityReadPayload(r.Context(), project, task, events, facts, findings, now, nil), 200)
 		case "/api/backlog/tasks":
 			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 			size, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
@@ -350,6 +350,10 @@ func (entry workflowHandoffCacheEntry) eligibleAt(now time.Time) bool {
 }
 
 func loadWorkflowHandoffs(project string, now time.Time) workflowHandoffCacheEntry {
+	return loadWorkflowHandoffsContext(stdcontext.Background(), project, now)
+}
+
+func loadWorkflowHandoffsContext(ctx stdcontext.Context, project string, now time.Time) workflowHandoffCacheEntry {
 	var cached workflowHandoffCacheEntry
 	var done chan struct{}
 	for {
@@ -361,8 +365,12 @@ func loadWorkflowHandoffs(project string, now time.Time) workflowHandoffCacheEnt
 		}
 		if flight := workflowHandoffCache.flights[project]; flight != nil {
 			workflowHandoffCache.Unlock()
-			<-flight
-			continue
+			select {
+			case <-flight:
+				continue
+			case <-ctx.Done():
+				return workflowHandoffCacheEntry{err: ctx.Err()}
+			}
 		}
 		done = make(chan struct{})
 		workflowHandoffCache.flights[project] = done
@@ -402,7 +410,7 @@ func loadWorkflowHandoffs(project string, now time.Time) workflowHandoffCacheEnt
 // Only persisted Runtime evidence is read; no provider scan or monitor lock runs.
 // Bounded exact local host reads supply missing historical project provenance.
 // No observation event, provider scan, role repair, or authorization is performed.
-func readWorkflowNativeProjectProof(project, task, operationalNative string, observations []runtimeobs.Attempt, history workflowHandoffCacheEntry, now time.Time) map[string]runtimeobs.T3Receipt {
+func readWorkflowNativeProjectProof(parent stdcontext.Context, project, task, operationalNative string, observations []runtimeobs.Attempt, history workflowHandoffCacheEntry, now time.Time) map[string]runtimeobs.T3Receipt {
 	out := map[string]runtimeobs.T3Receipt{}
 	if operationalNative == "" {
 		return out
@@ -423,7 +431,7 @@ func readWorkflowNativeProjectProof(project, task, operationalNative string, obs
 	if len(ids) > 64 {
 		return out
 	}
-	ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 750*time.Millisecond)
+	ctx, cancel := stdcontext.WithTimeout(parent, 750*time.Millisecond)
 	defer cancel()
 	for _, a := range observations {
 		if ctx.Err() != nil {
@@ -451,7 +459,7 @@ func readWorkflowNativeProjectProof(project, task, operationalNative string, obs
 // A persisted running snapshot can outlive its native episode. Refresh only
 // exact task-related episodes under one bounded, read-only lookup budget,
 // leaving the execution journal and its original receipt unchanged.
-func readWorkflowExecutionProof(project, task string, observations []runtimeobs.Attempt, history workflowHandoffCacheEntry, now time.Time) []runtimeobs.Attempt {
+func readWorkflowExecutionProof(parent stdcontext.Context, project, task string, observations []runtimeobs.Attempt, history workflowHandoffCacheEntry, now time.Time) []runtimeobs.Attempt {
 	out := append([]runtimeobs.Attempt(nil), observations...)
 	claimed := map[string]bool{}
 	for _, h := range history.ledger.Handoffs {
@@ -460,7 +468,7 @@ func readWorkflowExecutionProof(project, task string, observations []runtimeobs.
 		}
 	}
 	var pending sync.WaitGroup
-	ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 750*time.Millisecond)
+	ctx, cancel := stdcontext.WithTimeout(parent, 750*time.Millisecond)
 	defer cancel()
 	count := 0
 	for i, a := range observations {
@@ -511,10 +519,10 @@ func readActivityWorkflow(project, task string, events []activity.Event, _ activ
 			eligible = append(eligible, f)
 		}
 	}
-	return readActivityWorkflowFrom(project, task, events, activity.SummarizeWithOperationSources(task, events, boundaries), eligible, boundaries, err, now)
+	return readActivityWorkflowFrom(stdcontext.Background(), project, task, events, activity.SummarizeWithOperationSources(task, events, boundaries), eligible, boundaries, err, now, nil)
 }
 
-func readActivityWorkflowFrom(project, task string, events []activity.Event, summary activity.Summary, facts []activity.LifecycleFact, boundaries []runtimeobs.OperationBoundary, boundaryErr error, now time.Time) activity.Workflow {
+func readActivityWorkflowFrom(ctx stdcontext.Context, project, task string, events []activity.Event, summary activity.Summary, facts []activity.LifecycleFact, boundaries []runtimeobs.OperationBoundary, boundaryErr error, now time.Time, trace *activityRequestTrace) activity.Workflow {
 	facts = workflowFactsAt(facts, now)
 	cutoff := activity.WorkflowCompletionCutoff(task, facts, now)
 	if cutoff.Before(now) {
@@ -524,7 +532,10 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 		summary = activity.SummarizeWithOperationSources(task, events, boundaries)
 	}
 
-	cached := loadWorkflowHandoffs(project, cutoff)
+	cached := loadWorkflowHandoffsContext(ctx, project, cutoff)
+	if ctx.Err() != nil {
+		return activity.Workflow{}
+	}
 	control, _ := backlog.ReadLifecycleProjection(project, "", task)
 	control = workflowControlAt(control, cutoff)
 	// Read the exact task's persisted policy. No role/name inference and no
@@ -588,8 +599,13 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 			hostProject = scope.Canonical
 		}
 	}
-	nativeProjects := readWorkflowNativeProjectProof(hostProject, task, operationalNative, observations, cached, cutoff)
-	input.ExecutionObservations = readWorkflowExecutionProof(hostProject, task, observations, cached, cutoff)
+	trace.enter(activityProvider)
+	nativeProjects := readWorkflowNativeProjectProof(ctx, hostProject, task, operationalNative, observations, cached, cutoff)
+	input.ExecutionObservations = readWorkflowExecutionProof(ctx, hostProject, task, observations, cached, cutoff)
+	trace.enter(activityAggregate)
+	if ctx.Err() != nil {
+		return activity.Workflow{}
+	}
 	input.SourceProject = hostProject
 	input.NativeProjectReceipts = nativeProjects
 	out := activity.SummarizeWorkflow(input)
@@ -601,7 +617,9 @@ func readActivityWorkflowFrom(project, task string, events []activity.Event, sum
 			priorProgress = prior.value.ReviewProgress
 			priorChecks = prior.reviewChecks
 		}
+		trace.enter(activityProvider)
 		out.ReviewProgress, reviewChecks = workflowReviewProgressFrom(project, task, taskMarkdown, events, input.ExecutionObservations, out.Rows, now, priorProgress, priorChecks, true)
+		trace.enter(activityAggregate)
 		out.Reporting.IndependentReviewsObserved = out.ReviewProgress.CompletedCount
 	}
 	if cutoff.Before(now) {

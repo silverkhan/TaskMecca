@@ -43,7 +43,7 @@ var previewBuildsProvider = func(ctx stdcontext.Context, limit int) ([]preview.B
 type projectMonitoringStartKey struct{}
 
 type Config struct {
-	statePath string
+	statePath    string
 	Project      string
 	Root         string
 	Host         string
@@ -1768,39 +1768,64 @@ func handler(project, root, version, instanceID, controlToken string, restartCh 
 	})
 
 	mux.HandleFunc("/api/activity", func(w http.ResponseWriter, r *http.Request) {
+		trace := newActivityRequestTrace(w, r)
+		ctx := r.Context()
+		outcome, responseStatus := "interrupted", 0
+		if trace != nil {
+			stop := trace.watchCancellation(ctx)
+			defer func() {
+				stop()
+				trace.finish(ctx, outcome, responseStatus)
+			}()
+		}
+		respond := func(payload any, status int) {
+			if ctx.Err() != nil {
+				return
+			}
+			trace.enter(activityResponse)
+			outcome, responseStatus = writeActivityRead(ctx, trace, w, payload, status)
+		}
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", "GET")
-			writeJSON(w, map[string]any{"error": "method not allowed"}, http.StatusMethodNotAllowed)
+			respond(map[string]any{"error": "method not allowed"}, http.StatusMethodNotAllowed)
 			return
 		}
 		project := projectFor(r)
 		if !maintenance.ProjectMonitoringAllowed(project) {
-			writeJSON(w, map[string]any{"error": "project monitoring unavailable"}, http.StatusForbidden)
+			respond(map[string]any{"error": "project monitoring unavailable"}, http.StatusForbidden)
 			return
 		}
 		taskID := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("task")))
 		if taskID == "" {
-			writeJSON(w, map[string]any{"error": "task query is required"}, http.StatusBadRequest)
+			respond(map[string]any{"error": "task query is required"}, http.StatusBadRequest)
 			return
 		}
+		trace.enter(activityLedger)
 		readStarted := time.Now()
 		now := readStarted.UTC()
 		rows, err := (activity.Ledger{Project: project}).ListCached(taskID)
 		if err != nil {
-			writeJSON(w, map[string]any{"error": err.Error()}, http.StatusInternalServerError)
+			respond(map[string]any{"error": err.Error()}, http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		readMS := time.Since(readStarted).Seconds() * 1000
+		if ctx.Err() != nil {
+			return
+		}
+		trace.enter(activityAggregate)
 		summaryStarted := time.Now()
 		lifecycle, findings, lifeErr := readActivityLifecycleAt(project, taskID, now)
 		if lifeErr != nil {
-			writeJSON(w, map[string]any{"error": lifeErr.Error()}, http.StatusInternalServerError)
+			respond(map[string]any{"error": lifeErr.Error()}, http.StatusInternalServerError)
 			return
 		}
-		report := activityReadPayload(project, taskID, rows, lifecycle, findings, now)
+		report := activityReadPayload(ctx, project, taskID, rows, lifecycle, findings, now, trace)
 		// Runtime evidence scans are opt-in; normal Activity reads retain their
 		// lightweight ledger-only path. A failure never replaces valid data.
+		if ctx.Err() != nil {
+			return
+		}
 		if r.URL.Query().Get("runtime_diagnostic") == "1" {
 			diagnostic, diagnosticErr := readActivityRuntimeDiagnostic(project, taskID, workflowActivityAt(rows, now), now)
 			if diagnosticErr != nil {
@@ -1809,8 +1834,8 @@ func handler(project, root, version, instanceID, controlToken string, restartCh 
 				report["runtime_diagnostic"] = diagnostic
 			}
 		}
-		w.Header().Set("Server-Timing", fmt.Sprintf("activity_read;dur=%.1f,activity_aggregate;dur=%.1f", readMS, time.Since(summaryStarted).Seconds()*1000))
-		writeJSON(w, report, http.StatusOK)
+		w.Header().Set("Server-Timing", fmt.Sprintf("activity_read;dur=%.1f,activity_aggregate;dur=%.1f", readMS, time.Since(summaryStarted).Seconds()*1000)+trace.providerTiming())
+		respond(report, http.StatusOK)
 	})
 
 	mux.HandleFunc("/api/tasks/", func(w http.ResponseWriter, r *http.Request) {
