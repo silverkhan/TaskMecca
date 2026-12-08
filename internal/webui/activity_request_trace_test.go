@@ -102,6 +102,33 @@ func TestActivityTraceCancellationBeforeHeadersIdentifiesActiveStage(t *testing.
 	}
 }
 
+func TestActivityTraceDoesNotAdvanceAfterCanceledProvider(t *testing.T) {
+	journal := make(activityLogChannel, 2)
+	previous := log.Writer()
+	log.SetOutput(journal)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	ctx, cancel := stdcontext.WithCancel(stdcontext.Background())
+	r := httptest.NewRequest(http.MethodGet, "/api/activity", nil).WithContext(ctx)
+	r.Header.Set(activityRequestIDHeader, activityTestID)
+	trace := newActivityRequestTrace(httptest.NewRecorder(), r)
+	trace.enter(activityAggregate)
+	trace.enter(activityProvider)
+
+	// A canceled provider can return before the cancellation callback executes.
+	cancel()
+	trace.enter(activityAggregate)
+	trace.finish(ctx, "interrupted", 0)
+	select {
+	case entry := <-journal:
+		if !strings.Contains(entry, `outcome=canceled status=0 stage=activity_provider last_completed="activity_aggregate"`) {
+			t.Fatalf("provider cancellation was mislabeled: %s", entry)
+		}
+	default:
+		t.Fatal("missing terminal cancellation record")
+	}
+}
+
 type activityFailingWriter struct{ *httptest.ResponseRecorder }
 
 func (activityFailingWriter) Write([]byte) (int, error) { return 0, errors.New("private write error") }

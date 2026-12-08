@@ -602,10 +602,10 @@ func readActivityWorkflowFrom(ctx stdcontext.Context, project, task string, even
 	trace.enter(activityProvider)
 	nativeProjects := readWorkflowNativeProjectProof(ctx, hostProject, task, operationalNative, observations, cached, cutoff)
 	input.ExecutionObservations = readWorkflowExecutionProof(ctx, hostProject, task, observations, cached, cutoff)
-	trace.enter(activityAggregate)
 	if ctx.Err() != nil {
 		return activity.Workflow{}
 	}
+	trace.enter(activityAggregate)
 	input.SourceProject = hostProject
 	input.NativeProjectReceipts = nativeProjects
 	out := activity.SummarizeWorkflow(input)
@@ -619,6 +619,9 @@ func readActivityWorkflowFrom(ctx stdcontext.Context, project, task string, even
 		}
 		trace.enter(activityProvider)
 		out.ReviewProgress, reviewChecks = workflowReviewProgressFrom(project, task, taskMarkdown, events, input.ExecutionObservations, out.Rows, now, priorProgress, priorChecks, true)
+		if ctx.Err() != nil {
+			return activity.Workflow{}
+		}
 		trace.enter(activityAggregate)
 		out.Reporting.IndependentReviewsObserved = out.ReviewProgress.CompletedCount
 	}

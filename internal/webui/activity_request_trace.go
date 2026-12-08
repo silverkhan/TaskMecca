@@ -33,6 +33,7 @@ var activityStageNames = [activityStageCount]string{
 }
 
 type activityRequestTrace struct {
+	ctx            stdcontext.Context
 	id             string
 	started        time.Time
 	mu             sync.Mutex
@@ -55,7 +56,7 @@ func newActivityRequestTrace(w http.ResponseWriter, r *http.Request) *activityRe
 	}
 	now := time.Now()
 	w.Header().Set(activityRequestIDHeader, id)
-	return &activityRequestTrace{id: id, started: now, stageStarted: now}
+	return &activityRequestTrace{ctx: r.Context(), id: id, started: now, stageStarted: now}
 }
 
 func (t *activityRequestTrace) watchCancellation(ctx stdcontext.Context) func() bool {
@@ -68,7 +69,7 @@ func (t *activityRequestTrace) enter(stage activityReadStage) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.finished {
+	if t.finished || t.ctx.Err() != nil {
 		return
 	}
 	now := time.Now()
