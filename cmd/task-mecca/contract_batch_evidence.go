@@ -153,9 +153,13 @@ func readBatchIntent(plan batchPlan, item batchTask) (*batchWriteIntent, error) 
 }
 
 func matchesBatchEvent(event backlog.LifecycleTransition, request string, item batchTask) bool {
-	return event.EventID == item.EventID && event.TaskID == item.ID && event.Kind == "registered" &&
-		event.EvidenceRef == "cli-batch:"+request && event.EvidenceSource == "registrar_report" &&
-		(event.Actor == "/root/registrar" || event.Actor == "/root/controller")
+	if event.EventID != item.EventID || event.TaskID != item.ID || event.Kind != "registered" || event.EvidenceRef != "cli-batch:"+request {
+		return false
+	}
+	if item.WorkerNotes {
+		return event.Actor == "/root/worker" && event.EvidenceSource == "worker_report"
+	}
+	return event.EvidenceSource == "registrar_report" && (event.Actor == "/root/registrar" || event.Actor == "/root/controller")
 }
 
 func batchCatalog(plan batchPlan) ([]backlog.Record, map[string][]string, string, error) {

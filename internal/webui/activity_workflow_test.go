@@ -18,6 +18,7 @@ import (
 	"github.com/silverkhan/TaskMecca/internal/activity"
 	"github.com/silverkhan/TaskMecca/internal/backlog"
 	"github.com/silverkhan/TaskMecca/internal/runtimeobs"
+	"github.com/silverkhan/TaskMecca/internal/worklog"
 )
 
 func TestActivityWorkflowHTTPPreservesFullAxisMissingMetricsAndReadOnlyProjection(t *testing.T) {
@@ -312,5 +313,45 @@ func TestActivityWorkflowHTTPCollectsOrdinaryProjectlessT3Receipts(t *testing.T)
 	if acks["worker"] != 4 || acks["reviewer"] != 2 || roles["worker"] != 1 || roles["reviewer"] != 1 || edits != 1 ||
 		value.Workflow.Measurement.ObservedWallMillis != 2000 {
 		t.Fatalf("default monitor did not produce both exact role intervals: ACKs=%v measured=%v edits=%d wall=%d", acks, roles, edits, value.Workflow.Measurement.ObservedWallMillis)
+	}
+}
+
+func TestWorkerNotesProjectReportedGanttWithoutInventingActivity(t *testing.T) {
+	project := t.TempDir()
+	t.Setenv("TASK_MECCA_HOME", t.TempDir())
+	registerWebFixture(t, project)
+	for _, kind := range []string{"start", "wait", "resume", "finish"} {
+		if _, err := worklog.Append(project, "isolated-run", worklog.Note{ID: kind, Kind: kind}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := worklog.Link(project, "B-1", worklog.TaskRecord{Key: "isolated-run", OwnsLifecycle: true}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if _, err := backlog.RecordLifecycleTransition(project, backlog.LifecycleTransition{
+		EventID: "later-registration", TaskID: "B-1", Kind: "registered",
+		Actor: "/root/worker", EvidenceSource: "worker_report",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := Handler(project, "", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/activity?"+url.Values{"project": {project}, "task": {"B-1"}}.Encode(), nil))
+	var payload struct {
+		Workflow activity.Workflow `json:"workflow"`
+		Notes []worklog.Note `json:"work_notes"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); response.Code != 200 || err != nil {
+		t.Fatalf("response %d: %s %v", response.Code, response.Body, err)
+	}
+	w := payload.Workflow
+	if len(payload.Notes) != 4 || w.Axis.Open || w.Axis.Start == nil || w.Axis.End == nil ||
+		!w.Axis.Start.Equal(payload.Notes[0].At) || !w.Axis.End.Equal(payload.Notes[3].At) ||
+		w.Measurement.Activity.Millis != nil || w.Current.Phase != "completed" {
+		t.Fatalf("unexpected Worker note projection: axis=%+v measurement=%+v current=%+v notes=%+v", w.Axis, w.Measurement, w.Current, payload.Notes)
 	}
 }

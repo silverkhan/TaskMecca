@@ -9,6 +9,8 @@ import (
     "sort"
     "strings"
     "time"
+
+    "github.com/silverkhan/TaskMecca/internal/worklog"
 )
 
 func summaryPreviewText(value any) string {
@@ -171,6 +173,14 @@ func backlogSignalRevision(project string) string {
             stamp(filepath.Join(dir,entry.Name()))
         }
     }
+    // Each work key has its own directory. A publish changes its directory
+    // entries, so normal browser refresh can see new notes without parsing them.
+    workDir:=filepath.Join(base,"data","work-notes")
+    if entries,err:=os.ReadDir(workDir); err==nil {
+        for _,entry:=range entries {
+            if entry.IsDir() { stamp(filepath.Join(workDir,entry.Name())) }
+        }
+    }
     return hex.EncodeToString(h.Sum(nil))[:20]
 }
 
@@ -201,6 +211,7 @@ type backlogPageRow struct {
     waiting []string
     reason map[string]any
     signal map[string]any
+    workState map[string]any
 }
 
 func BacklogPage(project,root string,page,pageSize int,statuses,tags []string,search,sortKey string,projection ...string) (map[string]any,error) {
@@ -232,11 +243,6 @@ func BacklogPage(project,root string,page,pageSize int,statuses,tags []string,se
         }
         scopeIDs[id]=true
         counts["all"]++
-        switch row.State {
-        case "doing": counts["working"]++
-        case "hold": counts["hold"]++
-        case "done": counts["done"]++
-        }
         state:=row.State
         if row.State=="todo" && readyIDs[id] { state="ready" }
         var waiting []string
@@ -244,15 +250,26 @@ func BacklogPage(project,root string,page,pageSize int,statuses,tags []string,se
             state="blocked"
             if values,ok:=b["waiting_for"].([]string); ok { waiting=values }
         }
-        if state=="ready" { counts["ready"]++ }
-        if state=="blocked" { counts["blocked"]++ }
+        workState:=map[string]any{}
+        applyWorkerNoteState(project,row,workState)
+        businessFileState:=row.State
+        if reported:=toString(workState["state"]); reported!="" {
+            state=reported
+            businessFileState=reported
+            waiting=nil
+        }
+        switch state {
+        case "doing": counts["working"]++
+        case "hold": counts["hold"]++
+        case "done": counts["done"]++
+        case "ready": counts["ready"]++
+        case "blocked": counts["blocked"]++
+        }
         reason,signal:=control.Attention[id],control.Activity[id]
-        // Filters and counts share the list business projection. Legacy state
-        // still carries attention/completion-review semantics for other consumers.
-        stateView:=map[string]any{"business_state":listBusinessState(row.State,state),"file_state":row.State}
+        stateView:=map[string]any{"business_state":listBusinessState(businessFileState,state),"file_state":businessFileState}
         if stateMatches(stateView,statuses) {
             filtered=append(filtered,backlogPageRow{
-                row:row,state:state,waiting:waiting,reason:reason,signal:signal,
+                row:row,state:state,waiting:waiting,reason:reason,signal:signal,workState:workState,
             })
         }
     }
@@ -268,6 +285,10 @@ func BacklogPage(project,root string,page,pageSize int,statuses,tags []string,se
         items=make([]map[string]any,0,end-start)
         for _,selected:=range filtered[start:end] {
             item:=webSummaryItem(selected.row,selected.state,selected.waiting,selected.reason,selected.signal)
+            if state:=toString(selected.workState["state"]); state!="" {
+                item["business_state"]=state
+            }
+            for key,value:=range selected.workState { item[key]=value }
             addRegistrationKey(item,registered,selected.row.ID)
             // The backlog list uses a compact projection, but Active must use
             // the same canonical lifecycle evidence as task detail. Project
@@ -328,8 +349,9 @@ func TaskContent(project, root, id string) (map[string]any, error) {
     } else if ok {
         item:=dashboardItem(cached,cached.State,nil,map[string]any{},nil)
         item["activity"]=map[string]any{"health":"n/a"}
+        applyWorkerNoteState(project,cached,item)
         item["content_only"]=true
-        if cached.State=="todo" {item["state_provisional"]=true}
+        if cached.State=="todo" && item["work_record"]!=true {item["state_provisional"]=true}
         return item,nil
     }
     rows,err:=CachedCatalog(project,root)
@@ -346,8 +368,38 @@ func TaskContent(project, root, id string) (map[string]any, error) {
     }
     item:=dashboardItem(row,state,waiting,map[string]any{},nil)
     item["activity"]=map[string]any{"health":"n/a"}
+    applyWorkerNoteState(project,row,item)
     item["content_only"]=true
     return item,nil
+}
+
+// Worker note status is a display projection. The managed file state and
+// formal completion/acceptance journals retain their own meanings.
+func applyWorkerNoteState(project string, row Record, item map[string]any) {
+    if row.Fields["등록자"] != "/root/worker" || row.State != "todo" {
+        return
+    }
+    record, err := worklog.ForTask(project, row.ID)
+    if err != nil || !record.OwnsLifecycle {
+        return
+    }
+    item["work_record"] = true
+    for i := len(record.Notes)-1; i >= 0; i-- {
+        note := record.Notes[i]
+        switch note.Kind {
+        case "start", "resume":
+            item["state"] = "doing"
+        case "wait":
+            item["state"] = "hold"
+        case "finish":
+            item["state"] = "done"
+            item["completed_at"] = note.At.Format(time.RFC3339Nano)
+        default:
+            continue
+        }
+        item["updated_at"] = note.At.Format(time.RFC3339Nano)
+        return
+    }
 }
 
 // TaskDetailTimings identifies which server-side phase is expensive. The

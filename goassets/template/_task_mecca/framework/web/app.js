@@ -7400,6 +7400,17 @@ function bindWorkflowControls(taskID,project,root){
   root.querySelector('#workflowZoomOut').disabled=workflowViewWindow(wf,pref).end-workflowViewWindow(wf,pref).start>=Date.parse(wf.axis.end)-Date.parse(wf.axis.start);
 }
 
+function workflowWorkNotes(payload,ko){
+  if(payload.work_notes_unavailable)return '<p class="workflow-source-warning" role="status">'+esc(workflowText(ko,'작업 노트를 불러오지 못했습니다.','Work notes could not be loaded.'))+'</p>';
+  if(!Array.isArray(payload.work_notes)||!payload.work_notes.length)return '';
+  const labels={start:['착수','Started'],note:['메모','Note'],wait:['대기','Waiting'],resume:['재개','Resumed'],finish:['작업 완료','Work finished']};
+  const notes=payload.work_notes.slice(-50).reverse().map(note=>{
+    const label=labels[note.kind]?.[ko?0:1]||note.kind;
+    return '<li><strong>'+esc(label)+'</strong> · <time datetime="'+esc(note.recorded_at)+'">'+esc(workflowMarkerTime(note.recorded_at,ko))+'</time>'+(note.text?' · '+esc(note.text):'')+'</li>';
+  }).join('');
+  return '<details open><summary>'+esc(workflowText(ko,'워커 작업 노트','Worker notes'))+' ('+payload.work_notes.length+')</summary><ul>'+notes+'</ul></details>';
+}
+
 function workflowMetricsBody(payload,taskID){
   const ko=state.language==='ko',wf=payload.workflow,current=wf.current||{},measurement=wf.measurement||{},axis=wf.axis||{},prefs=activityDetailPrefs(taskID),rows=Array.isArray(wf.rows)?wf.rows:[],rounds=Array.isArray(wf.rounds)?wf.rounds:[];
   const view=workflowViewWindow(wf,prefs),edges=workflowEdgeState(wf,view),validAxis=Boolean(view),completed=current.phase==='completed';
@@ -7427,7 +7438,8 @@ function workflowMetricsBody(payload,taskID){
   const evidence='<details class="workflow-disclosure" id="workflowEvidenceDetails"><summary>'+esc(workflowText(ko,'측정 집계와 원천 근거','Measurement totals and sources'))+'</summary>'+'<details id="workflowExecutionEvidence"><summary>'+esc(workflowText(ko,'전체 시간축·실행 보고·미측정 경계','Full axis, execution reports and unmeasured bounds'))+'</summary><pre>'+esc(JSON.stringify({coverage_diagnostic:wf.coverage_diagnostic,axis:axis,lifecycle:wf.lifecycle,runtime_timing:wf.runtime_timing,reporting:wf.reporting,current:wf.current,unmeasured_intervals:wf.unmeasured_intervals,rows:rows},null,2))+'</pre></details>'+'<dl class="workflow-source-facts"><div><dt>'+esc(workflowText(ko,'현재 처리자','Processing actor'))+'</dt><dd>'+esc(actor)+'</dd></div><div><dt>'+esc(workflowText(ko,'담당 Worker','Assigned Worker'))+'</dt><dd>'+esc(workflowAgentLabel(current.assigned_worker,ko))+'</dd></div></dl><div class="workflow-measurements">'+metricRows.map(([kr,en,value])=>'<div><span>'+esc(workflowText(ko,kr,en))+'</span><strong>'+esc(value)+'</strong></div>').join('')+'</div><p>'+esc(workflowText(ko,'실행 보고와 활동 측정은 다릅니다. 미측정은 작업이 없었다는 뜻이 아닙니다.','Execution reports differ from activity measurement. Unmeasured does not mean no work.'))+'</p>'+'<dl class="workflow-source-facts"><div><dt>'+esc(workflowText(ko,'마지막 원천 확인','Source last checked'))+'</dt><dd>'+esc(activityEventTime(checked,ko))+'</dd></div><div><dt>'+esc(workflowText(ko,'API 조회','API read'))+'</dt><dd>'+esc(activityEventTime(payload._client_fetched_at,ko))+'</dd></div><div><dt>'+esc(workflowText(ko,'원천 상태','Source status'))+'</dt><dd>'+esc(({verified:workflowText(ko,'확인됨','Verified'),stale:workflowText(ko,'오래된 결과','Stale'),pending:workflowText(ko,'확인 전','Pending'),error:workflowText(ko,'갱신 오류','Refresh error')})[trust]||trust)+'</dd></div></dl>'+(sourceIssue?'<p class="workflow-source-warning">'+esc(sourceIssue)+'</p>':'')+'<h4>'+esc(workflowText(ko,'활동 유형별 누적 · 전체 회차','Cumulative activity · all rounds'))+'</h4><div class="activity-type-bars">'+totals.map(([type,ms])=>'<div class="activity-type-row wf-type-'+workflowTypeClass(type)+'"><span>'+workflowTypeSwatch(type)+esc(workflowDisplayedType(type,ko,wf))+'</span><div class="activity-type-track"><div style="width:'+ms/max*100+'%"></div></div><strong>'+esc(activityDisplayDuration(ms,ko))+'</strong></div>').join('')+'</div><p>'+esc(workflowText(ko,'누적 Agent 시간은 겹칠 수 있으며 전체 경과와 합산하지 않습니다.','Agent intervals can overlap and are not added to end-to-end elapsed time.'))+'</p><details id="activityLedgerDetail"'+(prefs.ledger?' open':'')+'><summary>'+esc(workflowText(ko,'Activity 원장 상세','Activity ledger detail'))+' ('+events.length+')</summary><div class="activity-ledger-scroll"><table class="activity-ledger-table"><thead><tr>'+['시각','역할 · 활동','회차','근거'].map((v,i)=>'<th scope="col">'+esc(ko?v:['Time','Role · activity','Round','Evidence'][i])+'</th>').join('')+'</tr></thead><tbody>'+events.slice(0,ACTIVITY_DETAIL_MAX_LEDGER).map(e=>'<tr><td>'+esc(activityEventTime(e.occurred_at,ko))+'</td><td>'+esc(activityDisplayRole(e.role,ko)+' · '+activityDisplayType(e.type,ko))+'</td><td>'+esc(workflowText(ko,'원장 값 ','Recorded ')+String(e.round??'—'))+'</td><td>'+esc(workflowBrief(e,'activity',ko).text)+'<small>'+esc(operationEvidence(e.evidence||'',ko?'ko':'en'))+'</small><small>'+esc([e.event_id,e.agent_id,e.runtime_attempt_id,e.assignment_id,e.handoff_id].filter(Boolean).join(' · '))+'</small></td></tr>').join('')+'</tbody></table></div></details></details>';
   const executionNotes=rows.flatMap(row=>(row.intervals||[]).filter(i=>i.kind==='execution_report'&&(i.runtime_terminal||i.end_evidence==='native_terminal')).map(i=>'<p class="workflow-source-note" data-runtime-terminal="'+esc(i.attempt_id)+'">'+esc(workflowActorLabel(row,ko)+' · '+workflowIntervalType({...i,end:i.runtime_terminal?.source_at||i.runtime_terminal?.observed_at||i.end,end_evidence:'native_terminal',end_evidence_source:i.runtime_terminal?.source||i.end_evidence_source},ko)+' · '+activityEventTime(i.runtime_terminal?.source_at||i.runtime_terminal?.observed_at||i.end,ko))+((row.intervals||[]).some(a=>a.kind==='activity_unreported'&&a.attempt_id===i.attempt_id)?' · '+esc(workflowText(ko,'단계 종료 보고 누락 · 활동 미측정','Phase-end report missing · activity unmeasured')):'')+'</p>')).join('');
   const settled=snapshot.measurement_confirmed_at?'<p class="workflow-source-note">'+esc(workflowText(ko,'완료 시 확인된 계측 근거 기준 · ','Measurement confirmed at completion · ')+activityEventTime(snapshot.measurement_confirmed_at,ko))+'</p>':'';
-  return '<div class="workflow-view">'+summary+workflowReviewSummary(wf,ko)+timingEvidence+settled+executionNotes+controls+workflowTypeLegend(ko,wf,prefs)+timeline+workflowGapEvidence(wf,ko,prefs)+roundDetail+evidence+'</div>';
+  const workStatus=payload.work_record?'<p class="workflow-source-note">'+esc(workflowText(ko,'워커 보고 기준 · 착수·대기·완료 보고와 실측 활동을 구분합니다.','Worker-reported status · Start, wait and completion reports are shown separately from measured Activity.'))+'</p>':'';
+  return '<div class="workflow-view">'+(payload.work_record?workStatus:summary+workflowReviewSummary(wf,ko)+timingEvidence)+settled+executionNotes+controls+workflowTypeLegend(ko,wf,prefs)+timeline+workflowWorkNotes(payload,ko)+workflowGapEvidence(wf,ko,prefs)+roundDetail+evidence+'</div>';
 }
 
 function activityMetricsBody(payload,taskID=state.detail){
@@ -7833,6 +7845,7 @@ async function loadTaskActivity(id,project=state.project,runtimeDiagnostic=false
   try{return await job}finally{activityDetailPending.delete(key)}
 }
 function taskLifecycleSection(task){
+  if(task.work_record)return '';
   return '<section class="section detail-section lifecycle-section" id="lifecycle" data-toc-label="'+esc(t('lifecycle'))+'"><h2>'+esc(t('lifecycle'))+'</h2><div id="workflowLifecycleEvents"><div id="workflowLifecycleEvidenceBody">'+detailLifecycleBody(task)+'</div></div></section>';
 }
 function activityDetailSection(task){
@@ -8004,7 +8017,7 @@ function retryTaskLifecycle() {
 }
 function scheduleTaskLiveEnrichment(id,project=state.project,backlog=state.backlog,options={}) {
   if(state.view!=='backlog'||state.detail!==id||state.project!==project||
-    state.backlog!==backlog||!state.detailTask?.content_only)return;
+    state.backlog!==backlog||!state.detailTask?.content_only||state.detailTask.work_record)return;
   const source=state.detailTask,key=taskDetailKey(id,project,backlog);
   const current=()=>state.view==='backlog'&&state.project===project&&
     state.backlog===backlog&&state.detail===id&&state.detailTask===source;

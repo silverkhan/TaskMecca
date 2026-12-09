@@ -6,6 +6,8 @@ import (
     "time"
 )
 
+const WorkerNoteSource = "worker_note"
+
 // LifecycleFact is a durable, independently reported backlog transition.
 // It is intentionally not an Activity Event: a Worker report of "waiting"
 // is not an observation of CPU activity or proof of Task Mecca overhead.
@@ -94,6 +96,7 @@ func SummarizeLifecycle(taskID string,facts []LifecycleFact,segments []Segment)L
     })
     var last LifecycleFact
     pending:=""
+    workerReported:=false
     finishWait:=func(e LifecycleFact){
         if pending==""{return}
         if !e.OccurredAt.After(last.OccurredAt){out.InvalidFacts++;pending="";return}
@@ -110,6 +113,7 @@ func SummarizeLifecycle(taskID string,facts []LifecycleFact,segments []Segment)L
         pending=""
     }
     for _,e:=range sorted {
+        workerReported = workerReported || e.EvidenceSource == WorkerNoteSource
         switch e.Kind {
         case "assigned", "started", "resumed", "waiting":
             if out.CompletedAt!=nil && e.OccurredAt.After(*out.CompletedAt){out.CompletedAt=nil}
@@ -117,7 +121,7 @@ func SummarizeLifecycle(taskID string,facts []LifecycleFact,segments []Segment)L
         switch e.Kind {
         case "registered":
             if out.RegisteredAt==nil{copyTime:=e.OccurredAt;out.RegisteredAt=&copyTime}
-            pending="registration_queue";last=e
+            if !workerReported { pending="registration_queue";last=e }
         case "assigned":
             if pending=="registration_queue"{finishWait(e)}
             pending="dispatch_wait";last=e
@@ -130,7 +134,7 @@ func SummarizeLifecycle(taskID string,facts []LifecycleFact,segments []Segment)L
             if pending=="explicit_wait"{finishWait(e)}
             pending=""
         case "completed":
-            if out.RegisteredAt!=nil && !e.OccurredAt.Before(*out.RegisteredAt) {
+            if e.EvidenceSource == WorkerNoteSource || (out.RegisteredAt != nil && !e.OccurredAt.Before(*out.RegisteredAt)) {
                 completed:=e.OccurredAt
                 if out.CompletedAt==nil || completed.After(*out.CompletedAt){out.CompletedAt=&completed;out.CompletionHistory=append(out.CompletionHistory,completed)}
             }
@@ -143,7 +147,7 @@ func SummarizeLifecycle(taskID string,facts []LifecycleFact,segments []Segment)L
     waits:=make([]timingInterval,0,len(out.Intervals))
     for _,v:=range out.Intervals{waits=append(waits,timingInterval{v.StartedAt,v.EndedAt})}
     out.WaitMillis=unionDuration(waits)
-    if out.RegisteredAt==nil||out.CompletedAt==nil{return out}
+    if out.RegisteredAt==nil||out.CompletedAt==nil||out.CompletedAt.Before(*out.RegisteredAt){return out}
     lo,hi:=*out.RegisteredAt,*out.CompletedAt
     elapsed:=hi.Sub(lo).Milliseconds()
     out.TotalElapsedMillis=&elapsed

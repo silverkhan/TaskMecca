@@ -103,6 +103,9 @@ type WorkflowCollectionFailure struct {
 }
 
 func workflowActorRole(path string) string {
+	if path == "/root/worker" {
+		return "worker"
+	}
 	if path == "/root/registrar" {
 		return "registrar"
 	}
@@ -254,7 +257,7 @@ func workflowRoleFacts(in WorkflowInput, w *Workflow, rows map[string]*WorkflowR
 		}
 		// Execution relays already have their original interval. Registration,
 		// assignment, wait and completion remain source points for their actor.
-		if f.Kind == "started" || f.Kind == "resumed" {
+		if f.EvidenceSource != WorkerNoteSource && (f.Kind == "started" || f.Kind == "resumed") {
 			continue
 		}
 		if f.Actor == "" {

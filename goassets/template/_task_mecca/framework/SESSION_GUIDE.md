@@ -1,5 +1,18 @@
 # Task Mecca Session Guide
 
+## 기본 모드 · 워커 작업 노트
+
+루트는 합의한 목표·제약·완료 조건과 필요한 대화 참조를 워커에게 한 번 전달하고 사용자 대화를 이어갑니다. 워커는 작업 방식과 도구를 정하고 작업 본문을 직접 작성합니다. 기존에 관리형 정책이 적용된 작업은 지정된 정책을 따릅니다.
+
+- 새 작업은 기존 계약 형식으로 항목 하나를 작성하고 `task-mecca work register --project DIR --input task.json`을 호출합니다. 파일에는 `schema_version: 1`과 `tasks` 배열을 넣습니다. 각 작업에는 `key`, `title`, `kind` (`simple` 또는 `defined`), `goal`, `acceptance_criteria`가 필요합니다. 관리형 역할 정책이 있는 작업에는 기존 `contract` 경로를 사용합니다.
+- 기존 항목에는 `task-mecca work attach --project DIR --task ID --key KEY`로 메모를 연결합니다. 기존 항목의 승인 및 완료 상태는 기존 절차를 따릅니다.
+- `task-mecca work note --project DIR --key KEY --event-id start --kind start`로 착수 시각을 남깁니다. 중요한 결정은 `--kind note --text "결정과 이유"`로 기록하고, 대기·재개·결과가 생기면 `wait`, `resume`, `finish` 중 해당하는 종류를 사용합니다. 읽기는 `task-mecca work show --project DIR --key KEY`입니다.
+- `KEY`는 manifest와 같은 키입니다. 등록 전에 남긴 노트도 등록 시 연결됩니다. 다시 시도할 때는 같은 키, 같은 입력, 같은 이벤트 ID를 사용합니다. 한 번의 논리 사건에는 고유한 이벤트 ID를 부여합니다.
+- 노트 저장은 로컬 영수증으로 확인합니다. `ack_us`는 CLI가 처리한 저장 확인 시간입니다. 노트 저장에 문제가 생기면 이미 승인된 작업은 이어가고, 같은 입력으로 기록을 복구합니다. 작업 보고 시각은 간트에 표시되며 측정된 활동 시간과 구분합니다.
+
+아래 인계·운영 역할 절차는 **관리형 작업**에 적용합니다.
+
+
 > **CLI 명령 선택·등록/승인/인계·실패 재개:** [CLI_OPERATIONS_PLAYBOOK.md](CLI_OPERATIONS_PLAYBOOK.md)를 먼저 확인한다. 신규 CLI가 설치되어 있지 않은 경우에만 구형 수동 절차를 사용하고, 사용자 승인/등록 이력을 두 번 기록하지 않는다.
 
 ## 신규 CLI 작업 선택

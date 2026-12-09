@@ -195,3 +195,15 @@ test('Activity correlates a pre-header abort, preserves warm evidence and retrie
   assert.equal(new Set(ids).size,4);
   ids.forEach(id=>assert.match(id,/^[a-f0-9]{32}$/));
 });
+
+test('Worker notes are visible without the managed workflow prompts',()=>{
+  const a=page(),data=fixture.payload('history');
+  data.work_record=true;
+  data.work_notes=[{kind:'finish',recorded_at:data.workflow.axis.end,text:'<completed>'}];
+  const html=a.activityMetricsBody(data,'FLOW-1');
+  assert.match(html,/워커 작업 노트/);
+  assert.match(html,/작업 완료.*&lt;completed&gt;/);
+  assert.match(html,/실측 활동을 구분/);
+  assert.doesNotMatch(html,/<completed>/);
+  assert.doesNotMatch(html,/data-measurement-status/);
+});

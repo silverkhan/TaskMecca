@@ -322,12 +322,25 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		w.Axis.Basis = "activity_only_incomplete"
 		w.Axis.BoundaryStatus = "registration_missing"
 	}
+	for _, fact := range in.Facts {
+		if !strings.EqualFold(fact.TaskID, in.TaskID) || fact.EvidenceSource != WorkerNoteSource || fact.Kind != "started" {
+			continue
+		}
+		if w.Axis.Start == nil || fact.OccurredAt.Before(*w.Axis.Start) {
+			at := fact.OccurredAt
+			w.Axis.Start = &at
+			w.Axis.Basis = "worker_reported_start"
+			w.Axis.BoundaryStatus = "reported"
+		}
+	}
 	if w.Axis.End == nil && w.Axis.Start != nil {
 		now := in.Now
 		w.Axis.End = &now
 		w.Axis.Open = true
-		w.Axis.Basis = "registered_current"
-		if w.Lifecycle.RegisteredAt == nil {
+		if w.Axis.Basis != "worker_reported_start" {
+			w.Axis.Basis = "registered_current"
+		}
+		if w.Lifecycle.RegisteredAt == nil && w.Axis.Basis != "worker_reported_start" {
 			w.Axis.Basis = "activity_only_incomplete"
 		}
 	}
@@ -787,6 +800,14 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 	w.Current = WorkflowCurrent{Phase: "unknown", Basis: "insufficient_evidence", NextAction: "verify_execution_evidence", RoundStatus: "unclassified"}
 	if len(facts) > 0 {
 		latest := facts[len(facts)-1]
+		if latest.Kind == "registered" {
+			for i := len(facts) - 2; i >= 0; i-- {
+				if facts[i].EvidenceSource == WorkerNoteSource {
+					latest = facts[i]
+					break
+				}
+			}
+		}
 		w.Current.Round = roundNumber(latest.OccurredAt, boundaries, known)
 		w.Current.RoundStatus = roundStatus(w.Current.Round)
 		for i := len(facts) - 1; i >= 0; i-- {

@@ -187,6 +187,7 @@ func DashboardSnapshot(project,root string,recentDoneLimit int) (map[string]any,
         }
         if condition:=control.NotificationCondition[id]; len(condition)>0 { item["notification_condition"]=condition }
         applyCompletionReviewItem(item,activity[id])
+        applyWorkerNoteState(project,row,item)
         allItems[id]=item
     }
 

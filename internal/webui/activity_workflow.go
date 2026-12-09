@@ -26,6 +26,7 @@ import (
 	"github.com/silverkhan/TaskMecca/internal/reviewcontinuity"
 	"github.com/silverkhan/TaskMecca/internal/rolepolicy"
 	"github.com/silverkhan/TaskMecca/internal/runtimeobs"
+	"github.com/silverkhan/TaskMecca/internal/worklog"
 )
 
 // This exact payload constructor is shared by the ordinary product Activity
@@ -35,11 +36,62 @@ func activityReadPayload(ctx stdcontext.Context, project, task string, events []
 	boundaries, boundaryErr := runtimeobs.ReadOperationBoundaries(project)
 	events = workflowActivityAt(events, now)
 	boundaries = workflowBoundariesAt(boundaries, now)
+	record, notesErr := worklog.ForTask(project, task)
+	if notesErr == nil && record.OwnsLifecycle {
+		facts = appendWorkerNoteFacts(facts, task, record.Notes)
+	}
 	facts = workflowFactsAt(facts, now)
 	cutoff := activity.WorkflowCompletionCutoff(task, facts, now)
 	confirmedEvents := workflowActivityAt(events, cutoff)
-	summary := activity.SummarizeWithOperationSources(task, confirmedEvents, workflowBoundariesAt(boundaries, cutoff))
-	return map[string]any{"task_id": task, "events": events, "summary": summary, "test_report": activity.SummarizeTests(summary.Segments), "review_report": activity.SummarizeReviews(confirmedEvents, summary.Segments), "lifecycle_coverage": activity.SummarizeLifecycle(task, workflowFactsAt(facts, cutoff), summary.Segments), "lifecycle_findings": findings, "workflow": readActivityWorkflowFrom(ctx, project, task, events, summary, facts, boundaries, boundaryErr, now, trace)}
+	confirmedFacts := workflowFactsAt(facts, cutoff)
+	confirmedBoundaries := workflowBoundariesAt(boundaries, cutoff)
+	summary := activity.SummarizeWithOperationSources(task, confirmedEvents, confirmedBoundaries)
+	var workflow activity.Workflow
+	if record.OwnsLifecycle {
+		// A Worker record has no managed role dispatch or review gate. The
+		// Activity reader needs local facts and existing observation receipts.
+		input := activity.WorkflowInput{
+			TaskID: task, Events: confirmedEvents, Summary: summary, Facts: confirmedFacts,
+			SourceProject: project, Now: now,
+		}
+		receipts, receiptErr := runtimeobs.ReadCollectionReceiptsAsOf(project, cutoff)
+		workflow = activity.AttachExecutionCoverageFrom(task, activity.SummarizeWorkflow(input), input, confirmedBoundaries, boundaryErr, receipts, receiptErr)
+	} else {
+		workflow = readActivityWorkflowFrom(ctx, project, task, events, summary, facts, boundaries, boundaryErr, now, trace)
+	}
+	return map[string]any{
+		"task_id": task, "events": events, "summary": summary,
+		"test_report": activity.SummarizeTests(summary.Segments),
+		"review_report": activity.SummarizeReviews(confirmedEvents, summary.Segments),
+		"lifecycle_coverage": activity.SummarizeLifecycle(task, confirmedFacts, summary.Segments),
+		"lifecycle_findings": findings, "work_record": record.OwnsLifecycle,
+		"work_notes": record.Notes, "work_notes_unavailable": notesErr != nil, "workflow": workflow,
+	}
+}
+
+// Worker notes are reported lifecycle facts. They cannot create measured
+// Activity, attest a role-policy approval or close a managed handoff.
+func appendWorkerNoteFacts(facts []activity.LifecycleFact, task string, notes []worklog.Note) []activity.LifecycleFact {
+	for _, note := range notes {
+		kind := ""
+		switch note.Kind {
+		case "start":
+			kind = "started"
+		case "wait":
+			kind = "waiting"
+		case "resume":
+			kind = "resumed"
+		case "finish":
+			kind = "completed"
+		}
+		if kind != "" {
+			facts = append(facts, activity.LifecycleFact{
+				EventID: backlog.LifecycleEventID(task, kind, "work-note:"+note.ID), TaskID: task,
+				Kind: kind, OccurredAt: note.At, RecordedAt: note.At, EvidenceSource: activity.WorkerNoteSource, Actor: "/root/worker",
+			})
+		}
+	}
+	return facts
 }
 
 func workflowActivityAt(events []activity.Event, now time.Time) []activity.Event {

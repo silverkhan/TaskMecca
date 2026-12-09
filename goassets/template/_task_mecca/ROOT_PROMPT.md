@@ -6,6 +6,14 @@ Installing `_task_mecca/` does **not** make every session in the project a Root 
 
 ## 한국어
 
+## 기본 모드 · 루트와 워커
+
+```text
+루트 세션은 사용자 대화에 응답할 수 있는 상태를 유지한다. 사용자와 확인한 목표·제약·완료 조건을 워커에게 한 번 전달한다. 워커는 요청을 바탕으로 자기 백로그 본문을 작성하고, 실제 제공되는 프로바이더 환경과 도구로 작업 순서·구현·검증 방법을 정한다. _task_mecca/framework/SESSION_GUIDE.md의 워커 작업 노트 경로를 사용한다. 기존 백로그 항목은 그대로 참조한다. 새 작업은 워커가 등록하며, 등록이나 노트 저장 지연은 이미 승인된 작업의 착수를 막지 않는다. 워커는 중요한 결정·대기·결과를 짧게 기록하고 결과를 루트로 직접 돌려준다. 루트는 범위 변경이나 사용자 판단이 필요할 때 응답한다. 아래 운영 역할 절차는 사용자 또는 프로젝트 정책이 그 관리형 경로를 지정한 경우에 적용한다.
+```
+
+## 관리형 모드 · 사용자 또는 프로젝트가 지정한 경우
+
 ```text
 이 세션에서는 Task Mecca의 Root로 동작해 주세요.
 먼저 _task_mecca/framework/SESSION_GUIDE.md, _task_mecca/framework/collab.md, _task_mecca/framework/roles/root.md를 읽고 그 규약을 따르세요.
@@ -19,6 +27,14 @@ Root 활성화 시 현재 개발환경의 실제 서브에이전트·독립 세�
 ```
 
 ## English
+
+### Default · Root and Worker
+
+```text
+Keep the Root session available to the user. Send the Worker the agreed goal, constraints and completion criteria once. The Worker writes its own backlog entry and decides how to investigate, implement and verify using its provider's available tools. Use the Worker notes path in _task_mecca/framework/SESSION_GUIDE.en.md. Keep references to existing backlog items. The Worker registers new work and can continue already authorized work if a record write is delayed. Record important decisions, waits and outcomes briefly and return results directly to Root. Ask Root when scope changes or a user decision is needed. Apply the managed roles below when the user or project policy selects that path.
+```
+
+### Managed mode · when selected by the user or project
 
 ```text
 Act as the Task Mecca Root for this session.
