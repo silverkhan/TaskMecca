@@ -251,7 +251,7 @@ func BacklogPage(project,root string,page,pageSize int,statuses,tags []string,se
             if values,ok:=b["waiting_for"].([]string); ok { waiting=values }
         }
         workState:=map[string]any{}
-        applyWorkerNoteState(project,row,workState)
+        applyWorkNoteState(project,row,workState)
         businessFileState:=row.State
         if reported:=toString(workState["state"]); reported!="" {
             state=reported
@@ -349,7 +349,7 @@ func TaskContent(project, root, id string) (map[string]any, error) {
     } else if ok {
         item:=dashboardItem(cached,cached.State,nil,map[string]any{},nil)
         item["activity"]=map[string]any{"health":"n/a"}
-        applyWorkerNoteState(project,cached,item)
+        applyWorkNoteState(project,cached,item)
         item["content_only"]=true
         if cached.State=="todo" && item["work_record"]!=true {item["state_provisional"]=true}
         return item,nil
@@ -368,15 +368,15 @@ func TaskContent(project, root, id string) (map[string]any, error) {
     }
     item:=dashboardItem(row,state,waiting,map[string]any{},nil)
     item["activity"]=map[string]any{"health":"n/a"}
-    applyWorkerNoteState(project,row,item)
+    applyWorkNoteState(project,row,item)
     item["content_only"]=true
     return item,nil
 }
 
-// Worker note status is a display projection. The managed file state and
+// Work note status is a display projection. The managed file state and
 // formal completion/acceptance journals retain their own meanings.
-func applyWorkerNoteState(project string, row Record, item map[string]any) {
-    if row.Fields["등록자"] != "/root/worker" || row.State != "todo" {
+func applyWorkNoteState(project string, row Record, item map[string]any) {
+    if (row.Fields["등록자"] != "/root" && row.Fields["등록자"] != "/root/worker") || row.State != "todo" {
         return
     }
     record, err := worklog.ForTask(project, row.ID)
@@ -384,6 +384,8 @@ func applyWorkerNoteState(project string, row Record, item map[string]any) {
         return
     }
     item["work_record"] = true
+    if record.Actor != "" { item["work_actor"] = record.Actor }
+    if record.Session != "" { item["work_session"] = record.Session }
     for i := len(record.Notes)-1; i >= 0; i-- {
         note := record.Notes[i]
         switch note.Kind {

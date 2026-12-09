@@ -7,6 +7,11 @@ import (
 )
 
 const WorkerNoteSource = "worker_note"
+const RootNoteSource = "root_note"
+
+func IsWorkNoteSource(source string) bool {
+    return source == WorkerNoteSource || source == RootNoteSource
+}
 
 // LifecycleFact is a durable, independently reported backlog transition.
 // It is intentionally not an Activity Event: a Worker report of "waiting"
@@ -113,7 +118,7 @@ func SummarizeLifecycle(taskID string,facts []LifecycleFact,segments []Segment)L
         pending=""
     }
     for _,e:=range sorted {
-        workerReported = workerReported || e.EvidenceSource == WorkerNoteSource
+        workerReported = workerReported || IsWorkNoteSource(e.EvidenceSource)
         switch e.Kind {
         case "assigned", "started", "resumed", "waiting":
             if out.CompletedAt!=nil && e.OccurredAt.After(*out.CompletedAt){out.CompletedAt=nil}
@@ -134,7 +139,7 @@ func SummarizeLifecycle(taskID string,facts []LifecycleFact,segments []Segment)L
             if pending=="explicit_wait"{finishWait(e)}
             pending=""
         case "completed":
-            if e.EvidenceSource == WorkerNoteSource || (out.RegisteredAt != nil && !e.OccurredAt.Before(*out.RegisteredAt)) {
+            if IsWorkNoteSource(e.EvidenceSource) || (out.RegisteredAt != nil && !e.OccurredAt.Before(*out.RegisteredAt)) {
                 completed:=e.OccurredAt
                 if out.CompletedAt==nil || completed.After(*out.CompletedAt){out.CompletedAt=&completed;out.CompletionHistory=append(out.CompletionHistory,completed)}
             }

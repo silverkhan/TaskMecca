@@ -323,13 +323,14 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		w.Axis.BoundaryStatus = "registration_missing"
 	}
 	for _, fact := range in.Facts {
-		if !strings.EqualFold(fact.TaskID, in.TaskID) || fact.EvidenceSource != WorkerNoteSource || fact.Kind != "started" {
+		if !strings.EqualFold(fact.TaskID, in.TaskID) || !IsWorkNoteSource(fact.EvidenceSource) || fact.Kind != "started" {
 			continue
 		}
-		if w.Axis.Start == nil || fact.OccurredAt.Before(*w.Axis.Start) {
+		if w.Axis.Start == nil || fact.OccurredAt.Before(*w.Axis.Start) || (fact.EvidenceSource == RootNoteSource && w.Axis.Basis != "root_reported_start") {
 			at := fact.OccurredAt
 			w.Axis.Start = &at
 			w.Axis.Basis = "worker_reported_start"
+			if fact.EvidenceSource == RootNoteSource { w.Axis.Basis = "root_reported_start" }
 			w.Axis.BoundaryStatus = "reported"
 		}
 	}
@@ -337,10 +338,10 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		now := in.Now
 		w.Axis.End = &now
 		w.Axis.Open = true
-		if w.Axis.Basis != "worker_reported_start" {
+		if w.Axis.Basis != "worker_reported_start" && w.Axis.Basis != "root_reported_start" {
 			w.Axis.Basis = "registered_current"
 		}
-		if w.Lifecycle.RegisteredAt == nil && w.Axis.Basis != "worker_reported_start" {
+		if w.Lifecycle.RegisteredAt == nil && w.Axis.Basis != "worker_reported_start" && w.Axis.Basis != "root_reported_start" {
 			w.Axis.Basis = "activity_only_incomplete"
 		}
 	}
@@ -802,7 +803,7 @@ func SummarizeWorkflow(in WorkflowInput) Workflow {
 		latest := facts[len(facts)-1]
 		if latest.Kind == "registered" {
 			for i := len(facts) - 2; i >= 0; i-- {
-				if facts[i].EvidenceSource == WorkerNoteSource {
+				if IsWorkNoteSource(facts[i].EvidenceSource) {
 					latest = facts[i]
 					break
 				}

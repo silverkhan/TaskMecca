@@ -21,11 +21,11 @@ import (
 var workPrefix = regexp.MustCompile(`^[A-Z]+$`)
 
 func workUsage(out io.Writer) {
-	fmt.Fprintln(out, "task-mecca work register --project DIR --input MANIFEST.json [--prefix B]")
-	fmt.Fprintln(out, "task-mecca work note --project DIR --key KEY --event-id ID [--kind start|note|wait|resume|finish] --text TEXT")
+	fmt.Fprintln(out, "task-mecca work register --project DIR --input MANIFEST.json [--prefix B] [--session NATIVE-ID]")
+	fmt.Fprintln(out, "task-mecca work note --project DIR --key KEY --event-id ID [--kind start|note|wait|resume|finish|phase-start|phase-end] [--span ID] [--type WORK-TYPE] [--session NATIVE-ID] --text TEXT")
 	fmt.Fprintln(out, "task-mecca work attach --project DIR --task TASK-ID --key KEY")
 	fmt.Fprintln(out, "task-mecca work show --project DIR --key KEY")
-	fmt.Fprintln(out, "The manifest contains one Worker-authored task. Use its key for notes, even before registration. JSON output is automatic.")
+	fmt.Fprintln(out, "The manifest contains one Root-authored task. Use its key for notes, even before registration. JSON output is automatic.")
 }
 
 func runWorkCLI(args []string, stdin io.Reader, out, stderr io.Writer) int {
@@ -38,7 +38,8 @@ func runWorkCLI(args []string, stdin io.Reader, out, stderr io.Writer) int {
 	flags := flag.NewFlagSet("work "+action, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	project := flags.String("project", ".", "canonical project")
-	var input, prefix, key, eventID, kind, text, task *string
+	var input, prefix, key, eventID, kind, text, task, workType, span *string
+	session := flags.String("session", "", "provider-native Root session ID, when available")
 	switch action {
 	case "register":
 		input = flags.String("input", "-", "single-task manifest file or - for stdin")
@@ -46,8 +47,10 @@ func runWorkCLI(args []string, stdin io.Reader, out, stderr io.Writer) int {
 	case "note":
 		key = flags.String("key", "", "stable task key")
 		eventID = flags.String("event-id", "", "stable event ID, reused on retry")
-		kind = flags.String("kind", "note", "start, note, wait, resume or finish")
+		kind = flags.String("kind", "note", "start, note, wait, resume, finish, phase-start or phase-end")
+		span = flags.String("span", "", "stable paired phase identifier")
 		text = flags.String("text", "", "short work note")
+		workType = flags.String("type", "", "work type for the note")
 	case "attach":
 		task = flags.String("task", "", "existing backlog ID")
 		fallthrough
@@ -95,7 +98,7 @@ func runWorkCLI(args []string, stdin io.Reader, out, stderr io.Writer) int {
 		if err != nil {
 			return reportError(err)
 		}
-		result, err := registerWork(root, *prefix, manifest, out, stderr)
+		result, err := registerWork(root, *prefix, *session, manifest, out, stderr)
 		if err != nil {
 			return reportError(err)
 		}
@@ -108,12 +111,12 @@ func runWorkCLI(args []string, stdin io.Reader, out, stderr io.Writer) int {
 		return 0
 	case "attach":
 		id := strings.ToUpper(strings.TrimSpace(*task))
-		if err := attachWork(root, id, *key); err != nil {
+		if err := attachWork(root, id, *key, *session); err != nil {
 			return reportError(err)
 		}
 		return emitBatchJSON(map[string]string{"task_id": id, "key": *key}, out, stderr)
 	case "note":
-		note, err := worklog.Append(root, *key, worklog.Note{ID: *eventID, Kind: *kind, Text: *text})
+		note, err := worklog.Append(root, *key, worklog.Note{ID: *eventID, Kind: *kind, Text: *text, Type: *workType, Session: *session, Span: *span})
 		if err != nil {
 			return reportError(err)
 		}
@@ -150,21 +153,18 @@ func workManifest(raw []byte) (contractManifest, error) {
 	if manifest.Tasks[0].RolePolicy != nil {
 		return manifest, errors.New("use the managed contract flow for tasks with an explicit role policy")
 	}
-	if registrant := manifest.Tasks[0].RegisteredBy; registrant != "" && registrant != "/root/worker" {
-		return manifest, errors.New("work register records the registrant as /root/worker")
+	if registrant := manifest.Tasks[0].RegisteredBy; registrant != "" && registrant != "/root" && registrant != "/root/worker" {
+		return manifest, errors.New("work register accepts /root, or /root/worker for legacy records")
 	}
-	manifest.Tasks[0].RegisteredBy = "/root/worker"
 	return manifest, nil
 }
 
-func registerWork(project, prefix string, manifest contractManifest, out, stderr io.Writer) (batchResult, error) {
+func registerWork(project, prefix, session string, manifest contractManifest, out, stderr io.Writer) (batchResult, error) {
 	key := manifest.Tasks[0].Key
 	request := "work-" + hashBatchBytes([]byte(key))
-	serialized, err := json.Marshal(manifest)
-	if err != nil {
-		return batchResult{}, err
+	if session != "" && !worklog.ValidKey(session) {
+		return batchResult{}, errors.New("invalid session ID")
 	}
-	hash := hashBatchBytes(serialized)
 	releaseGuard, err := projectguard.AcquireWrite(project)
 	if err != nil {
 		return batchResult{}, err
@@ -181,6 +181,24 @@ func registerWork(project, prefix string, manifest contractManifest, out, stderr
 		return batchResult{}, err
 	}
 	plan, err := readBatchPlan(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return batchResult{}, err
+	}
+	task := &manifest.Tasks[0]
+	if task.RegisteredBy == "" {
+		task.RegisteredBy = "/root"
+		if len(plan.Tasks) == 1 && plan.Tasks[0].WorkerNotes {
+			task.RegisteredBy = "/root/worker"
+		}
+	}
+	if session != "" && task.RegisteredBy != "/root" {
+		return batchResult{}, errors.New("Root session applies only to Root work")
+	}
+	serialized, marshalErr := json.Marshal(manifest)
+	if marshalErr != nil {
+		return batchResult{}, marshalErr
+	}
+	hash := hashBatchBytes(serialized)
 	if errors.Is(err, os.ErrNotExist) {
 		if validateContractBatchInput(project, &manifest, false, out, stderr) != 0 {
 			return batchResult{}, errors.New("invalid work registration manifest")
@@ -189,7 +207,9 @@ func registerWork(project, prefix string, manifest contractManifest, out, stderr
 		if err != nil {
 			return batchResult{}, err
 		}
-		plan.Tasks[0].WorkerNotes = true
+		plan.Tasks[0].WorkerNotes = task.RegisteredBy == "/root/worker"
+		plan.Tasks[0].RootNotes = task.RegisteredBy == "/root"
+		plan.Tasks[0].RootSession = session
 		plan.PlanDigest = batchPlanDigest(plan)
 		if err = writeBatchPlan(path, plan); err != nil {
 			return batchResult{}, err
@@ -198,12 +218,16 @@ func registerWork(project, prefix string, manifest contractManifest, out, stderr
 		return batchResult{}, err
 	}
 	if plan.Project != project || plan.RequestID != request || plan.Prefix != prefix || plan.ManifestSHA256 != hash ||
-		len(plan.Tasks) != 1 || !plan.Tasks[0].WorkerNotes || plan.Tasks[0].Key != key {
+		len(plan.Tasks) != 1 || (!plan.Tasks[0].WorkerNotes && !plan.Tasks[0].RootNotes) || plan.Tasks[0].RootSession != session || plan.Tasks[0].Key != key {
 		return batchResult{}, errors.New("work key already has a different registration")
 	}
 	result := applyContractBatch(plan, manifest)
 	if result.Status == "success" {
-		if err := worklog.Link(project, plan.Tasks[0].ID, worklog.TaskRecord{Key: key, OwnsLifecycle: true}); err != nil {
+		record := worklog.TaskRecord{Key: key, OwnsLifecycle: true, Session: session}
+		if plan.Tasks[0].RootNotes {
+			record.Actor = "/root"
+		}
+		if err := worklog.Link(project, plan.Tasks[0].ID, record); err != nil {
 			result.Status, result.Error = "partial", err.Error()
 			result.NextAction = "Retry work register with the same key and manifest to restore the note link."
 		}
@@ -211,7 +235,7 @@ func registerWork(project, prefix string, manifest contractManifest, out, stderr
 	return result, nil
 }
 
-func attachWork(project, task, key string) error {
+func attachWork(project, task, key, session string) error {
 	if !worklog.ValidKey(key) {
 		return errors.New("invalid work key")
 	}
@@ -227,5 +251,5 @@ func attachWork(project, task, key string) error {
 	if !exists {
 		return fmt.Errorf("backlog task not found: %s", task)
 	}
-	return worklog.Link(project, task, worklog.TaskRecord{Key: key})
+	return worklog.Link(project, task, worklog.TaskRecord{Key: key, Actor: "/root", Session: session})
 }

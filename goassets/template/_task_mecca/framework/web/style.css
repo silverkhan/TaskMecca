@@ -2663,3 +2663,14 @@ select.tm-combo-native{position:absolute!important;width:1px!important;height:1p
    run geometry/data keep its true timestamps; this is a display minimum. */
 
 @media(forced-colors:active){.workflow-execution-paint{background:GrayText;forced-color-adjust:none}}
+
+
+.root-work-timeline { margin-block: .75rem; }
+.root-work-axis { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .4rem 1rem; font-size: .82rem; }
+.root-work-lane { display: grid; grid-template-columns: minmax(5.5rem, 1fr) minmax(0, 3fr); gap: .6rem; align-items: start; margin-block: .5rem; }
+.root-work-lane summary { overflow-wrap: anywhere; }
+.root-work-lane li { overflow-wrap: anywhere; font-size: .82rem; }
+.root-work-track { position: relative; height: 1.25rem; border-block-end: 1px solid currentColor; }
+.root-work-span { position: absolute; top: .3rem; min-width: 2px; max-width: 100%; height: .6rem; border: 1px solid currentColor; box-sizing: border-box; transform: translateX(-1px); }
+.root-work-span.is-measured { background: currentColor; }
+.root-work-span.is-reported { border-style: dashed; }

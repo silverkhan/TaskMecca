@@ -1,5 +1,7 @@
 # Task Mecca
 
+Use a Root session to perform new work directly and record its backlog and work type. See the [session guide](SESSION_GUIDE.en.md). The role hierarchy and handoffs below describe existing managed work.
+
 For first use, you only need the following three steps.
 
 ## 1. Launch the dashboard

@@ -1,6 +1,7 @@
 package runtimeobs
 
 import (
+	"github.com/silverkhan/TaskMecca/internal/worklog"
 	"fmt"
 	"sort"
 	"time"
@@ -61,6 +62,8 @@ func applySessionUsage(roots []RootSession, attempts []Attempt, now time.Time) {
 }
 
 type SessionWorkload struct {
+	RootWork []worklog.RootTask `json:"root_work,omitempty"`
+	RootWorkUnavailable bool `json:"root_work_unavailable,omitempty"`
 	Representative     *RootSession                        `json:"representative,omitempty"`
 	RepresentativePage int                                 `json:"representative_page,omitempty"`
 	CurrentExecution   map[string]CurrentExecutionSnapshot `json:"current_execution,omitempty"`

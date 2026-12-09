@@ -1,5 +1,7 @@
 # Task Mecca 협업 규약
 
+새 작업의 기본 흐름은 [루트 직접 작업](SESSION_GUIDE.md)입니다. 이 문서의 Registrar·Controller·Worker 절차는 기존 관리형 과제의 해석과 복구에 사용합니다.
+
 ## 공통 실행 체크리스트
 
 Worker의 수동 운영원장 쓰기 금지와 승인된 CLI preflight ephemeral probe/cache·runtime hook 자동 관측 예외를 구분한다. 실패/unknown durable report 보존 경로와 cleanup 전 회수는 공통 절차를 따른다.

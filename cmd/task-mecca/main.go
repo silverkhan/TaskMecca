@@ -51,7 +51,43 @@ func webLaunchRoot(root string, explicit bool) string {
     return webui.GlobalWebRoot()
 }
 
+func legacyCoordinationUsage() int {
+    fmt.Fprintln(os.Stderr, "For existing managed tasks, use 'task-mecca legacy COMMAND ...'. Use 'task-mecca work' for direct Root work.")
+    return 2
+}
+
+func usesLegacyCoordination(args []string) bool {
+    if len(args) == 0 { return false }
+    switch args[0] {
+    case "flow", "subcontroller":
+        return true
+    case "orchestration":
+        if len(args) < 2 { return false }
+        switch strings.ToLower(strings.TrimSpace(args[1])) {
+        case "modes", "configure", "decide", "notify", "environment", "evidence":
+            return true
+        }
+    case "handoff":
+        if len(args) < 2 { return false }
+        switch strings.ToLower(args[1]) {
+        case "prepare", "claim", "transfer", "recover-plan", "redispatch", "mark", "reconcile", "record", "transport-plan":
+            return true
+        }
+    }
+    return false
+}
+
 func run(args []string) int {
+    legacy := len(args) > 0 && args[0] == "legacy"
+    if legacy {
+        args = args[1:]
+        if len(args) == 0 || (args[0] != "flow" && args[0] != "subcontroller" && args[0] != "orchestration" && args[0] != "handoff" && args[0] != "runtime") {
+            fmt.Fprintln(os.Stderr, "usage: task-mecca legacy flow|subcontroller|orchestration|handoff|runtime ...")
+            return 2
+        }
+    } else if usesLegacyCoordination(args) {
+        return legacyCoordinationUsage()
+    }
     // A side-effect-free capability handshake is checked by CI before it
     // advertises that this exact PR binary can return to pinned Dev.
     if len(args)==2 && args[0]=="environment" && args[1]=="capability" {
@@ -568,6 +604,7 @@ func run(args []string) int {
                 }
             }
         case "assign":
+            if !legacy { return legacyCoordinationUsage() }
             if len(positional)!=3 { fmt.Fprintln(os.Stderr,"tags assign <task-id> <tag>"); return 2 }
             var report map[string]any
             report,err=backlog.TaskTagAdd(root,rootOption,positional[1],positional[2])
@@ -959,6 +996,7 @@ func run(args []string) int {
 			assignment,err=runtimeobs.RecordAssignment(runtimeProject,assignmentID,positional[1],positional[2],time.Now())
 			if err==nil { if jsonOutput { emitJSON(assignment) } else { fmt.Printf("%s %s %s %s\n",assignment.AssignmentID,assignment.TaskID,assignment.AgentPath,assignment.AssignedAt) } }
 		case "bind-assignment":
+		    if !legacy { return legacyCoordinationUsage() }
 			if len(positional)<3 || len(positional)>4 { fmt.Fprintln(os.Stderr,"runtime bind-assignment requires: <assignment-id> <runtime-agent-id> [parent-attempt-id]"); return 2 }
 			parent:=""
 			if len(positional)==4 { parent=positional[3] }

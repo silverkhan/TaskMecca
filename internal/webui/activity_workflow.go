@@ -38,7 +38,7 @@ func activityReadPayload(ctx stdcontext.Context, project, task string, events []
 	boundaries = workflowBoundariesAt(boundaries, now)
 	record, notesErr := worklog.ForTask(project, task)
 	if notesErr == nil && record.OwnsLifecycle {
-		facts = appendWorkerNoteFacts(facts, task, record.Notes)
+		facts = appendWorkNoteFacts(facts, task, record)
 	}
 	facts = workflowFactsAt(facts, now)
 	cutoff := activity.WorkflowCompletionCutoff(task, facts, now)
@@ -65,14 +65,18 @@ func activityReadPayload(ctx stdcontext.Context, project, task string, events []
 		"review_report": activity.SummarizeReviews(confirmedEvents, summary.Segments),
 		"lifecycle_coverage": activity.SummarizeLifecycle(task, confirmedFacts, summary.Segments),
 		"lifecycle_findings": findings, "work_record": record.OwnsLifecycle,
-		"work_notes": record.Notes, "work_notes_unavailable": notesErr != nil, "workflow": workflow,
+		"work_notes": record.Notes, "work_actor": record.Actor, "work_session": record.Session, "work_notes_unavailable": notesErr != nil, "workflow": workflow,
 	}
 }
 
-// Worker notes are reported lifecycle facts. They cannot create measured
+// Work notes are reported lifecycle facts. They cannot create measured
 // Activity, attest a role-policy approval or close a managed handoff.
-func appendWorkerNoteFacts(facts []activity.LifecycleFact, task string, notes []worklog.Note) []activity.LifecycleFact {
-	for _, note := range notes {
+func appendWorkNoteFacts(facts []activity.LifecycleFact, task string, record worklog.TaskRecord) []activity.LifecycleFact {
+	actor, source := "/root/worker", activity.WorkerNoteSource
+	if record.Actor == "/root" {
+		actor, source = record.Actor, activity.RootNoteSource
+	}
+	for _, note := range record.Notes {
 		kind := ""
 		switch note.Kind {
 		case "start":
@@ -87,7 +91,7 @@ func appendWorkerNoteFacts(facts []activity.LifecycleFact, task string, notes []
 		if kind != "" {
 			facts = append(facts, activity.LifecycleFact{
 				EventID: backlog.LifecycleEventID(task, kind, "work-note:"+note.ID), TaskID: task,
-				Kind: kind, OccurredAt: note.At, RecordedAt: note.At, EvidenceSource: activity.WorkerNoteSource, Actor: "/root/worker",
+				Kind: kind, OccurredAt: note.At, RecordedAt: note.At, EvidenceSource: source, Actor: actor,
 			})
 		}
 	}

@@ -1,5 +1,7 @@
 # Root 역할 (`/root`)
 
+새 작업의 기본 흐름은 [루트 직접 작업](../SESSION_GUIDE.md)입니다. 이 문서의 Registrar·Controller·Worker 절차는 기존 관리형 과제의 해석과 복구에 사용합니다.
+
 > **CLI 명령 선택·등록/승인/인계·실패 재개:** [CLI_OPERATIONS_PLAYBOOK.md](../CLI_OPERATIONS_PLAYBOOK.md)를 먼저 확인한다. 신규 CLI가 설치되어 있지 않은 경우에만 구형 수동 절차를 사용하고, 사용자 승인/등록 이력을 두 번 기록하지 않는다.
 
 ## 공통 실행 체크리스트

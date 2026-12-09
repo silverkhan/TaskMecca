@@ -355,3 +355,44 @@ func TestWorkerNotesProjectReportedGanttWithoutInventingActivity(t *testing.T) {
 		t.Fatalf("unexpected Worker note projection: axis=%+v measurement=%+v current=%+v notes=%+v", w.Axis, w.Measurement, w.Current, payload.Notes)
 	}
 }
+
+func TestDirectRootHTTPUsesExactNotesAndKeepsUnmeasuredTime(t *testing.T) {
+	project := t.TempDir()
+	t.Setenv("TASK_MECCA_HOME", t.TempDir())
+	registerWebFixture(t, project)
+	if err := worklog.Link(project, "B-1", worklog.TaskRecord{Key: "root-a", OwnsLifecycle: true, Actor: "/root", Session: "native-a"}); err != nil {
+		t.Fatal(err)
+	}
+	appendNote := func(id, kind, workType, span string) worklog.Note {
+		t.Helper()
+		note, err := worklog.Append(project, "root-a", worklog.Note{ID: id, Kind: kind, Type: workType, Span: span, Session: "native-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return note
+	}
+	start := appendNote("start", "start", "", "")
+	appendNote("prepare", "phase-start", "research", "plan")
+	appendNote("prepared", "phase-end", "research", "plan")
+	finish := appendNote("finish", "finish", "", "")
+	handler, err := Handler(project, "", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/activity?"+url.Values{"project": {project}, "task": {"B-1"}}.Encode(), nil))
+	var body struct {
+		Actor string `json:"work_actor"`
+		Session string `json:"work_session"`
+		Notes []worklog.Note `json:"work_notes"`
+		Workflow activity.Workflow `json:"workflow"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); response.Code != http.StatusOK || err != nil {
+		t.Fatalf("HTTP %d: %s (%v)", response.Code, response.Body, err)
+	}
+	w := body.Workflow
+	if body.Actor != "/root" || body.Session != "native-a" || len(body.Notes) != 4 || w.Axis.Start == nil || w.Axis.End == nil || !w.Axis.Start.Equal(start.At) ||
+		!w.Axis.End.Equal(finish.At) || w.Axis.Open || w.Axis.Basis != "root_reported_start" || w.Measurement.Activity.Millis != nil {
+		t.Fatalf("unexpected Root Activity payload: %+v", body)
+	}
+}

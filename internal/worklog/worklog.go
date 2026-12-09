@@ -1,4 +1,4 @@
-// Package worklog stores Worker-reported notes, separate from measured Activity.
+// Package worklog stores session work notes, separate from measured Activity.
 package worklog
 
 import (
@@ -23,10 +23,13 @@ var token = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:._/-]{0,190}$`)
 var taskID = regexp.MustCompile(`^[A-Z]+-[0-9]+$`)
 
 type Note struct {
-	ID   string    `json:"id"`
-	Kind string    `json:"kind"`
-	Text string    `json:"text,omitempty"`
-	At   time.Time `json:"recorded_at"`
+	ID      string    `json:"id"`
+	Kind    string    `json:"kind"`
+	Span    string    `json:"span,omitempty"`
+	Type    string    `json:"type,omitempty"`
+	Session string    `json:"session,omitempty"`
+	Text    string    `json:"text,omitempty"`
+	At      time.Time `json:"recorded_at"`
 }
 
 func ValidKey(key string) bool { return token.MatchString(key) }
@@ -45,9 +48,21 @@ func Append(project, key string, note Note) (Note, error) {
 		return Note{}, errors.New("work key and event ID must be stable identifiers")
 	}
 	switch note.Kind {
-	case "start", "note", "wait", "resume", "finish":
+	case "start", "note", "wait", "resume", "finish", "phase-start", "phase-end":
 	default:
-		return Note{}, errors.New("note kind must be start, note, wait, resume or finish")
+		return Note{}, errors.New("invalid work note kind")
+	}
+	switch note.Type {
+	case "", "requirements", "research", "implementation", "targeted_test", "full_regression", "build_check", "review", "other":
+	default:
+		return Note{}, errors.New("unsupported work type")
+	}
+	phase := note.Kind == "phase-start" || note.Kind == "phase-end"
+	if (phase && (!ValidKey(note.Span) || note.Type == "")) || (!phase && note.Span != "") {
+		return Note{}, errors.New("phase notes require a work type and span ID")
+	}
+	if note.Session != "" && !ValidKey(note.Session) {
+		return Note{}, errors.New("invalid session ID")
 	}
 	if !utf8.ValidString(note.Text) || len(note.Text) > 8192 || (note.Kind == "note" && strings.TrimSpace(note.Text) == "") {
 		return Note{}, errors.New("note text must be valid UTF-8, at most 8192 bytes and nonempty for kind note")
@@ -75,7 +90,7 @@ func Append(project, key string, note Note) (Note, error) {
 	if err := json.Unmarshal(data, &prior); err != nil {
 		return Note{}, err
 	}
-	if prior.ID != note.ID || prior.Kind != note.Kind || prior.Text != note.Text || prior.At.IsZero() {
+	if prior.ID != note.ID || prior.Kind != note.Kind || prior.Text != note.Text || prior.Type != note.Type || prior.Session != note.Session || prior.Span != note.Span || prior.At.IsZero() {
 		return Note{}, errors.New("event ID is already used by a different work note")
 	}
 	return prior, syncDirectory(filepath.Dir(path))
@@ -86,6 +101,8 @@ func Append(project, key string, note Note) (Note, error) {
 type TaskRecord struct {
 	Key           string `json:"key"`
 	OwnsLifecycle bool   `json:"owns_lifecycle,omitempty"`
+	Actor         string `json:"actor,omitempty"`
+	Session       string `json:"session,omitempty"`
 	Notes         []Note `json:"-"`
 }
 
@@ -93,7 +110,7 @@ type TaskRecord struct {
 // caller holds the project write guard.
 func Link(project, task string, record TaskRecord) error {
 	path, err := linkPath(project, task)
-	if err != nil || !ValidKey(record.Key) {
+	if err != nil || !ValidKey(record.Key) || (record.Session != "" && !ValidKey(record.Session)) {
 		return errors.New("invalid work key or backlog ID")
 	}
 	body, err := json.Marshal(record)
@@ -108,7 +125,7 @@ func Link(project, task string, record TaskRecord) error {
 	if err != nil {
 		return err
 	}
-	if prior.Key != record.Key || prior.OwnsLifecycle != record.OwnsLifecycle {
+	if prior.Key != record.Key || prior.OwnsLifecycle != record.OwnsLifecycle || prior.Actor != record.Actor || prior.Session != record.Session {
 		return errors.New("backlog ID already links to a different work record")
 	}
 	return syncDirectory(filepath.Dir(path))
@@ -130,7 +147,7 @@ func readTaskLink(path string) (TaskRecord, error) {
 	if err := json.Unmarshal(data, &record); err != nil {
 		return record, err
 	}
-	if !ValidKey(record.Key) {
+	if !ValidKey(record.Key) || (record.Session != "" && !ValidKey(record.Session)) {
 		return record, errors.New("invalid work record key")
 	}
 	return record, nil
@@ -150,6 +167,62 @@ func ForTask(project, task string) (TaskRecord, error) {
 	}
 	record.Notes, err = Read(project, record.Key)
 	return record, err
+}
+
+// RootTask is a project-local work report, independent of provider liveness.
+type RootTask struct {
+	TaskID  string    `json:"task_id"`
+	Session string    `json:"session,omitempty"`
+	Kind    string    `json:"kind"`
+	At      time.Time `json:"recorded_at"`
+}
+
+func RootTasks(project string) ([]RootTask, error) {
+	dir := directory(project, "tasks")
+	links, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var tasks []RootTask
+	var failures []error
+	for _, link := range links {
+		id := strings.TrimSuffix(link.Name(), ".json")
+		if link.Type() != 0 || id == link.Name() || !taskID.MatchString(id) {
+			continue
+		}
+		record, err := readTaskLink(filepath.Join(dir, link.Name()))
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		if record.Actor != "/root" || !record.OwnsLifecycle {
+			continue
+		}
+		notes, err := Read(project, record.Key)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+	latest:
+		for i := len(notes) - 1; i >= 0; i-- {
+			note := notes[i]
+			switch note.Kind {
+			case "start", "resume", "wait", "finish":
+				if note.Kind != "finish" {
+					session := note.Session
+					if session == "" {
+						session = record.Session
+					}
+					tasks = append(tasks, RootTask{TaskID: id, Session: session, Kind: note.Kind, At: note.At})
+				}
+				break latest
+			}
+		}
+	}
+	return tasks, errors.Join(failures...)
 }
 
 func Read(project, key string) ([]Note, error) {

@@ -207,3 +207,22 @@ test('Worker notes are visible without the managed workflow prompts',()=>{
   assert.doesNotMatch(html,/<completed>/);
   assert.doesNotMatch(html,/data-measurement-status/);
 });
+
+test('Root work Gantt groups by work type and distinguishes reported spans from observation',()=>{
+  const a=page(),data=fixture.payload('history');
+  const start=data.workflow.axis.start,end=data.workflow.axis.end;
+  data.work_actor='/root';
+  data.work_notes=[
+    {kind:'phase-start',type:'research',span:'one',session:'left',recorded_at:start},
+    {kind:'phase-end',type:'research',span:'one',session:'right',recorded_at:end},
+    {kind:'phase-end',type:'research',span:'one',session:'left',recorded_at:end},
+  ];
+  data.workflow.rows=[{intervals:[{type:'implementation',start,end,measured:true}]}];
+  const html=a.activityMetricsBody(data,'FLOW-1');
+  assert.match(html,/작업 유형/);
+  assert.match(html,/data-work-type="research"/);
+  assert.match(html,/data-work-type="implementation"/);
+  assert.equal([...html.matchAll(/root-work-span is-reported/g)].length,1);
+  assert.equal([...html.matchAll(/root-work-span is-measured/g)].length,1);
+  assert.doesNotMatch(html,/data-workflow-row=|workflowRound/);
+});

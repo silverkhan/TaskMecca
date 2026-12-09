@@ -1,17 +1,21 @@
 # Task Mecca Session Guide
 
-## Default · Worker notes
+## Direct Root work
 
-Root sends the agreed goal, constraints, criteria and any necessary source link in one message and remains available to the user. The Worker writes its own task document and chooses how to investigate, implement and verify. Follow the designated policy for managed tasks.
+Agree on scope and completion criteria, then investigate, implement and verify in the same session. The user can assign parallel tasks to separate Roots. Use separate workspaces for concurrent code changes and follow existing backlog relations and dependencies.
 
-- For new work, write a single-task contract manifest and call `task-mecca work register --project DIR --input task.json`. The manifest uses `schema_version: 1` and a `tasks` array with `key`, `title`, `kind` (`simple` or `defined`), `goal` and `acceptance_criteria`. Keep using `contract` for work with an explicit managed role policy.
-- Attach notes to an existing item with `task-mecca work attach --project DIR --task ID --key KEY`. The original approval and completion process still governs that item.
-- Record a start with `task-mecca work note --project DIR --key KEY --event-id start --kind start`. Record important decisions with `--kind note --text "Decision and why"` and use `wait`, `resume` or `finish` for those reports. Read notes using `task-mecca work show --project DIR --key KEY`.
-- Use the manifest key for notes, including notes recorded before registration. Retry with the same input and event ID. Use a distinct event ID for each logical event.
-- The local receipt includes `ack_us`, the CLI processing time through acknowledgement. Continue already authorized work if recording fails and retry the same input. The Gantt identifies Worker-reported boundaries separately from measured Activity.
+- Attach notes to an existing item with `task-mecca work attach --project DIR --task ID --key KEY`. The item's existing state process still applies.
+- Register new work with `task-mecca work register --project DIR --input task.json`. The single-task manifest uses `schema_version: 1` and a `tasks` array with `key`, `title`, `kind` (`simple` or `defined`), `goal` and `acceptance_criteria`. Put related backlog IDs in the optional `related` array.
+- Record a start with `task-mecca work note --project DIR --key KEY --event-id start --kind start`. Use `--kind note --text "Decision and why"` for useful context, and `wait`, `resume` or `finish` for subsequent reports.
+- Pass `--session ID` on registration and notes when the exact provider-native session ID is known. Workload shows the session reference and reported state.
+- Record a work type span with two different event IDs and the same `--span ID --type TYPE`, using `phase-start` and `phase-end`. The Gantt distinguishes reported spans from measured Activity.
+- Notes can precede registration. Retry with the same key and event ID and continue authorized work.
 
-The handoff and operations rules below apply to **managed work**.
+## Existing managed work
 
+See the [CLI operations playbook](CLI_OPERATIONS_PLAYBOOK.md) for legacy registration and handoff commands.
+
+The following procedures are retained for interpreting and recovering existing managed work. Prefix managed handoff and assignment commands with `task-mecca legacy`.
 
 ## Shared execution checklist
 

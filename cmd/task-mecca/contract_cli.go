@@ -11,10 +11,13 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"unicode/utf8"
  "github.com/silverkhan/TaskMecca/internal/rolepolicy"
 )
+
+var contractRelatedID = regexp.MustCompile(`^[A-Z]+-[0-9]+$`)
 
 const contractMaxInputBytes = 8 << 20
 
@@ -41,6 +44,7 @@ type contractTask struct {
 	RegisteredBy       string   `json:"registered_by,omitempty"`
 	Tags               []string `json:"tags,omitempty"`
 	DependsOn          []string `json:"depends_on,omitempty"`
+	Related []string `json:"related,omitempty"`
 	Summary            string   `json:"summary,omitempty"`
 }
 
@@ -213,6 +217,11 @@ func validateContractManifest(manifest contractManifest) []contractFinding {
 		}
 		if strings.ContainsAny(task.SourceLabel,"\r\n") || strings.Contains(task.SourceLabel,"]") {add("INVALID_SOURCE_LABEL",prefix+".source_label","source label must be one line and contain no ]")}
 		deps:=map[string]bool{}
+		for j, id := range task.Related {
+			if !contractRelatedID.MatchString(id) {
+				add("INVALID_RELATED_ID", fmt.Sprintf("%s.related[%d]", prefix, j), "related must reference a backlog ID such as A-118")
+			}
+		}
 		for j,dep:=range task.DependsOn {
 			if strings.TrimSpace(dep)=="" {add("INVALID_DEPENDENCY",fmt.Sprintf("%s.depends_on[%d]",prefix,j),"dependency key must not be empty")}
 			if dep==key && key!="" {add("SELF_DEPENDENCY",prefix+".depends_on","a task cannot depend on itself")}
@@ -299,7 +308,11 @@ func renderContractMarkdown(task contractTask, options contractRenderOptions) st
 	default:
 		add("- 선행: 미연결 외부 키 [" + strings.Join(task.DependsOn, ", ") + "]")
 	}
-	add("- 연관: -")
+	if len(task.Related) > 0 {
+		add("- 연관: " + strings.Join(task.Related, ", "))
+	} else {
+		add("- 연관: -")
+	}
 	if len(task.Tags) > 0 {
 		add("- Tags: " + strings.Join(task.Tags, ", "))
 	} else {
@@ -438,6 +451,13 @@ func contractPolicyMarkdown(policy *rolepolicy.Policy) string {
 // Verify the actual section bodies and boundaries separately from rendering.
 // A digest of the rendered Markdown alone cannot detect a dropped input field.
 func verifyRenderedContract(task contractTask, markdown string) error {
+	if len(task.Related) > 0 {
+		header, _, _ := strings.Cut(markdown, "\n## 핵심 요약\n")
+		if !strings.Contains(header, "\n- 연관: "+strings.Join(task.Related, ", ")+"\n") {
+			return errors.New("related backlog IDs were not preserved")
+		}
+	}
+
 	definition := "## 작업 정의"
 	if task.Kind == "defined" {
 		definition = "## 요건 정의서"

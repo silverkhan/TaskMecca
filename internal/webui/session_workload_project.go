@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"github.com/silverkhan/TaskMecca/internal/worklog"
 	stdcontext "context"
 	"encoding/json"
 	"fmt"
@@ -31,6 +32,8 @@ var observeWorkloadRoot = runtimeobs.ObserveRootSessionState
 
 func enrichSessionWorkload(project string, ledger runtimeobs.Ledger, data *runtimeobs.SessionWorkload, now time.Time) {
 	data.CurrentExecution = currentExecutionEvidence(project, ledger, now, true)
+	records, err := worklog.RootTasks(project)
+	data.RootWork, data.RootWorkUnavailable = records, err != nil
 
 	for i := range data.Active.Items {
 		annotateSessionRole(&data.Active.Items[i], ledger, data.CurrentExecution)

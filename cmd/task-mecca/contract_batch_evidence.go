@@ -156,6 +156,9 @@ func matchesBatchEvent(event backlog.LifecycleTransition, request string, item b
 	if event.EventID != item.EventID || event.TaskID != item.ID || event.Kind != "registered" || event.EvidenceRef != "cli-batch:"+request {
 		return false
 	}
+	if item.RootNotes {
+		return event.Actor == "/root" && event.EvidenceSource == "root_report"
+	}
 	if item.WorkerNotes {
 		return event.Actor == "/root/worker" && event.EvidenceSource == "worker_report"
 	}

@@ -23,6 +23,8 @@ import (
 
 type batchTask struct {
 	WorkerNotes        bool     `json:"worker_notes,omitempty"`
+	RootNotes          bool     `json:"root_notes,omitempty"`
+	RootSession        string   `json:"root_session,omitempty"`
 	Key                string   `json:"key"`
 	ID                 string   `json:"id"`
 	Path               string   `json:"path"`
@@ -561,7 +563,9 @@ func readBatchPlan(path string) (batchPlan, error) {
 // Only a new actual registration captures the admitted current Registrar.
 func batchRegistrationFact(item batchTask, request string, collector *registrationBoundary, prior []backlog.LifecycleTransition) backlog.LifecycleTransition {
 	fact := backlog.LifecycleTransition{TaskID: item.ID, EventID: item.EventID, Kind: "registered", Actor: "/root/registrar", EvidenceSource: "registrar_report", EvidenceRef: "cli-batch:" + request}
-	if item.WorkerNotes {
+	if item.RootNotes {
+		fact.Actor, fact.EvidenceSource = "/root", "root_report"
+	} else if item.WorkerNotes {
 		fact.Actor, fact.EvidenceSource = "/root/worker", "worker_report"
 	}
 	for _, old := range prior {
